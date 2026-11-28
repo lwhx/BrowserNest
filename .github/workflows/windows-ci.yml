@@ -1,0 +1,34 @@
+name: Windows CI
+on:
+  push:
+    branches: [main, "fix/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: npm ci
+      - run: npm run build
+      - run: cargo test --locked -p browsernest-protocol -p browsernest-core -p browsernest-cli
+      - run: cargo build --locked --release -p browsernest-cli
+      - run: cargo check --locked --workspace --all-targets
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: .\scripts\package-portable.ps1
+        shell: powershell
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browsernest-windows-test-bundle
+          path: release-bundle/

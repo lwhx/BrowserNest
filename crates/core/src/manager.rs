@@ -19,7 +19,7 @@ use crate::storage::{
 use crate::system::{
     backup_user_data_to_zip, build_backup_filename, clear_brave_regenerable_cache,
     compute_dir_size_bytes, create_brave_desktop_shortcut, get_auto_start_enabled,
-    restore_user_data_from_zip, set_auto_start_enabled,
+    recover_interrupted_restore, restore_user_data_from_zip, set_auto_start_enabled,
 };
 use crate::validation::{
     validate_and_normalize_name, validate_cdp_port, validate_optional_notes,
@@ -94,6 +94,16 @@ impl CoreManager {
             size_cache: Mutex::new(HashMap::new()),
         };
         mgr.recover_pending_operations()?;
+        for row in mgr.db.list_active_profiles()? {
+            let dir = mgr.storage.profile_user_data_dir(&row.id);
+            if !dir.exists() {
+                let all = enumerate_current_session_brave_processes()?;
+                let (running, unknown) = mgr.has_any_process_using_profile(&all, &dir);
+                if !running && !unknown {
+                    recover_interrupted_restore(&dir)?;
+                }
+            }
+        }
         tracing::info!(
             "BrowserNest 核心已就绪，app_data_dir={}, browser_root={}",
             mgr.storage.app_data_dir.display(),
@@ -1655,9 +1665,6 @@ impl CoreManager {
 
         let brave_exe = self.require_brave_exe()?;
         // Active profiles must never silently become a fresh empty browser.
-        if !user_data_dir.is_dir() || !user_data_dir.join("Default").join("Preferences").is_file() {
-            return Err(CoreError::new(ErrorCode::StorageUnavailable, "环境数据缺失，请重新定位原数据目录或恢复备份。").with_id(&uuid));
-        }
         fs::create_dir_all(to_extended_path(&downloads_dir))?;
 
         let gen_id = Uuid::new_v4().hyphenated().to_string();
@@ -1859,14 +1866,21 @@ impl CoreManager {
     pub fn close_current_running_profile(&self, source: &str) -> CoreResult<CloseResult> {
         let active_profiles = self.db.list_active_profiles()?;
         let all_brave = enumerate_current_session_brave_processes()?;
+        let mut running = Vec::new();
         for p in active_profiles {
             let snap = self.inspect_profile_runtime(&p, &all_brave);
-            if matches!(
-                snap.status,
-                ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
-            ) {
-                return self.close_profile_with_source(&p.id, source);
+            if snap.status == ProfileStatus::Unknown {
+                return Err(CoreError::new(ErrorCode::StateUnknown, "当前运行环境无法确认，拒绝关闭。"));
             }
+            if matches!(snap.status, ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting) {
+                running.push(p.id);
+            }
+        }
+        if running.len() > 1 {
+            return Err(CoreError::new(ErrorCode::StateUnknown, "发现多个运行环境，请明确指定 UUID。"));
+        }
+        if let Some(id) = running.pop() {
+            return self.close_profile_with_source(&id, source);
         }
         Ok(CloseResult {
             ok: true,
@@ -2051,9 +2065,10 @@ impl CoreManager {
         state: ProfileStatus,
     ) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        let gen_id = self
-            .db
-            .get_session(uuid)?
+        let created = proc.creation_filetime.map(|v| v.to_string());
+        let gen_id = self.db.get_session(uuid)?
+            .filter(|s| (s.pid.is_none() && s.last_known_state == ProfileStatus::Starting)
+                || (s.pid == Some(proc.pid) && s.process_created_at == created))
             .map(|s| s.generation_id)
             .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
         self.db.upsert_session(&SessionRow {

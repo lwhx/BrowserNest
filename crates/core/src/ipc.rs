@@ -17,13 +17,13 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
     FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
     PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
     WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
@@ -121,12 +121,7 @@ pub fn start_pipe_server(handler: IpcHandler) -> CoreResult<String> {
                     },
                 };
 
-                let connected = unsafe {
-                    match ConnectNamedPipe(pipe, None) {
-                        Ok(()) => true,
-                        Err(_) => GetLastError() == ERROR_PIPE_CONNECTED,
-                    }
-                };
+                let connected = connect_pipe_bounded(pipe);
                 if !connected {
                     unsafe {
                         let _ = CloseHandle(pipe);
@@ -140,8 +135,8 @@ pub fn start_pipe_server(handler: IpcHandler) -> CoreResult<String> {
                     let h = HANDLE(raw_handle as *mut std::ffi::c_void);
                     handle_client_connection(h, server_session, handler_clone);
                     unsafe {
-                        let _ = FlushFileBuffers(h);
-                        let _ = DisconnectNamedPipe(h);
+                        // Closing the server handle lets the client consume buffered output.
+                        // FlushFileBuffers would wait indefinitely for a stalled reader.
                         let _ = CloseHandle(h);
                     }
                 });
@@ -155,6 +150,23 @@ pub fn start_pipe_server(handler: IpcHandler) -> CoreResult<String> {
         })?;
 
     Ok(pipe_name_ret)
+}
+
+fn connect_pipe_bounded(pipe: HANDLE) -> bool {
+    let Ok(event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else { return false; };
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    let connected = match unsafe { ConnectNamedPipe(pipe, Some(&mut ov)) } {
+        Ok(()) => true,
+        Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_PIPE_CONNECTED.0) => true,
+        Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_IO_PENDING.0) => {
+            let mut transferred = 0;
+            // Keep the first pipe instance alive while idle; only per-client IO is bounded.
+            unsafe { GetOverlappedResult(pipe, &mut ov, &mut transferred, true).is_ok() }
+        }
+        Err(_) => false,
+    };
+    unsafe { let _ = CloseHandle(event); }
+    connected
 }
 
 /// 创建单个 Named Pipe 实例并附加限当前用户 + SYSTEM 的安全描述符
@@ -184,7 +196,7 @@ fn create_pipe_instance(pipe_name: &str, user_sid: &str, is_first: bool) -> Core
         bInheritHandle: false.into(),
     };
 
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if is_first {
         open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
@@ -248,20 +260,21 @@ fn verify_client_session(pipe: HANDLE, expected_session: u32) -> CoreResult<()> 
 
 /// 处理单条客户端连接（核验会话 → 读取一帧请求 → 返回一帧响应）
 fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandler) {
+    let read_deadline = Instant::now() + Duration::from_secs(5);
     if let Err(e) = verify_client_session(pipe, server_session) {
         let err_resp = IpcResponse::err(String::new(), e.to_payload());
         if let Ok(bytes) = serde_json::to_vec(&err_resp) {
-            let _ = write_framed_sync(pipe, &bytes);
+            let _ = write_framed_overlapped(pipe, &bytes, Instant::now() + Duration::from_secs(5));
         }
         return;
     }
 
-    let req_bytes = match read_framed_sync(pipe) {
+    let req_bytes = match read_framed_overlapped(pipe, read_deadline) {
         Ok(b) => b,
         Err(e) => {
             let err_resp = IpcResponse::err(String::new(), e.to_payload());
             if let Ok(bytes) = serde_json::to_vec(&err_resp) {
-                let _ = write_framed_sync(pipe, &bytes);
+                let _ = write_framed_overlapped(pipe, &bytes, Instant::now() + Duration::from_secs(5));
             }
             return;
         }
@@ -291,10 +304,10 @@ fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandl
                     .to_payload(),
                 );
                 if let Ok(eb) = serde_json::to_vec(&err_resp) {
-                    let _ = write_framed_sync(pipe, &eb);
+                    let _ = write_framed_overlapped(pipe, &eb, Instant::now() + Duration::from_secs(5));
                 }
             } else {
-                let _ = write_framed_sync(pipe, &bytes);
+                let _ = write_framed_overlapped(pipe, &bytes, Instant::now() + Duration::from_secs(5));
             }
         }
         Err(e) => {
@@ -377,66 +390,6 @@ pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<
     }
 
     Ok(resp)
-}
-
-/// 服务端同步读取一帧
-fn read_framed_sync(handle: HANDLE) -> CoreResult<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    read_exact_sync(handle, &mut len_buf)?;
-    let len = u32::from_le_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_FRAME_SIZE {
-        return Err(CoreError::new(
-            ErrorCode::InvalidArgument,
-            format!("IPC 消息长度非法（{len} 字节，上限 {MAX_FRAME_SIZE}）。"),
-        ));
-    }
-    let mut payload = vec![0u8; len];
-    read_exact_sync(handle, &mut payload)?;
-    Ok(payload)
-}
-
-/// 服务端同步写入一帧
-fn write_framed_sync(handle: HANDLE, payload: &[u8]) -> CoreResult<()> {
-    if payload.len() > MAX_FRAME_SIZE {
-        return Err(CoreError::new(
-            ErrorCode::ResponseTooLarge,
-            "IPC 消息超过 1 MiB 协议限制。",
-        ));
-    }
-    let len_bytes = (payload.len() as u32).to_le_bytes();
-    write_all_sync(handle, &len_bytes)?;
-    write_all_sync(handle, payload)?;
-    Ok(())
-}
-
-fn read_exact_sync(handle: HANDLE, mut buf: &mut [u8]) -> CoreResult<()> {
-    while !buf.is_empty() {
-        let mut read = 0u32;
-        let ok = unsafe { ReadFile(handle, Some(buf), Some(&mut read), None) };
-        if ok.is_err() || read == 0 {
-            return Err(CoreError::new(
-                ErrorCode::CoreUnavailable,
-                "从 Named Pipe 读取数据失败或连接意外断开。",
-            ));
-        }
-        buf = &mut buf[read as usize..];
-    }
-    Ok(())
-}
-
-fn write_all_sync(handle: HANDLE, mut buf: &[u8]) -> CoreResult<()> {
-    while !buf.is_empty() {
-        let mut written = 0u32;
-        let ok = unsafe { WriteFile(handle, Some(buf), Some(&mut written), None) };
-        if ok.is_err() || written == 0 {
-            return Err(CoreError::new(
-                ErrorCode::CoreUnavailable,
-                "向 Named Pipe 写入数据失败。",
-            ));
-        }
-        buf = &buf[written as usize..];
-    }
-    Ok(())
 }
 
 /// 客户端带严格截止时间的 Overlapped 读帧
@@ -573,6 +526,8 @@ fn wait_overlapped(
     if remain.is_zero() {
         unsafe {
             let _ = CancelIoEx(handle, Some(ov));
+            let mut ignored = 0u32;
+            let _ = GetOverlappedResult(handle, ov, &mut ignored, true);
         }
         return Err(CoreError::new(
             ErrorCode::IpcTimeout,
@@ -594,6 +549,11 @@ fn wait_overlapped(
         ));
     }
     if wait_res != WAIT_OBJECT_0 {
+        unsafe {
+            let _ = CancelIoEx(handle, Some(ov));
+            let mut ignored = 0u32;
+            let _ = GetOverlappedResult(handle, ov, &mut ignored, true);
+        }
         return Err(CoreError::new(
             ErrorCode::CoreUnavailable,
             "等待 Named Pipe Overlapped I/O 事件异常。",

@@ -8,7 +8,7 @@
   - BrowserNest 自身数据（`browsernest.sqlite3`、`logs\`、`webview2\`、`temp\`、`storage-config.json`）固定保存在本体程序同级的 **`data\`** 文件夹中；
   - Brave 独立用户数据（`profiles\`、`downloads\`、`trash\`、`backups\`）由用户在桌面端「设置」中指定独立的非 C 盘固定 NTFS 目录（绝不落 C 盘）。
 - **1 浏览器 = 1 套矩阵号**：单个环境支持绑定多个全局唯一平台账号标签（如 `小红书-01`、`抖音-01`、`视频号-01`、`快手-01`），数据库层防串号。
-- **单开互斥 + 受控本地 CDP**：同一时间最多运行一个受管 Brave，仅在 `127.0.0.1:<port>`（默认 `9222`）开放远程调试并探活就绪，供本地 Chrome DevTools MCP / Playwright 等工具直连接管。
+- **单开互斥 + 受控本地 CDP**：同一时间最多运行一个受管 Brave，仅在 `127.0.0.1:<port>`（默认 `19222`）开放远程调试并探活就绪，供本地 Chrome DevTools MCP / Playwright 等工具直连接管。
 - **零污染 CLI**：独立控制台程序 `browsernest-cli.exe`，纯 UTF-8 JSON 输出、无句柄继承卡顿，未打开 GUI 时自动静默拉起后台核心。
 - **实用运维工具**：一键清理可再生垃圾缓存（不掉登录态）、冷备份 ZIP、回收站无损恢复、桌面独立快捷方式、置顶排序、开机静默自启到托盘、GUI/CLI 活动记录。
 
@@ -48,3 +48,11 @@ browsernest-cli close --current --json
 browsernest-cli close --name "抖音-01" --json
 browsernest-cli close --id <UUID> --json
 ```
+
+## 稳定性分支：重要兼容性说明
+
+- 新生成的快捷方式经 CLI 进入核心；旧版直接启动 Brave 的快捷方式请手动删除并重新生成。快捷方式不会自动切号。
+- 备份与恢复使用 UUID 清单，只允许恢复至原环境；旧 ZIP 暂不支持直接覆盖导入。恢复会保留原数据快照，需人工核验后清理。
+- 已有数据库仅允许重新定位至同身份的完整浏览器数据根；请先退出受管浏览器及全部旧版本核心。
+- CDP 端口必须通过 PID 与本地 WebSocket 核验。AI 应读取实际返回的 URL；本地 CDP 并非身份认证边界。
+- 本分支须通过 Windows CI 与真实 Brave 联调后才能发布。

@@ -779,10 +779,18 @@ fn read_storage_locator_from_file(app_data_dir: &Path) -> CoreResult<Option<Stor
 /// 将定位配置原子写入 `<exe目录>\data\storage-config.json` 并复读验证
 fn save_storage_locator_to_file(app_data_dir: &Path, locator: &StorageLocator) -> CoreResult<()> {
     let cfg_path = app_data_dir.join(STORAGE_CONFIG_FILE);
-    let tmp_path = app_data_dir.join(format!("{STORAGE_CONFIG_FILE}.tmp"));
+    let tmp_path = app_data_dir.join(format!(".storage-config-{}.tmp", Uuid::new_v4()));
     let content = serde_json::to_string_pretty(locator)?;
-    fs::write(&tmp_path, &content)?;
-    fs::rename(&tmp_path, &cfg_path)?;
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+    }
+    if let Err(e) = fs::rename(&tmp_path, &cfg_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
 
     let reread = read_storage_locator_from_file(app_data_dir)?;
     match reread {

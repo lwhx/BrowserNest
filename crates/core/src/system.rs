@@ -599,6 +599,38 @@ pub fn build_backup_filename(profile_name: &str) -> String {
     format!("{safe}-{ts}-{}.zip", Uuid::new_v4())
 }
 
+/// Recover a restore interrupted between the two directory renames. Never
+/// guess between multiple candidates or delete an existing snapshot.
+pub fn recover_interrupted_restore(user_data_dir: &Path) -> CoreResult<()> {
+    if user_data_dir.exists() { return Ok(()); }
+    let parent = user_data_dir.parent().ok_or_else(|| CoreError::new(ErrorCode::UnsafePath, "环境目录无父路径。"))?;
+    if !parent.is_dir() { return Ok(()); }
+    check_no_reparse_points_in_ancestors(parent)?;
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(to_extended_path(parent))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(id) = name.strip_prefix(".user-data-rollback-") {
+            if Uuid::parse_str(id).is_ok() {
+                let old = parent.join(&name);
+                let stage = parent.join(format!(".restore-staging-{id}"));
+                if stage.is_dir() && old.join("Default").join("Preferences").is_file() {
+                    check_no_reparse_points_in_ancestors(&old)?;
+                    check_no_reparse_points_in_ancestors(&stage)?;
+                    candidates.push(old);
+                }
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        return Err(CoreError::new(ErrorCode::StorageError, "存在多个中断恢复候选目录，请人工确认，原始数据未删除。"));
+    }
+    if let Some(old) = candidates.pop() {
+        fs::rename(to_extended_path(&old), to_extended_path(user_data_dir))?;
+    }
+    Ok(())
+}
+
 /// 从冷备份 ZIP 安全还原 `user-data`（防 Zip Slip 路径穿越 + 先解压暂存再原子替换，失败回滚原数据）
 pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path, profile_id: &str) -> CoreResult<usize> {
     check_no_reparse_points_in_ancestors(user_data_dir)?;
