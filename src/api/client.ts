@@ -28,6 +28,20 @@ export interface ProfileSizeUpdatedEvent {
   last_error?: string | null;
 }
 
+export interface ProfileRuntimeChangedEvent {
+  profile_id: string;
+  status: ProfileStatus;
+  window_visible: boolean;
+  cdp_port?: number | null;
+  cdp_url?: string | null;
+  ws_endpoint?: string | null;
+  cdp_ready?: boolean;
+  generation_id?: string | null;
+  revision: number;
+  storage_identity?: string;
+  last_error?: string | null;
+}
+
 export interface ProfileDetail {
   id: string;
   name: string;
@@ -45,6 +59,8 @@ export interface ProfileDetail {
   size_error?: string | null;
   lifecycle: ProfileLifecycle;
   status: ProfileStatus;
+  runtime_revision?: number;
+  runtime_storage_identity?: string | null;
   created_at: string;
   updated_at: string;
   last_opened_at: string | null;
@@ -236,8 +252,8 @@ export function formatProfileSize(p: Pick<ProfileDetail, "size_bytes" | "size_st
 }
 
 export const api = {
-  listProfiles: (refreshSizes = false) =>
-    invoke<ProfileDetail[]>("list_profiles", { refreshSizes }),
+  listProfiles: (refreshSizes = false, forceRuntimeRefresh = false) =>
+    invoke<ProfileDetail[]>("list_profiles", { refreshSizes, forceRuntimeRefresh }),
   rescanProfileSizes: (ids?: string[]) =>
     invoke<number>("rescan_profile_sizes", { ids: ids && ids.length > 0 ? ids : null }),
   createProfile: (payload: {

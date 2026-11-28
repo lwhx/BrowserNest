@@ -140,6 +140,29 @@ pub struct ProfileSizeUpdatedEvent {
     pub last_error: Option<String>,
 }
 
+/// 运行状态增量变更事件载荷（`profile-runtime-changed`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileRuntimeChangedEvent {
+    pub profile_id: String,
+    pub status: ProfileStatus,
+    pub window_visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_endpoint: Option<String>,
+    #[serde(default)]
+    pub cdp_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    pub revision: u64,
+    #[serde(default)]
+    pub storage_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// GUI 使用的完整环境详情
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileDetail {
@@ -165,6 +188,10 @@ pub struct ProfileDetail {
     pub size_error: Option<String>,
     pub lifecycle: ProfileLifecycle,
     pub status: ProfileStatus,
+    #[serde(default)]
+    pub runtime_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_storage_identity: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub last_opened_at: Option<String>,

@@ -835,3 +835,519 @@
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_task2_runtime_monitor_coalescing_cdp_identity_pid_reuse_enum_failure_and_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex as StdMutex;
+
+        let base = std::env::temp_dir().join(format!("bn-task2-test-{}", Uuid::new_v4()));
+        let app_data = base.join("app_data");
+        let data_root = base.join("data_root");
+        let storage = make_real_test_storage(&app_data, &data_root, "inst-t2-1");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let p_a = mgr.create_profile("监控-A", &["抖音-T2A".into()], None, None, false).unwrap();
+        let p_b = mgr.create_profile("监控-B", &["抖音-T2B".into()], None, None, false).unwrap();
+        let ud_a = storage.profile_user_data_dir(&p_a.id).to_string_lossy().to_string();
+        let ud_b = storage.profile_user_data_dir(&p_b.id).to_string_lossy().to_string();
+        let db_arc = Arc::clone(&mgr.db);
+
+        // 模拟可切换的进程枚举器（支持并发延迟、PID 复用、端口复用、枚举失败、多开异常）
+        #[derive(Clone)]
+        enum MockMode {
+            SingleA { pid: u32, ctime: u64, port: u16 },
+            SingleBReusedPort { pid: u32, ctime: u64, port: u16 },
+            BothActive,
+            AccessDenied,
+            EnumError,
+        }
+
+        let mode = Arc::new(StdMutex::new(MockMode::SingleA {
+            pid: 1001,
+            ctime: 100,
+            port: 19222,
+        }));
+        let enum_delay_ms = Arc::new(AtomicUsize::new(0));
+        let cdp_counter = Arc::new(AtomicUsize::new(0));
+
+        let mode_e = Arc::clone(&mode);
+        let delay_e = Arc::clone(&enum_delay_ms);
+        let ud_a_e = ud_a.clone();
+        let ud_b_e = ud_b.clone();
+        let enumerator: crate::manager::runtime_monitor::ProcessEnumerator = Arc::new(move || {
+            let d = delay_e.load(Ordering::Relaxed);
+            if d > 0 {
+                thread::sleep(Duration::from_millis(d as u64));
+            }
+            let cur = mode_e.lock().unwrap().clone();
+            match cur {
+                MockMode::SingleA { pid, ctime, port } => Ok(vec![BraveProcessInfo {
+                    pid,
+                    creation_filetime: Some(ctime),
+                    exe_path: Some("C:\\brave.exe".into()),
+                    session_id: 1,
+                    command_line: Some(format!("brave.exe --user-data-dir={ud_a_e} --remote-debugging-port={port}")),
+                    user_data_dir: Some(ud_a_e.clone()),
+                    cdp_port: Some(port),
+                    is_child_type: false,
+                    access_denied: false,
+                }]),
+                MockMode::SingleBReusedPort { pid, ctime, port } => Ok(vec![BraveProcessInfo {
+                    pid,
+                    creation_filetime: Some(ctime),
+                    exe_path: Some("C:\\brave.exe".into()),
+                    session_id: 1,
+                    command_line: Some(format!("brave.exe --user-data-dir={ud_b_e} --remote-debugging-port={port}")),
+                    user_data_dir: Some(ud_b_e.clone()),
+                    cdp_port: Some(port),
+                    is_child_type: false,
+                    access_denied: false,
+                }]),
+                MockMode::BothActive => Ok(vec![
+                    BraveProcessInfo {
+                        pid: 2001,
+                        creation_filetime: Some(300),
+                        exe_path: Some("C:\\brave.exe".into()),
+                        session_id: 1,
+                        command_line: None,
+                        user_data_dir: Some(ud_a_e.clone()),
+                        cdp_port: Some(19222),
+                        is_child_type: false,
+                        access_denied: false,
+                    },
+                    BraveProcessInfo {
+                        pid: 2002,
+                        creation_filetime: Some(301),
+                        exe_path: Some("C:\\brave.exe".into()),
+                        session_id: 1,
+                        command_line: None,
+                        user_data_dir: Some(ud_b_e.clone()),
+                        cdp_port: Some(19223),
+                        is_child_type: false,
+                        access_denied: false,
+                    },
+                ]),
+                MockMode::AccessDenied => Ok(vec![BraveProcessInfo {
+                    pid: 9999,
+                    creation_filetime: None,
+                    exe_path: None,
+                    session_id: 1,
+                    command_line: None,
+                    user_data_dir: None,
+                    cdp_port: None,
+                    is_child_type: false,
+                    access_denied: true,
+                }]),
+                MockMode::EnumError => Err(CoreError::new(
+                    ErrorCode::InternalError,
+                    "模拟 Toolhelp32 快照失败",
+                )),
+            }
+        });
+
+        let window_probe: crate::manager::runtime_monitor::WindowProbe = Arc::new(|_| true);
+        let cdp_c = Arc::clone(&cdp_counter);
+        let cdp_probe: crate::manager::runtime_monitor::CdpProbe = Arc::new(move |port, pid| {
+            let n = cdp_c.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(format!("ws://127.0.0.1:{port}/devtools/browser/pid-{pid}-seq-{n}"))
+        });
+
+        let mon = Arc::new(RuntimeMonitor::with_providers(
+            storage.clone(),
+            db_arc,
+            "inst-t2-1".to_string(),
+            enumerator,
+            window_probe,
+            cdp_probe,
+        ));
+
+        let events = Arc::new(StdMutex::new(Vec::<browsernest_protocol::ProfileRuntimeChangedEvent>::new()));
+        let ev_c = Arc::clone(&events);
+        mon.set_event_sink(Arc::new(move |ev| {
+            ev_c.lock().unwrap().push(ev);
+        }));
+
+        // 1. 首次采集：A 为 Running 且 CDP 探活并写入缓存
+        let t1 = mon.refresh_now();
+        let sa1 = t1.by_profile.get(&p_a.id).unwrap();
+        assert_eq!(sa1.status, ProfileStatus::Running);
+        assert!(sa1.cdp_ready);
+        let ws_a1 = sa1.ws_endpoint.clone().unwrap();
+        assert!(ws_a1.contains("pid-1001"));
+        let probes_after_first = mon.metrics().cdp_probes;
+
+        // 2. 相同进程身份再次刷新：必须命中 CDP 缓存，不重新执行网络探活
+        let t2 = mon.refresh_now();
+        assert_eq!(t2.by_profile.get(&p_a.id).unwrap().ws_endpoint.as_deref(), Some(ws_a1.as_str()));
+        assert_eq!(mon.metrics().cdp_probes, probes_after_first);
+        assert!(mon.metrics().cdp_cache_hits >= 1);
+
+        // 3. 模拟 PID 复用（相同 PID=1001 但 creation_filetime 改变 100 -> 200）：必须失效旧 CDP 缓存并生成新代次
+        *mode.lock().unwrap() = MockMode::SingleA {
+            pid: 1001,
+            ctime: 200,
+            port: 19222,
+        };
+        let t3 = mon.refresh_now();
+        let sa3 = t3.by_profile.get(&p_a.id).unwrap();
+        assert_ne!(sa3.generation_id, sa1.generation_id, "PID 复用必须识别为新运行代次");
+        assert_ne!(sa3.ws_endpoint.as_deref(), Some(ws_a1.as_str()), "PID 复用必须失效旧 CDP 缓存");
+        assert!(mon.metrics().cdp_probes > probes_after_first);
+
+        // 4. 模拟环境 A 停止、环境 B 复用同一 CDP 端口 19222：B 绝不会拿到 A 的旧 ws_endpoint，且触发增量变更事件
+        *mode.lock().unwrap() = MockMode::SingleBReusedPort {
+            pid: 1002,
+            ctime: 250,
+            port: 19222,
+        };
+        let t4 = mon.refresh_now();
+        assert_eq!(t4.by_profile.get(&p_a.id).unwrap().status, ProfileStatus::Stopped);
+        let sb4 = t4.by_profile.get(&p_b.id).unwrap();
+        assert_eq!(sb4.status, ProfileStatus::Running);
+        assert!(sb4.ws_endpoint.as_deref().unwrap().contains("pid-1002"));
+        assert!(events.lock().unwrap().iter().any(|e| e.profile_id == p_b.id && e.status == ProfileStatus::Running));
+
+        // 5. 并发刷新请求 Single-Flight 合并：6 线程同时 refresh_now，必须合并枚举
+        enum_delay_ms.store(45, Ordering::Relaxed);
+        let enum_before = mon.metrics().total_enumerations;
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let m = Arc::clone(&mon);
+            handles.push(thread::spawn(move || m.refresh_now()));
+        }
+        for h in handles {
+            let _ = h.join().unwrap();
+        }
+        enum_delay_ms.store(0, Ordering::Relaxed);
+        let enum_delta = mon.metrics().total_enumerations - enum_before;
+        assert!(enum_delta <= 2, "6 个并发刷新应被合并为 <=2 次枚举，实际={enum_delta}");
+        assert!(mon.metrics().coalesced_waits >= 1);
+
+        // 6. 进程枚举失败与无法核验权限：绝不误判为 Stopped，全部为 Unknown
+        *mode.lock().unwrap() = MockMode::EnumError;
+        let t_err = mon.refresh_now();
+        assert!(t_err.enumeration_failed.is_some());
+        assert_eq!(t_err.by_profile.get(&p_a.id).unwrap().status, ProfileStatus::Unknown);
+        assert_eq!(t_err.by_profile.get(&p_b.id).unwrap().status, ProfileStatus::Unknown);
+
+        *mode.lock().unwrap() = MockMode::AccessDenied;
+        let t_denied = mon.refresh_now();
+        assert_eq!(t_denied.by_profile.get(&p_a.id).unwrap().status, ProfileStatus::Unknown);
+
+        // 7. 检测到多个受管环境同时运行：active_profile_ids 反映全部 2 个，绝不隐藏异常
+        *mode.lock().unwrap() = MockMode::BothActive;
+        let t_both = mon.refresh_now();
+        assert_eq!(t_both.active_profile_ids.len(), 2);
+
+        // 8. 连续极速创建 + 立即 shutdown，验证监控线程优雅退出无死锁
+        mon.shutdown();
+        for _ in 0..10 {
+            let m = RuntimeMonitor::new(storage.clone(), Arc::clone(&mgr.db), "inst-t2-1".into());
+            m.shutdown();
+        }
+
+        mgr.shutdown_background_services();
+        drop(mgr);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_task2_review_regressions_transition_panic_unknown_causality_and_cdp() {
+        use crate::manager::runtime_monitor::RuntimeMonitor;
+        use crate::process::BraveProcessInfo;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let base = std::env::temp_dir().join(format!("browsernest-t2-reg-{}", Uuid::new_v4()));
+        let app_data = base.join("app_data");
+        let browser_root = base.join("browser_root");
+        let storage = make_real_test_storage(&app_data, &browser_root, "inst-t2-reg");
+        let mut mgr = CoreManager::new(storage.clone()).expect("init core");
+
+        let p_a = mgr
+            .create_profile("复审环境-A", &["小红书-reg-A".into()], None, None, false)
+            .expect("create A");
+        let p_b = mgr
+            .create_profile("复审环境-B", &["小红书-reg-B".into()], None, None, false)
+            .expect("create B");
+
+        // 回归 1：调用不存在名称的 open/close 提前返回错误后，RAII TransitionGuard 必须将 transition_ops 归零
+        let open_err = mgr
+            .open_profile_by_name("绝不存在的账号名称-XYZ", false, "cli")
+            .unwrap_err();
+        assert_eq!(open_err.code, ErrorCode::NameNotFound);
+        assert_eq!(
+            mgr.runtime_monitor.transition_ops_count(),
+            0,
+            "open 提前返回后 transition_ops 必须归零"
+        );
+        let close_err = mgr
+            .close_profile_by_name("绝不存在的账号名称-XYZ", "cli")
+            .unwrap_err();
+        assert_eq!(close_err.code, ErrorCode::NameNotFound);
+        assert_eq!(
+            mgr.runtime_monitor.transition_ops_count(),
+            0,
+            "close 提前返回后 transition_ops 必须归零"
+        );
+
+        // 回归 2：采集器发生 panic 后，FlightGuard 必须释放闸门，后续 refresh_now 与 shutdown 绝不死锁
+        let should_panic = Arc::new(AtomicBool::new(true));
+        let panic_flag = Arc::clone(&should_panic);
+        let mon_panic = RuntimeMonitor::with_providers(
+            storage.clone(),
+            Arc::clone(&mgr.db),
+            "inst-panic".into(),
+            Arc::new(move || {
+                if panic_flag.swap(false, Ordering::SeqCst) {
+                    panic!("模拟进程枚举意外 panic");
+                }
+                Ok(Vec::new())
+            }),
+            Arc::new(|_| true),
+            Arc::new(|_, _| None),
+        );
+        // 触发一次可能落到前台调用方的 panic（或后台首次采集的 panic），无论在哪边发生都必须能恢复
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = mon_panic.refresh_now();
+        }));
+        should_panic.store(false, Ordering::SeqCst);
+        let recovered = mon_panic.refresh_now();
+        assert!(recovered.initialized, "panic 恢复后 refresh_now 应正常采集不死锁");
+        mon_panic.shutdown();
+
+        // 回归 3：1 Running(A) + 1 AccessDenied 时，get_active_profile() 必须报 StateUnknown（不得短路返回 A）
+        let ud_a = storage
+            .profile_user_data_dir(&p_a.id)
+            .to_string_lossy()
+            .to_string();
+        let ud_a_clone = ud_a.clone();
+        let mon_mixed = Arc::new(RuntimeMonitor::with_providers(
+            storage.clone(),
+            Arc::clone(&mgr.db),
+            "inst-mixed".into(),
+            Arc::new(move || {
+                Ok(vec![
+                    BraveProcessInfo {
+                        pid: 3101,
+                        creation_filetime: Some(500),
+                        exe_path: Some("C:\\brave.exe".into()),
+                        session_id: 1,
+                        command_line: None,
+                        user_data_dir: Some(ud_a_clone.clone()),
+                        cdp_port: Some(19222),
+                        is_child_type: false,
+                        access_denied: false,
+                    },
+                    BraveProcessInfo {
+                        pid: 3199,
+                        creation_filetime: None,
+                        exe_path: None,
+                        session_id: 1,
+                        command_line: None,
+                        user_data_dir: None,
+                        cdp_port: None,
+                        is_child_type: false,
+                        access_denied: true,
+                    },
+                ])
+            }),
+            Arc::new(|_| true),
+            Arc::new(|port, pid| Some(format!("ws://127.0.0.1:{port}/devtools/browser/p-{pid}"))),
+        ));
+        let mixed_table = mon_mixed.refresh_now();
+        assert!(mixed_table.any_access_denied);
+        assert!(
+            !mixed_table.unknown_profile_ids.is_empty(),
+            "B 应因 AccessDenied 标记为 Unknown"
+        );
+        // 新建未入表环境在 any_access_denied 下也必须保守返回 Unknown，绝不误判为 Stopped
+        let fallback_snap =
+            mixed_table.get_or_default("00000000-0000-4000-8000-000000000099", ProfileLifecycle::Active, "D:\\x".into());
+        assert_eq!(fallback_snap.status, ProfileStatus::Unknown);
+
+        mgr.replace_runtime_monitor_for_test(Arc::clone(&mon_mixed));
+        let active_err = mgr
+            .get_active_profile()
+            .expect_err("1 Running + 1 AccessDenied 时 get_active_profile 必须报 StateUnknown");
+        assert_eq!(active_err.code, ErrorCode::StateUnknown);
+
+        // 回归 4：Single-Flight 因果一致性续跑：旧航班进行中途环境关闭，显式 refresh_now 必须返回关闭后的 Stopped
+        let is_running = Arc::new(AtomicBool::new(true));
+        let entered_first = Arc::new(AtomicBool::new(false));
+        let call_idx = Arc::new(AtomicUsize::new(0));
+        let running_e = Arc::clone(&is_running);
+        let entered_e = Arc::clone(&entered_first);
+        let idx_e = Arc::clone(&call_idx);
+        let ud_a_c = ud_a.clone();
+        let mon_causal = Arc::new(RuntimeMonitor::with_providers(
+            storage.clone(),
+            Arc::clone(&mgr.db),
+            "inst-causal".into(),
+            Arc::new(move || {
+                let n = idx_e.fetch_add(1, Ordering::SeqCst);
+                let snap_running = running_e.load(Ordering::SeqCst);
+                if n == 1 {
+                    // 标记慢航班已读取完“关闭前”的状态，正在耗时执行
+                    entered_e.store(true, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(80));
+                }
+                if snap_running {
+                    Ok(vec![BraveProcessInfo {
+                        pid: 4101,
+                        creation_filetime: Some(600),
+                        exe_path: Some("C:\\brave.exe".into()),
+                        session_id: 1,
+                        command_line: None,
+                        user_data_dir: Some(ud_a_c.clone()),
+                        cdp_port: None,
+                        is_child_type: false,
+                        access_denied: false,
+                    }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }),
+            Arc::new(|_| true),
+            Arc::new(|_, _| None),
+        ));
+        // 先跑完第 0 轮初始采集
+        let _ = mon_causal.refresh_now();
+        // 线程 1 启动第 1 轮慢采集（此时 is_running == true）
+        let m1 = Arc::clone(&mon_causal);
+        let t1 = thread::spawn(move || m1.snapshot(Duration::ZERO));
+        // 等待第 1 轮慢采集已进入并读到旧状态
+        for _ in 0..100 {
+            if entered_first.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(entered_first.load(Ordering::SeqCst));
+        // 模拟此时 close_profile 完成，进程已停止，随后立即调用 refresh_now()
+        is_running.store(false, Ordering::SeqCst);
+        let after_close = mon_causal.refresh_now();
+        let _ = t1.join().unwrap();
+        assert_eq!(
+            after_close.by_profile.get(&p_a.id).unwrap().status,
+            ProfileStatus::Stopped,
+            "显式 refresh_now 必须触发因果续跑并看到关闭后的 Stopped，绝不搭旧航班返回 Running"
+        );
+        mon_causal.shutdown();
+
+        // 回归 5：CDP 探活失败不写 10s 长负缓存，冷启动就绪后再次刷新立即拿到 ws_endpoint；
+        // 且故障恢复（Error -> Active）后 get_or_default 不复用脏 Error 快照
+        let cdp_ready_flag = Arc::new(AtomicBool::new(false));
+        let cdp_flag_c = Arc::clone(&cdp_ready_flag);
+        let ud_a_cdp = ud_a.clone();
+        let mon_cdp = Arc::new(RuntimeMonitor::with_providers(
+            storage.clone(),
+            Arc::clone(&mgr.db),
+            "inst-cdp".into(),
+            Arc::new(move || {
+                Ok(vec![BraveProcessInfo {
+                    pid: 5101,
+                    creation_filetime: Some(700),
+                    exe_path: Some("C:\\brave.exe".into()),
+                    session_id: 1,
+                    command_line: None,
+                    user_data_dir: Some(ud_a_cdp.clone()),
+                    cdp_port: Some(19222),
+                    is_child_type: false,
+                    access_denied: false,
+                }])
+            }),
+            Arc::new(|_| true),
+            Arc::new(move |port, pid| {
+                if cdp_flag_c.load(Ordering::SeqCst) {
+                    Some(format!("ws://127.0.0.1:{port}/devtools/browser/ready-{pid}"))
+                } else {
+                    None
+                }
+            }),
+        ));
+        let s_before = mon_cdp.refresh_now();
+        assert!(!s_before.by_profile.get(&p_a.id).unwrap().cdp_ready);
+        // 冷启动 CDP 端口就绪后立刻再次刷新，不能被负缓存锁死
+        cdp_ready_flag.store(true, Ordering::SeqCst);
+        let s_after = mon_cdp.refresh_now();
+        let snap_a = s_after.by_profile.get(&p_a.id).unwrap();
+        assert!(snap_a.cdp_ready, "CDP 失败不得写入负缓存，端口就绪后再次刷新应立即生效");
+        assert!(snap_a
+            .ws_endpoint
+            .as_deref()
+            .is_some_and(|w| w.contains("ready-5101")));
+
+        // 故障恢复不复用旧快照表中的脏 Error
+        mgr.db.mark_profile_error(&p_b.id, None, "模拟故障").expect("mark error");
+        let err_table = mon_cdp.refresh_now();
+        assert_eq!(err_table.by_profile.get(&p_b.id).unwrap().status, ProfileStatus::Error);
+        mgr.db.restore_profile_active(&p_b.id).expect("restore active");
+        let clean_snap = err_table.get_or_default(
+            &p_b.id,
+            ProfileLifecycle::Active,
+            storage.profile_user_data_dir(&p_b.id).to_string_lossy().to_string(),
+        );
+        assert_eq!(
+            clean_snap.status,
+            ProfileStatus::Stopped,
+            "DB 恢复为 Active 后，即使旧快照表尚未刷新也不应返回脏 Error 状态"
+        );
+        // 验证进程启动时间缺失时：严禁冒认原会话 generation_id，且不读写 CDP 缓存
+        mgr.db
+            .upsert_session(&crate::db::SessionRow {
+                profile_id: p_a.id.clone(),
+                generation_id: "gen-strict-1".into(),
+                pid: Some(6101),
+                process_created_at: Some("99999".into()),
+                executable_path: Some("C:\\brave.exe".into()),
+                windows_session_id: Some(1),
+                cdp_port: Some(19222),
+                last_known_state: ProfileStatus::Running,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            })
+            .expect("upsert session");
+        let ud_a_no_ctime = ud_a;
+        let mon_no_ctime = RuntimeMonitor::with_providers(
+            storage.clone(),
+            Arc::clone(&mgr.db),
+            "inst-no-ctime".into(),
+            Arc::new(move || {
+                Ok(vec![BraveProcessInfo {
+                    pid: 6101,
+                    creation_filetime: None,
+                    exe_path: Some("C:\\brave.exe".into()),
+                    session_id: 1,
+                    command_line: None,
+                    user_data_dir: Some(ud_a_no_ctime.clone()),
+                    cdp_port: Some(19222),
+                    is_child_type: false,
+                    access_denied: false,
+                }])
+            }),
+            Arc::new(|_| true),
+            Arc::new(|port, pid| Some(format!("ws://127.0.0.1:{port}/devtools/browser/noct-{pid}"))),
+        );
+        let t_no_ct_1 = mon_no_ctime.refresh_now();
+        let snap_no_ct = t_no_ct_1.by_profile.get(&p_a.id).unwrap();
+        assert_ne!(
+            snap_no_ct.generation_id.as_deref(),
+            Some("gen-strict-1"),
+            "缺少进程创建时间时不得冒认原会话 generation_id"
+        );
+        let hits_before = mon_no_ctime.metrics().cdp_cache_hits;
+        let _ = mon_no_ctime.refresh_now();
+        assert_eq!(
+            mon_no_ctime.metrics().cdp_cache_hits,
+            hits_before,
+            "缺少进程创建时间时不得命中或写入 CDP 缓存"
+        );
+        mon_no_ctime.shutdown();
+        mon_cdp.shutdown();
+
+        mgr.shutdown_background_services();
+        drop(mgr);
+        let _ = fs::remove_dir_all(&base);
+    }

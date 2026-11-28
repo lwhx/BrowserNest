@@ -1112,6 +1112,39 @@ impl Database {
         Ok(row)
     }
 
+    /// 一次性批量读取全部环境的会话快照（供 RuntimeMonitor 单次采集使用，彻底消除 N+1 查询）
+    pub fn list_all_sessions_map(&self) -> CoreResult<std::collections::HashMap<String, SessionRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT profile_id, generation_id, pid, process_created_at, executable_path,
+                    windows_session_id, cdp_port, last_known_state, updated_at
+             FROM sessions",
+        )?;
+        let rows = stmt.query_map([], map_session_row)?;
+        let mut map = std::collections::HashMap::new();
+        for item in rows {
+            let s = item?;
+            map.insert(s.profile_id.clone(), s);
+        }
+        Ok(map)
+    }
+
+    /// 仅读取存活环境的最小字段集合（id、lifecycle），供 RuntimeMonitor 轻量关联进程索引
+    pub fn list_live_profile_identities(&self) -> CoreResult<Vec<(String, ProfileLifecycle)>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, lifecycle FROM profiles WHERE lifecycle NOT IN ('deleted','purged')",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let lc: String = r.get(1)?;
+                Ok((id, ProfileLifecycle::parse(&lc)))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 写入或更新会话快照
     pub fn upsert_session(&self, session: &SessionRow) -> CoreResult<()> {
         let conn = self.connect()?;

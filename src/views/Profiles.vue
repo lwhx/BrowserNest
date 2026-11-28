@@ -25,6 +25,7 @@ import {
   formatProfileSize,
   parseError,
   type ProfileDetail,
+  type ProfileRuntimeChangedEvent,
   type ProfileSizeUpdatedEvent,
   type ProfileStatus,
   type RollbackSnapshot,
@@ -177,11 +178,80 @@ function mergeSizeFields(
   };
 }
 
+/** 合并运行态字段：跨核心实例直接切换，同实例严格保证 runtime_revision 单调不倒退并同步合并 last_error */
+function mergeRuntimeFields(
+  prev: ProfileDetail | undefined,
+  next: {
+    lifecycle?: ProfileDetail["lifecycle"];
+    status: ProfileStatus;
+    cdp_port?: number | null;
+    cdp_url?: string | null;
+    ws_endpoint?: string | null;
+    generation_id?: string | null;
+    runtime_revision?: number;
+    runtime_storage_identity?: string | null;
+    last_error?: string | null;
+  }
+) {
+  const nextIsErrorLifecycle = next.lifecycle === "error";
+  if (!prev) {
+    return {
+      status: next.status,
+      cdp_port: next.cdp_port ?? null,
+      cdp_url: next.cdp_url ?? null,
+      ws_endpoint: next.ws_endpoint ?? null,
+      generation_id: next.generation_id ?? null,
+      runtime_revision: next.runtime_revision ?? 0,
+      runtime_storage_identity: next.runtime_storage_identity ?? null,
+      last_error: next.last_error ?? null,
+    };
+  }
+  const prevId = prev.runtime_storage_identity || "";
+  const nextId = next.runtime_storage_identity || "";
+  if (prevId && nextId && prevId !== nextId) {
+    return {
+      status: next.status,
+      cdp_port: next.cdp_port ?? null,
+      cdp_url: next.cdp_url ?? null,
+      ws_endpoint: next.ws_endpoint ?? null,
+      generation_id: next.generation_id ?? null,
+      runtime_revision: next.runtime_revision ?? 0,
+      runtime_storage_identity: next.runtime_storage_identity ?? null,
+      last_error: next.last_error ?? null,
+    };
+  }
+  const prevRev = prev.runtime_revision ?? 0;
+  const nextRev = next.runtime_revision ?? 0;
+  if (nextRev >= prevRev) {
+    return {
+      status: next.status,
+      cdp_port: next.cdp_port ?? null,
+      cdp_url: next.cdp_url ?? null,
+      ws_endpoint: next.ws_endpoint ?? null,
+      generation_id: next.generation_id ?? null,
+      runtime_revision: nextRev,
+      runtime_storage_identity: next.runtime_storage_identity ?? prev.runtime_storage_identity ?? null,
+      last_error: next.last_error ?? null,
+    };
+  }
+  return {
+    status: prev.status,
+    cdp_port: prev.cdp_port,
+    cdp_url: prev.cdp_url,
+    ws_endpoint: prev.ws_endpoint,
+    generation_id: prev.generation_id ?? null,
+    runtime_revision: prevRev,
+    runtime_storage_identity: prev.runtime_storage_identity ?? next.runtime_storage_identity ?? null,
+    last_error: nextIsErrorLifecycle ? (next.last_error ?? null) : (prev.last_error ?? null),
+  };
+}
+
 /**
  * 拉取环境列表：
  * - 使用递增序号 `fetchSeq` 防止手动刷新与定时轮询乱序覆盖；
  * - 使用独立 `manualLoadingCount` 计数管理按钮转圈状态，防止手动刷新与静默刷新交错卡死（Bug 21）；
- * - 写回时对体积字段执行单调合并，防止异步列表返回将刚收到的高 revision 增量事件倒退覆盖。
+ * - 手动点击「刷新运行状态」（`silent = false`）时触发后端 Single-Flight 实时运行态刷新；静默轮询直接复用 RuntimeMonitor 共享快照；
+ * - 写回时对磁盘体积与运行态均执行 revision 单调合并，防止延迟响应覆盖更新的增量事件。
  */
 async function fetchProfiles(silent = false, forceAfterAction = false) {
   if (silent && !forceAfterAction && (document.hidden || pollInFlight || busyId.value !== null)) {
@@ -194,13 +264,15 @@ async function fetchProfiles(silent = false, forceAfterAction = false) {
     loading.value = true;
   }
   try {
-    // 列表查询彻底与磁盘体积统计解耦，绝不在同步刷新中触发全量扫盘
-    const list = await api.listProfiles(false);
+    // 列表查询彻底与磁盘体积统计解耦；手动点「刷新运行状态」触发 Single-Flight 合并刷新
+    const list = await api.listProfiles(false, !silent);
     if (seq === fetchSeq) {
       const existingById = new Map(profiles.value.map((p) => [p.id, p]));
       profiles.value = list.map((item) => {
-        const merged = mergeSizeFields(existingById.get(item.id), item);
-        return { ...item, ...merged };
+        const prev = existingById.get(item.id);
+        const mergedSize = mergeSizeFields(prev, item);
+        const mergedRt = mergeRuntimeFields(prev, item);
+        return { ...item, ...mergedSize, ...mergedRt };
       });
     }
   } catch (err) {
@@ -702,11 +774,12 @@ async function handleRescanSizes() {
 
 let unlistenProfilesChanged: UnlistenFn | null = null;
 let unlistenSizeUpdated: UnlistenFn | null = null;
+let unlistenRuntimeChanged: UnlistenFn | null = null;
 let isUnmounted = false;
 
 onMounted(async () => {
   isUnmounted = false;
-  // 先注册全部事件监听（防首屏快速扫描完成事件在监听前丢失），并检查卸载标志避免快速切页泄漏
+  // 先注册全部事件监听（防首屏快速事件在监听前丢失），并检查卸载标志避免快速切页泄漏
   const u1 = await listen("profiles-changed", () => {
     fetchProfiles(true, true);
   });
@@ -745,8 +818,43 @@ onMounted(async () => {
   }
   unlistenSizeUpdated = u2;
 
+  const u3 = await listen<ProfileRuntimeChangedEvent>("profile-runtime-changed", (event) => {
+    const ev = event.payload;
+    const idx = profiles.value.findIndex((item) => item.id === ev.profile_id);
+    if (idx === -1) return;
+    const current = profiles.value[idx];
+    // 严格丢弃来自旧核心实例的运行态事件，并校验 revision 单调防乱序覆盖
+    if (
+      ev.storage_identity &&
+      current.runtime_storage_identity &&
+      ev.storage_identity !== current.runtime_storage_identity
+    ) {
+      return;
+    }
+    if (ev.revision < (current.runtime_revision ?? 0)) {
+      return;
+    }
+    profiles.value[idx] = {
+      ...current,
+      status: ev.status,
+      cdp_port: ev.cdp_port ?? null,
+      cdp_url: ev.cdp_url ?? null,
+      ws_endpoint: ev.ws_endpoint ?? null,
+      generation_id: ev.generation_id ?? null,
+      runtime_revision: ev.revision,
+      runtime_storage_identity: ev.storage_identity ?? current.runtime_storage_identity ?? null,
+      last_error: current.lifecycle === "error" ? current.last_error : (ev.last_error ?? null),
+    };
+  });
+  if (isUnmounted) {
+    u3();
+    return;
+  }
+  unlistenRuntimeChanged = u3;
+
   document.addEventListener("visibilitychange", handleVisibilityChange);
-  pollTimer = window.setInterval(() => fetchProfiles(true), 15000);
+  // 统一由 RuntimeMonitor 增量推送状态变更，此处仅保留 30 秒低频兜底轮询
+  pollTimer = window.setInterval(() => fetchProfiles(true), 30000);
   await fetchProfiles();
 });
 
@@ -764,6 +872,10 @@ onUnmounted(() => {
   if (unlistenSizeUpdated) {
     unlistenSizeUpdated();
     unlistenSizeUpdated = null;
+  }
+  if (unlistenRuntimeChanged) {
+    unlistenRuntimeChanged();
+    unlistenRuntimeChanged = null;
   }
 });
 </script>

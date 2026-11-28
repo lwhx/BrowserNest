@@ -69,6 +69,7 @@ where
 pub async fn list_profiles(
     state: State<'_, AppState>,
     refresh_sizes: Option<bool>,
+    force_runtime_refresh: Option<bool>,
 ) -> CmdResult<Vec<ProfileDetail>> {
     let maybe_core = state
         .core
@@ -83,9 +84,10 @@ pub async fn list_profiles(
         })
         .await;
     };
-    let force = refresh_sizes.unwrap_or(false);
+    let force_sizes = refresh_sizes.unwrap_or(false);
+    let force_rt = force_runtime_refresh.unwrap_or(false);
     run_blocking(move || {
-        core.list_profiles_with_options(force)
+        core.list_profiles_with_mode(force_rt, force_sizes)
             .map_err(|e| e.to_payload())
     })
     .await
@@ -104,11 +106,15 @@ pub async fn rescan_profile_sizes(
     .await
 }
 
-/// 为 CoreManager 绑定前端增量事件推送（`profile-size-updated` 等）
+/// 为 CoreManager 绑定前端增量事件推送（`profile-size-updated` 与 `profile-runtime-changed`）
 pub fn attach_core_event_sinks(app: &AppHandle, core: &CoreManager) {
     let ah_size = app.clone();
     core.set_size_event_sink(Arc::new(move |ev| {
         let _ = ah_size.emit("profile-size-updated", ev);
+    }));
+    let ah_rt = app.clone();
+    core.set_runtime_event_sink(Arc::new(move |ev| {
+        let _ = ah_rt.emit("profile-runtime-changed", ev);
     }));
 }
 
@@ -571,13 +577,12 @@ pub async fn configure_data_root(
         let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
         // 先校验并组装完 info 后再原子落盘 storage-config.json，落盘后无任何可失败步骤，杜绝磁盘与内存核心分裂
         commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
-        attach_core_event_sinks(&app_handle, &new_core);
-        minimize_slot.store(info.minimize_to_tray, Ordering::SeqCst);
-
-        // 安全停止旧核心的后台扫描服务后再切换槽位，防止旧目录任务污染新目录
+        // 先停止旧核心的后台扫描与运行态监控服务，再为新核心绑定事件回调，杜绝旧核心尾帧事件倒灌新实例
         if let Some(old_core) = core_guard.take() {
             old_core.shutdown_background_services();
         }
+        attach_core_event_sinks(&app_handle, &new_core);
+        minimize_slot.store(info.minimize_to_tray, Ordering::SeqCst);
         *core_guard = Some(new_core);
         drop(core_guard);
         if let Ok(mut wv) = wv2_slot.write() {
