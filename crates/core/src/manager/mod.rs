@@ -715,12 +715,14 @@ impl CoreManager {
         refresh_sizes: bool,
     ) -> CoreResult<Vec<ProfileDetail>> {
         let (rows, mut accounts_map) = self.db.list_live_profiles_with_accounts()?;
+        let row_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         let error_ids: Vec<String> = rows
             .iter()
             .filter(|r| r.lifecycle == ProfileLifecycle::Error)
             .map(|r| r.id.clone())
             .collect();
         let mut latest_errors = self.db.list_latest_errors_for_profiles(&error_ids)?;
+        let mut size_snaps = self.disk_usage.get_snapshots_batch(&row_ids);
         let rt_table = if force_runtime_refresh {
             self.runtime_monitor.refresh_now()
         } else {
@@ -747,7 +749,9 @@ impl CoreManager {
                 .profile_downloads_dir(&row.id)
                 .to_string_lossy()
                 .to_string();
-            let size_snap = self.disk_usage.get_snapshot(&row.id);
+            let size_snap = size_snaps
+                .remove(&row.id)
+                .unwrap_or_else(|| self.disk_usage.get_snapshot(&row.id));
             let is_high = idx < 24
                 || matches!(
                     snap.status,
@@ -1036,6 +1040,7 @@ impl CoreManager {
         refresh_sizes: bool,
     ) -> CoreResult<(Vec<ProfileDetail>, Option<usize>, bool, Option<String>)> {
         let mut page_res = self.db.query_profiles_page(query)?;
+        let page_ids: Vec<String> = page_res.items.iter().map(|r| r.id.clone()).collect();
         let error_ids: Vec<String> = page_res
             .items
             .iter()
@@ -1043,6 +1048,7 @@ impl CoreManager {
             .map(|r| r.id.clone())
             .collect();
         let mut latest_errors = self.db.list_latest_errors_for_profiles(&error_ids)?;
+        let mut size_snaps = self.disk_usage.get_snapshots_batch(&page_ids);
         let rt_table = if force_runtime_refresh {
             self.runtime_monitor.refresh_now()
         } else {
@@ -1069,7 +1075,9 @@ impl CoreManager {
                 .profile_downloads_dir(&row.id)
                 .to_string_lossy()
                 .to_string();
-            let size_snap = self.disk_usage.get_snapshot(&row.id);
+            let size_snap = size_snaps
+                .remove(&row.id)
+                .unwrap_or_else(|| self.disk_usage.get_snapshot(&row.id));
             let is_high = idx < 24
                 || matches!(
                     snap.status,

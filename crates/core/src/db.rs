@@ -551,7 +551,7 @@ impl Database {
         Ok(rows)
     }
 
-    /// 在单次只读事务快照内同时获取全部未删除环境与仅属于存活环境的账号标签（排除已删/已清除历史脏标签）
+    /// 在单次只读事务快照内同时获取全部未删除环境与仅属于存活环境的账号标签（物理 rowid 顺序扫描，零 JOIN 零临时排序）
     #[allow(clippy::type_complexity)]
     pub fn list_live_profiles_with_accounts(
         &self,
@@ -565,20 +565,20 @@ impl Database {
                 .collect::<Result<Vec<_>, _>>()?;
             collected
         };
+        let live_ids: std::collections::HashSet<&str> =
+            rows.iter().map(|r| r.id.as_str()).collect();
         let mut accounts_map: HashMap<String, Vec<String>> = HashMap::with_capacity(rows.len());
-        {
+        if !live_ids.is_empty() {
             let mut stmt = tx.prepare_cached(
-                "SELECT a.profile_id, a.label
-                 FROM profile_accounts a
-                 INNER JOIN profiles p ON p.id = a.profile_id
-                 WHERE p.lifecycle NOT IN ('deleted','purged')
-                 ORDER BY a.rowid ASC",
+                "SELECT profile_id, label FROM profile_accounts ORDER BY rowid ASC",
             )?;
             let iter =
                 stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             for item in iter {
                 let (pid, label) = item?;
-                accounts_map.entry(pid).or_default().push(label);
+                if live_ids.contains(pid.as_str()) {
+                    accounts_map.entry(pid).or_default().push(label);
+                }
             }
         }
         tx.finish()?;

@@ -265,7 +265,70 @@ impl DiskUsageService {
         }
     }
 
-    /// 批量安排所有 `Pending` / `Stale` / 冷却期满的 `Error` 环境的后台体积扫描（有效期内 Ready 环境不重复扫描）
+    /// 批量 O(N) 单次加锁读取多个环境的磁盘体积缓存快照（将 2000 次逐条加锁压降为 1 次，消除高并发列表刷新锁竞争）
+    pub fn get_snapshots_batch(&self, profile_ids: &[String]) -> HashMap<String, DiskUsageSnapshot> {
+        let mut out = HashMap::with_capacity(profile_ids.len());
+        if profile_ids.is_empty() {
+            return out;
+        }
+        let ttl = self
+            .shared
+            .ttl
+            .read()
+            .map(|g| *g)
+            .unwrap_or(DEFAULT_DISK_USAGE_TTL);
+        let mut hits = 0u64;
+
+        if let Ok(mut cache) = self.shared.cache.lock() {
+            for pid in profile_ids {
+                if let Some(entry) = cache.get_mut(pid) {
+                    if entry.storage_identity == self.shared.storage_identity {
+                        if entry.scan_status == DiskSizeStatus::Ready {
+                            let expired = entry
+                                .calculated_instant
+                                .is_none_or(|ts| ts.elapsed() >= ttl);
+                            if expired {
+                                entry.scan_status = DiskSizeStatus::Stale;
+                            } else {
+                                hits += 1;
+                            }
+                        }
+                        out.insert(
+                            pid.clone(),
+                            DiskUsageSnapshot {
+                                profile_id: entry.profile_id.clone(),
+                                size_bytes: entry.size_bytes,
+                                calculated_at: entry.calculated_at.clone(),
+                                scan_status: entry.scan_status,
+                                storage_identity: entry.storage_identity.clone(),
+                                revision: entry.revision,
+                                last_error: entry.last_error.clone(),
+                            },
+                        );
+                        continue;
+                    }
+                }
+                out.insert(
+                    pid.clone(),
+                    DiskUsageSnapshot {
+                        profile_id: pid.clone(),
+                        size_bytes: 0,
+                        calculated_at: None,
+                        scan_status: DiskSizeStatus::Pending,
+                        storage_identity: self.shared.storage_identity.clone(),
+                        revision: 0,
+                        last_error: None,
+                    },
+                );
+            }
+        }
+        if hits > 0 {
+            self.shared.cache_hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        out
+    }
+
+    /// 批量安排所有 `Pending` / `Stale` / 冷却期满的 `Error` 环境的后台体积扫描（有效期内 Ready 环境不重复扫描；单次过滤已排队/在途任务避免重复抢锁）
     pub fn schedule_missing_or_stale(
         &self,
         high_priority_ids: &[String],
@@ -274,13 +337,34 @@ impl DiskUsageService {
         if self.shared.shutdown_fast.load(Ordering::SeqCst) {
             return 0;
         }
+        // 单次获取 scheduler 锁快速剔除已排队或在途任务，高负载列表刷新时零冗余逐条抢锁
+        let (pending_high, pending_normal): (Vec<&String>, Vec<&String>) = {
+            let Ok(sched) = self.shared.scheduler.lock() else {
+                return 0;
+            };
+            if sched.shutdown {
+                return 0;
+            }
+            let h = high_priority_ids
+                .iter()
+                .filter(|id| !sched.queued.contains_key(*id) && !sched.active.contains_key(*id))
+                .collect();
+            let n = normal_priority_ids
+                .iter()
+                .filter(|id| !sched.queued.contains_key(*id) && !sched.active.contains_key(*id))
+                .collect();
+            (h, n)
+        };
+        if pending_high.is_empty() && pending_normal.is_empty() {
+            return 0;
+        }
         let mut scheduled = 0usize;
-        for id in high_priority_ids {
+        for id in pending_high {
             if self.enqueue_if_needed(id, true, false) {
                 scheduled += 1;
             }
         }
-        for id in normal_priority_ids {
+        for id in pending_normal {
             if self.enqueue_if_needed(id, false, false) {
                 scheduled += 1;
             }
