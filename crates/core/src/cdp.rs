@@ -4,7 +4,7 @@ use browsernest_protocol::CDP_LOOPBACK_HOST;
 use serde::Deserialize;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Brave CDP `/json/version` 返回的关键信息
 #[derive(Debug, Clone, Deserialize)]
@@ -65,7 +65,7 @@ pub fn listener_owned_by(port: u16, pid: u32) -> bool {
         if !(4..=16 * 1024 * 1024).contains(&bytes) {
             return false;
         }
-        let mut table = vec![0u32; (bytes as usize + 3) / 4];
+        let mut table = vec![0u32; (bytes as usize).div_ceil(4)];
         let status = unsafe {
             GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut bytes, 0, AF_INET, OWNER_PID_LISTENER, 0)
         };
@@ -80,7 +80,7 @@ pub fn listener_owned_by(port: u16, pid: u32) -> bool {
             return false;
         }
         let mut found = false;
-        for row in table[1..1 + count * 6].chunks_exact(6) {
+        for row in table[1..1 + count * 6].as_chunks::<6>().0 {
             let raw = row[2].to_ne_bytes();
             if u16::from_be_bytes([raw[0], raw[1]]) != port {
                 continue;
@@ -98,7 +98,7 @@ pub fn listener_owned_by(port: u16, pid: u32) -> bool {
 
 fn valid_browser_ws(url: &str, port: u16) -> bool {
     let prefix = format!("ws://127.0.0.1:{port}/devtools/browser/");
-    url.strip_prefix(&prefix).map_or(false, |id| {
+    url.strip_prefix(&prefix).is_some_and(|id| {
         !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
 }
@@ -128,10 +128,14 @@ pub fn build_cdp_url(port: u16) -> String {
 /// 直接走回环 TCP Socket，完全不受用户系统代理或 VPN 配置干扰；
 /// 按 `Content-Length` 精准读取响应体，避免 Chromium DevTools 保持 Keep-Alive 导致 `read_to_end` 超时丢数据。
 pub fn probe_cdp_version(port: u16, timeout: Duration) -> Option<CdpVersionInfo> {
+    let deadline = Instant::now() + timeout;
     let addr: SocketAddr = format!("{CDP_LOOPBACK_HOST}:{port}").parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let rem_write = deadline.saturating_duration_since(Instant::now());
+    if rem_write.is_zero() {
+        return None;
+    }
+    let _ = stream.set_write_timeout(Some(rem_write));
 
     let req = format!(
         "GET /json/version HTTP/1.1\r\nHost: {CDP_LOOPBACK_HOST}:{port}\r\nConnection: close\r\n\r\n"
@@ -143,6 +147,11 @@ pub fn probe_cdp_version(port: u16, timeout: Duration) -> Option<CdpVersionInfo>
     let mut expected_total: Option<usize> = None;
 
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {

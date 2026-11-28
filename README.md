@@ -47,6 +47,12 @@ browsernest-cli status --id <UUID> --json
 browsernest-cli close --current --json
 browsernest-cli close --name "抖音-01" --json
 browsernest-cli close --id <UUID> --json
+
+# 7. 多 AI 任务并发保护：申请/续期/释放独占租约，以及断连后按 request_id 查结果
+browsernest-cli lease acquire --name "抖音-01" --owner "hermes-task" --ttl-secs 180 --json
+browsernest-cli lease heartbeat --lease-id <LEASE_ID> --json
+browsernest-cli lease release --lease-id <LEASE_ID> --json
+browsernest-cli request-status --request-id <REQUEST_ID> --json
 ```
 
 ## 稳定性分支：重要兼容性说明

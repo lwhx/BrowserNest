@@ -4,8 +4,8 @@ use browsernest_core::brave::detect_brave;
 use browsernest_core::ipc::start_pipe_server;
 use browsernest_core::logging::{init_file_logging, WorkerGuard};
 use browsernest_core::storage::{
-    initialize_or_attach_data_root, list_eligible_volumes, normalize_path_for_compare,
-    resolve_and_prepare_app_data_dir, EligibleVolume,
+    commit_storage_locator, list_eligible_volumes, normalize_path_for_compare,
+    prepare_data_root_without_saving, resolve_and_prepare_app_data_dir, EligibleVolume,
 };
 use browsernest_core::system::{
     get_auto_start_enabled, get_cli_path_status, set_cli_in_user_path,
@@ -14,8 +14,8 @@ use browsernest_core::CoreManager;
 use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
     CliPathStatus, CloseResult, DeleteResult, ErrorCode, ErrorPayload, ErrorProfileAction,
-    IpcRequest, OpenResult, ProfileDetail, ProfileStatus, PurgeResult, RestoreResult, StorageInfo,
-    TrashedProfile, DEFAULT_CDP_PORT,
+    IpcRequest, OpenResult, ProfileDetail, ProfileStatus, PurgeResult, RestoreResult,
+    RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile, DEFAULT_CDP_PORT,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -141,12 +141,19 @@ pub async fn open_profile(
     state: State<'_, AppState>,
     id: String,
     switch_if_busy: Option<bool>,
+    expected_running_id: Option<String>,
 ) -> CmdResult<OpenResult> {
     let core = state.require_core()?;
     let switch = switch_if_busy.unwrap_or(false);
     run_blocking(move || {
-        core.open_profile_with_options(&id, switch, "gui")
-            .map_err(|e| e.to_payload())
+        core.open_profile_guarded(
+            &id,
+            switch,
+            expected_running_id.as_deref(),
+            None,
+            "gui",
+        )
+        .map_err(|e| e.to_payload())
     })
     .await
 }
@@ -217,9 +224,11 @@ pub async fn backup_profile(state: State<'_, AppState>, id: String) -> CmdResult
 pub async fn pick_and_restore_backup(
     state: State<'_, AppState>,
     id: String,
+    allow_legacy_without_manifest: Option<bool>,
 ) -> CmdResult<Option<BackupRestoreResult>> {
     let core = state.require_core()?;
     let backups_dir = core.storage().backups_dir();
+    let allow_legacy = allow_legacy_without_manifest.unwrap_or(false);
     run_blocking(move || {
         let mut picker = rfd::FileDialog::new()
             .set_title("选择要恢复的 BrowserNest 冷备份 ZIP 文件")
@@ -231,9 +240,51 @@ pub async fn pick_and_restore_backup(
             return Ok(None);
         };
         let res = core
-            .restore_profile_from_backup(&id, &zip_file)
+            .restore_profile_from_backup_with_options(&id, &zip_file, allow_legacy)
             .map_err(|e| e.to_payload())?;
         Ok(Some(res))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn list_rollback_snapshots(
+    state: State<'_, AppState>,
+    id: String,
+) -> CmdResult<Vec<RollbackSnapshot>> {
+    let core = state.require_core()?;
+    run_blocking(move || {
+        core.list_profile_rollback_snapshots(&id)
+            .map_err(|e| e.to_payload())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn restore_rollback_snapshot(
+    state: State<'_, AppState>,
+    id: String,
+    snapshot_name: String,
+) -> CmdResult<serde_json::Value> {
+    let core = state.require_core()?;
+    run_blocking(move || {
+        core.restore_profile_rollback_snapshot(&id, &snapshot_name)
+            .map_err(|e| e.to_payload())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn purge_rollback_snapshot(
+    state: State<'_, AppState>,
+    id: String,
+    snapshot_name: String,
+    confirmed: bool,
+) -> CmdResult<SnapshotPurgeResult> {
+    let core = state.require_core()?;
+    run_blocking(move || {
+        core.purge_profile_rollback_snapshot(&id, &snapshot_name, confirmed)
+            .map_err(|e| e.to_payload())
     })
     .await
 }
@@ -450,15 +501,21 @@ pub fn configure_data_root(
             return Err(ErrorPayload::new(ErrorCode::ProfileBusy, "请先确认全部环境已停止，再重新定位数据目录。"));
         }
     }
+    // 两阶段提交存储配置：先校验准备并初始化新 CoreManager，全部成功后再原子落盘 storage-config.json，
+    // 防止新核心启动失败却已覆盖磁盘配置导致内存与磁盘分裂。
     let verified =
-        initialize_or_attach_data_root(&chosen_path, true).map_err(|e| e.to_payload())?;
-    if let Some(guard) = init_file_logging(&verified.logs_dir()) {
+        prepare_data_root_without_saving(&chosen_path, true).map_err(|e| e.to_payload())?;
+    let verified_for_commit = verified.clone();
+    let new_wv2 = verified.webview2_dir();
+    let logs_dir = verified.logs_dir();
+    let new_core = Arc::new(CoreManager::new(verified).map_err(|e| e.to_payload())?);
+    commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
+
+    if let Some(guard) = init_file_logging(&logs_dir) {
         if let Ok(mut lg) = state.log_guard.lock() {
             *lg = Some(guard);
         }
     }
-    let new_wv2 = verified.webview2_dir();
-    let new_core = Arc::new(CoreManager::new(verified).map_err(|e| e.to_payload())?);
     let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
     state
         .minimize_to_tray

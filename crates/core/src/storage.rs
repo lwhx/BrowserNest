@@ -199,6 +199,23 @@ pub fn normalize_path_for_compare(path: &Path) -> String {
     trimmed.to_lowercase()
 }
 
+/// 优先解析真实文件系统规范路径（展开 8.3 短文件名 / 盘符大小写 / subst 等），
+/// 路径尚不存在时回退至字符串规范化比对（防等价路径误判）
+pub fn canonical_path_for_compare(path: &Path) -> String {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return normalize_path_for_compare(&canon);
+    }
+    if let Ok(canon) = fs::canonicalize(to_extended_path(path)) {
+        return normalize_path_for_compare(&canon);
+    }
+    normalize_path_for_compare(path)
+}
+
+/// 判断两个路径是否指向同一真实文件系统目标
+pub fn paths_refer_same_target(a: &Path, b: &Path) -> bool {
+    canonical_path_for_compare(a) == canonical_path_for_compare(b)
+}
+
 /// 查询路径所在卷的根路径、卷 GUID、序列号与文件系统名称
 #[derive(Debug, Clone)]
 pub struct VolumeIdentity {
@@ -533,8 +550,8 @@ pub fn check_no_reparse_points_in_ancestors(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// 初始化或关联指定的 Brave 用户数据根目录，并将定位配置写入 `<exe目录>\data\storage-config.json`
-pub fn initialize_or_attach_data_root(
+/// 两阶段配置阶段 1：校验并准备 Brave 用户数据根目录，但不立即覆盖 `storage-config.json`
+pub fn prepare_data_root_without_saving(
     raw_input: &str,
     allow_existing_marker: bool,
 ) -> CoreResult<VerifiedStorage> {
@@ -622,13 +639,26 @@ pub fn initialize_or_attach_data_root(
     // 若 `data\browsernest.sqlite3` 已存在，铁律绝不覆盖。
     let _ = migrate_legacy_db_if_missing(&app_data_dir, &root_path)?;
 
-    save_storage_locator_to_file(&app_data_dir, &locator)?;
-
     Ok(VerifiedStorage {
         app_data_dir,
         locator,
         data_root: root_path,
     })
+}
+
+/// 两阶段配置阶段 2：将已核验通过的定位配置原子写入 `<exe目录>\data\storage-config.json`
+pub fn commit_storage_locator(storage: &VerifiedStorage) -> CoreResult<()> {
+    save_storage_locator_to_file(&storage.app_data_dir, &storage.locator)
+}
+
+/// 初始化或关联指定的 Brave 用户数据根目录，并将定位配置写入 `<exe目录>\data\storage-config.json`
+pub fn initialize_or_attach_data_root(
+    raw_input: &str,
+    allow_existing_marker: bool,
+) -> CoreResult<VerifiedStorage> {
+    let verified = prepare_data_root_without_saving(raw_input, allow_existing_marker)?;
+    commit_storage_locator(&verified)?;
+    Ok(verified)
 }
 
 /// 若 `<exe目录>\data\browsernest.sqlite3` 不存在，但所关联的旧 Brave 根目录中存在旧版数据库，
@@ -644,20 +674,36 @@ pub fn migrate_legacy_db_if_missing(app_data_dir: &Path, legacy_root: &Path) -> 
         return Ok(false);
     }
 
-    // SQLite VACUUM INTO produces a consistent standalone snapshot including
-    // committed WAL content, rather than copying database and WAL separately.
+    // 使用 SQLite VACUUM INTO 生成包含已提交 WAL 内容的完整一致快照，避免直接拷贝主库与 WAL 不一致
     let tmp_db = app_data_dir.join(format!(".db-migration-{}.sqlite3", Uuid::new_v4()));
     let result = (|| -> CoreResult<()> {
-        let conn = rusqlite::Connection::open_with_flags(&legacy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let conn = rusqlite::Connection::open_with_flags(
+            &legacy_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute("VACUUM INTO ?1", rusqlite::params![tmp_db.to_string_lossy().as_ref()])?;
-        let check = rusqlite::Connection::open_with_flags(&tmp_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.execute(
+            "VACUUM INTO ?1",
+            rusqlite::params![tmp_db.to_string_lossy().as_ref()],
+        )?;
+        let check = rusqlite::Connection::open_with_flags(
+            &tmp_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
         let integrity: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         if integrity != "ok" {
-            return Err(CoreError::new(ErrorCode::StorageError, "旧数据库迁移完整性检查失败。"));
+            return Err(CoreError::new(
+                ErrorCode::StorageError,
+                "旧数据库迁移完整性检查失败。",
+            ));
         }
         drop(check);
-        fs::File::open(&tmp_db)?.sync_all()?;
+        // Windows 下 FlushFileBuffers(sync_all) 需要写权限句柄，不能使用只读 File::open
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_db)?
+            .sync_all()?;
         fs::rename(&tmp_db, &target_db)?;
         Ok(())
     })();

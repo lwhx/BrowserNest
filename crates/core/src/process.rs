@@ -1,7 +1,7 @@
 //! Windows 进程枚举、PEB 命令行读取、主进程归属核验、窗口定位与优雅关闭。
 
 use crate::error::{CoreError, CoreResult};
-use crate::storage::{normalize_path_for_compare, wide_buf_to_string};
+use crate::storage::wide_buf_to_string;
 use browsernest_protocol::ErrorCode;
 use std::ffi::c_void;
 use std::path::Path;
@@ -391,7 +391,10 @@ pub fn split_windows_command_line(cmdline: &str) -> Vec<String> {
     result
 }
 
-/// 枚举当前 Windows 会话内所有 `brave.exe` 进程并读取其详细信息
+/// 枚举全机所有 `brave.exe` 进程并读取其详细信息（跨会话安全核验）：
+/// - 对同会话进程正常读取命令行与归属目录；
+/// - 对跨会话或无法取得会话 ID 的 `brave.exe` 同样纳入枚举（若无权读取命令行则 `access_denied = true`），
+///   确保删除、备份、恢复及切号等破坏性操作绝不会因跨会话漏检而误判为已停止。
 pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProcessInfo>> {
     let my_session = current_windows_session_id()?;
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|e| {
@@ -414,8 +417,26 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
             let pid = entry.th32ProcessID;
             let mut proc_sid = 0u32;
             let sid_ok = unsafe { ProcessIdToSessionId(pid, &mut proc_sid) } != 0;
-            if sid_ok && proc_sid == my_session {
-                list.push(inspect_brave_process(pid, proc_sid));
+            if sid_ok {
+                let mut info = inspect_brave_process(pid, proc_sid);
+                // 若位于其他 Windows 会话且无法读出归属目录，强制按未知权限保守拦截
+                if proc_sid != my_session && info.user_data_dir.is_none() {
+                    info.access_denied = true;
+                }
+                list.push(info);
+            } else {
+                // 无法解析会话 ID 的 brave.exe 同样不能静默忽略，保守标记为不可核验
+                list.push(BraveProcessInfo {
+                    pid,
+                    creation_filetime: None,
+                    exe_path: None,
+                    session_id: u32::MAX,
+                    command_line: None,
+                    user_data_dir: None,
+                    cdp_port: None,
+                    is_child_type: false,
+                    access_denied: true,
+                });
             }
         }
         has_next = unsafe { Process32NextW(snap, &mut entry).is_ok() };
@@ -439,7 +460,7 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
             }
             // A readable process handle does not guarantee a readable command line.
             // Treat an unreadable process as unknown rather than absent.
-            let access_denied = command_line.as_ref().map_or(true, |s| s.trim().is_empty());
+            let access_denied = command_line.as_ref().is_none_or(|s| s.trim().is_empty());
             let parsed = command_line
                 .as_deref()
                 .map(parse_brave_command_line)
@@ -494,7 +515,6 @@ pub fn find_main_processes_for_profile(
     all_brave: &[BraveProcessInfo],
     expected_user_data_dir: &Path,
 ) -> (Vec<BraveProcessInfo>, bool) {
-    let target_norm = normalize_path_for_compare(expected_user_data_dir);
     let mut matched = Vec::new();
     let mut any_access_denied = false;
 
@@ -507,7 +527,7 @@ pub fn find_main_processes_for_profile(
             continue;
         }
         if let Some(ref ud) = proc.user_data_dir {
-            if normalize_path_for_compare(Path::new(ud)) == target_norm {
+            if crate::storage::paths_refer_same_target(Path::new(ud), expected_user_data_dir) {
                 matched.push(proc.clone());
             }
         }

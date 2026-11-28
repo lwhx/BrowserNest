@@ -362,6 +362,12 @@ pub fn update_stopped_profile_preferences(
                     }
                 }
             }
+        } else if let Some(b) = obj.get_mut("browser").and_then(|v| v.as_object_mut()) {
+            // 用户主动清除主题色时，同步移除 Brave Preferences 中的自定义配色
+            if let Some(t) = b.get_mut("theme").and_then(|v| v.as_object_mut()) {
+                t.remove("user_color2");
+                t.remove("color_variant2");
+            }
         }
     }
 
@@ -373,4 +379,89 @@ pub fn update_stopped_profile_preferences(
         let _ = fs::remove_file(&tmp_path);
     }
     Ok(())
+}
+
+/// 同步已停机环境的 `Preferences` 中的默认下载路径（用于更换数据根目录或冷启动前纠偏）
+pub fn sync_profile_downloads_directory(
+    user_data_dir: &Path,
+    downloads_dir: &Path,
+) -> CoreResult<()> {
+    let prefs_path = to_extended_path(&user_data_dir.join("Default").join("Preferences"));
+    if !prefs_path.exists() {
+        return Ok(());
+    }
+    let raw = match fs::read_to_string(&prefs_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    let mut root: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Ok(()),
+    };
+
+    let dl_str = downloads_dir.to_string_lossy().to_string();
+    let mut changed = false;
+    if let Some(obj) = root.as_object_mut() {
+        let dl_obj = obj.entry("download").or_insert_with(|| json!({}));
+        if let Some(d) = dl_obj.as_object_mut() {
+            if d.get("default_directory").and_then(|v| v.as_str()) != Some(dl_str.as_str()) {
+                d.insert("default_directory".into(), Value::String(dl_str.clone()));
+                changed = true;
+            }
+        }
+        let sf_obj = obj.entry("savefile").or_insert_with(|| json!({}));
+        if let Some(s) = sf_obj.as_object_mut() {
+            if s.get("default_directory").and_then(|v| v.as_str()) != Some(dl_str.as_str()) {
+                s.insert("default_directory".into(), Value::String(dl_str));
+                changed = true;
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(());
+    }
+
+    let tmp_path = to_extended_path(&user_data_dir.join("Default").join("Preferences.dl.tmp"));
+    if fs::write(&tmp_path, serde_json::to_string(&root)?).is_ok()
+        && fs::rename(&tmp_path, &prefs_path).is_err()
+    {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_preferences_theme_clear_and_download_sync() {
+        let base = std::env::temp_dir().join(format!("bn_brave_prefs_{}", Uuid::new_v4()));
+        let ud = base.join("user-data");
+        let dl1 = base.join("dl1");
+        let dl2 = base.join("dl2");
+        fs::create_dir_all(&ud).unwrap();
+
+        seed_brave_preferences(&ud, &dl1, "账号-01", Some("#E11D48")).unwrap();
+        let prefs_file = ud.join("Default").join("Preferences");
+        let v1: Value = serde_json::from_str(&fs::read_to_string(&prefs_file).unwrap()).unwrap();
+        assert!(v1["browser"]["theme"]["user_color2"].is_i64());
+        assert_eq!(v1["download"]["default_directory"], dl1.to_string_lossy().as_ref());
+
+        // Bug 20：清除主题色应移除 user_color2 / color_variant2
+        update_stopped_profile_preferences(&ud, "账号-01-改", None).unwrap();
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&prefs_file).unwrap()).unwrap();
+        assert_eq!(v2["profile"]["name"], "账号-01-改");
+        assert!(v2["browser"]["theme"].get("user_color2").is_none());
+
+        // Bug 12：同步下载路径应更新 download 与 savefile
+        sync_profile_downloads_directory(&ud, &dl2).unwrap();
+        let v3: Value = serde_json::from_str(&fs::read_to_string(&prefs_file).unwrap()).unwrap();
+        assert_eq!(v3["download"]["default_directory"], dl2.to_string_lossy().as_ref());
+        assert_eq!(v3["savefile"]["default_directory"], dl2.to_string_lossy().as_ref());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

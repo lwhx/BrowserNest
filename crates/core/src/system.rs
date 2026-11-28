@@ -22,20 +22,38 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
 };
 
-/// 统计目录总体积（使用扩展长度路径，防止超长路径报错）
+/// 统计目录总体积（使用扩展长度路径与 `symlink_metadata`，过滤重解析点/Junction 防止循环引用）
 pub fn compute_dir_size_bytes(dir: &Path) -> u64 {
+    compute_dir_size_bounded(dir, 0)
+}
+
+fn compute_dir_size_bounded(dir: &Path, depth: usize) -> u64 {
+    const MAX_DIR_DEPTH: usize = 64;
+    if depth > MAX_DIR_DEPTH {
+        return 0;
+    }
     let ext = to_extended_path(dir);
+    let Ok(dir_meta) = fs::symlink_metadata(&ext) else {
+        return 0;
+    };
+    if dir_meta.file_attributes() & 0x400 != 0 {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(&ext) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
         let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            // 严格跳过 Windows 符号链接与 Directory Junction（FILE_ATTRIBUTE_REPARSE_POINT = 0x400）
+            if meta.file_attributes() & 0x400 != 0 || meta.file_type().is_symlink() {
+                continue;
+            }
             if meta.is_file() {
                 total = total.saturating_add(meta.len());
-            } else if meta.is_dir() && !meta.file_type().is_symlink() {
-                total = total.saturating_add(compute_dir_size_bytes(&p));
+            } else if meta.is_dir() {
+                total = total.saturating_add(compute_dir_size_bounded(&p, depth + 1));
             }
         }
     }
@@ -260,10 +278,37 @@ fn get_user_desktop_dir() -> CoreResult<PathBuf> {
 }
 
 /// Create a shortcut targeting the controlled CLI, never Brave directly.
+/// 若同名 `.lnk` 已被其他环境占用，自动附加短 UUID 后缀防止重名覆盖。
 pub fn create_brave_desktop_shortcut(profile_name: &str, uuid: &str) -> CoreResult<String> {
     let desktop = get_user_desktop_dir()?;
     let safe_name = sanitize_shortcut_filename(profile_name);
-    let lnk_path = desktop.join(format!("Brave - {safe_name}.lnk"));
+    let short_id: String = uuid.chars().take(8).collect();
+    let default_lnk = desktop.join(format!("Brave - {safe_name}.lnk"));
+    let lnk_path = if default_lnk.exists() {
+        // 若已存在同名快捷方式，检查其内容是否包含本 UUID；否则加短 UUID 避免覆盖其他环境的快捷方式
+        let owned_by_self = fs::read(&default_lnk)
+            .map(|bytes| {
+                let ascii_match = bytes
+                    .windows(uuid.len())
+                    .any(|w| w.eq_ignore_ascii_case(uuid.as_bytes()));
+                let utf16_uuid: Vec<u8> = uuid
+                    .encode_utf16()
+                    .flat_map(|c| c.to_le_bytes())
+                    .collect();
+                let utf16_match = bytes
+                    .windows(utf16_uuid.len())
+                    .any(|w| w == utf16_uuid.as_slice());
+                ascii_match || utf16_match
+            })
+            .unwrap_or(false);
+        if owned_by_self {
+            default_lnk
+        } else {
+            desktop.join(format!("Brave - {safe_name} ({short_id}).lnk"))
+        }
+    } else {
+        default_lnk
+    };
     let cli_exe = std::env::current_exe()?.with_file_name("browsernest-cli.exe");
     if !cli_exe.is_file() {
         return Err(CoreError::new(ErrorCode::CoreUnavailable, "未找到同目录 browsernest-cli.exe，请先完成便携打包。"));
@@ -536,6 +581,8 @@ pub fn backup_user_data_to_zip(
         let mut zip = ZipWriter::new(file);
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(0o600).large_file(true);
         let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        let free_space = get_free_space_bytes(parent)?;
         let mut stack = vec![(user_data_dir.to_path_buf(), String::new())];
         while let Some((dir, prefix)) = stack.pop() {
             for entry in fs::read_dir(to_extended_path(&dir))? {
@@ -551,6 +598,18 @@ pub fn backup_user_data_to_zip(
                 if meta.is_dir() {
                     stack.push((path, rel));
                 } else if meta.is_file() {
+                    if count + 1 >= MAX_RESTORE_FILES {
+                        return Err(CoreError::new(ErrorCode::StorageError, "备份文件数超出安全上限，已中止备份。"));
+                    }
+                    total_bytes = total_bytes
+                        .checked_add(meta.len())
+                        .ok_or_else(|| CoreError::new(ErrorCode::StorageError, "备份体积计算溢出。"))?;
+                    if total_bytes > MAX_RESTORE_BYTES {
+                        return Err(CoreError::new(ErrorCode::StorageError, "备份总体积超出安全上限，已中止备份。"));
+                    }
+                    if total_bytes.saturating_add(64 * 1024 * 1024) > free_space {
+                        return Err(CoreError::new(ErrorCode::InsufficientSpace, "备份目标磁盘剩余空间不足，已中止备份。"));
+                    }
                     let mut src = fs::File::open(to_extended_path(&path))?;
                     zip.start_file(&rel, options).map_err(|e| CoreError::new(ErrorCode::StorageError, format!("ZIP 条目写入失败：{e}")))?;
                     let copied = std::io::copy(&mut src, &mut zip)?;
@@ -632,7 +691,23 @@ pub fn recover_interrupted_restore(user_data_dir: &Path) -> CoreResult<()> {
 }
 
 /// 从冷备份 ZIP 安全还原 `user-data`（防 Zip Slip 路径穿越 + 先解压暂存再原子替换，失败回滚原数据）
-pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path, profile_id: &str) -> CoreResult<usize> {
+///
+/// 当 `allow_legacy_without_manifest = true` 时，在人工显式确认的前提下兼容导入旧版无 `.browsernest-backup.json` 清单的合法 Brave 备份，
+/// 但仍强制校验路径安全、防 Zip Slip、必含 `Default/Preferences`、大小与磁盘空间上限。
+pub fn restore_user_data_from_zip(
+    zip_path: &Path,
+    user_data_dir: &Path,
+    profile_id: &str,
+) -> CoreResult<usize> {
+    restore_user_data_from_zip_with_options(zip_path, user_data_dir, profile_id, false)
+}
+
+pub fn restore_user_data_from_zip_with_options(
+    zip_path: &Path,
+    user_data_dir: &Path,
+    profile_id: &str,
+    allow_legacy_without_manifest: bool,
+) -> CoreResult<usize> {
     check_no_reparse_points_in_ancestors(user_data_dir)?;
     if !user_data_dir.is_dir() {
         return Err(CoreError::new(ErrorCode::StorageUnavailable, "目标数据目录缺失；请先处理未完成恢复或重新定位数据。"));
@@ -656,17 +731,32 @@ pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path, profile
         ));
     }
 
-    // Validate backup identity, every path and declared expansion size before touching original data.
-    let manifest: BackupManifest = {
-        let entry = archive.by_name(BACKUP_MANIFEST).map_err(|_| CoreError::new(ErrorCode::InvalidArgument, "旧版或未知来源 ZIP 缺少环境身份清单，拒绝自动覆盖。"))?;
-        if entry.size() > 16384 { return Err(CoreError::new(ErrorCode::InvalidArgument, "备份清单过大。")); }
-        serde_json::from_reader(entry.take(16384))?
+    // 校验备份清单与归属身份；若启用旧版兼容导入，仅在清单缺失时放行，但只要清单存在就必须严格匹配 profile_id
+    let manifest_opt: Option<BackupManifest> = match archive.by_name(BACKUP_MANIFEST) {
+        Ok(entry) => {
+            if entry.size() > 16384 {
+                return Err(CoreError::new(ErrorCode::InvalidArgument, "备份清单过大。"));
+            }
+            let parsed: BackupManifest = serde_json::from_reader(entry.take(16384))?;
+            Some(parsed)
+        }
+        Err(_) if allow_legacy_without_manifest => None,
+        Err(_) => {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                "旧版或未知来源 ZIP 缺少环境身份清单，拒绝自动覆盖；如确认为旧版合法备份，请勾选“兼容导入旧版备份”后重试。",
+            ));
+        }
     };
-    if manifest.version != 1 || manifest.profile_id != profile_id {
-        return Err(CoreError::new(ErrorCode::InvalidArgument, "备份 UUID 与当前环境不一致，已拒绝覆盖。"));
-    }
-    if archive.len() > MAX_RESTORE_FILES || archive.len() != manifest.file_count + 1 {
-        return Err(CoreError::new(ErrorCode::InvalidArgument, "备份文件数量不合法。"));
+    if let Some(ref manifest) = manifest_opt {
+        if manifest.version != 1 || manifest.profile_id != profile_id {
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "备份 UUID 与当前环境不一致，已拒绝覆盖。"));
+        }
+        if archive.len() > MAX_RESTORE_FILES || archive.len() != manifest.file_count + 1 {
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "备份文件数量不合法。"));
+        }
+    } else if archive.len() > MAX_RESTORE_FILES {
+        return Err(CoreError::new(ErrorCode::InvalidArgument, "旧版备份文件数量超出安全上限。"));
     }
     let mut has_prefs = false;
     let mut total = 0u64;
@@ -683,7 +773,7 @@ pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path, profile
         if !names.insert(norm.clone()) {
             return Err(CoreError::new(ErrorCode::UnsafePath, "ZIP 包含重复文件名。"));
         }
-        if entry.unix_mode().map_or(false, |m| m & 0o170000 == 0o120000) {
+        if entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
             return Err(CoreError::new(ErrorCode::UnsafePath, "ZIP 包含符号链接。"));
         }
         if norm == "default/preferences" && !entry.is_dir() { has_prefs = true; }
@@ -771,6 +861,105 @@ pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path, profile
     Ok(restored_files)
 }
 
+/// 校验并解析受控的恢复前保底快照目录（仅允许 `.user-data-rollback-<uuid>`）
+fn resolve_validated_rollback_snapshot(profile_dir: &Path, snapshot_name: &str) -> CoreResult<PathBuf> {
+    let trimmed = snapshot_name.trim();
+    let Some(id) = trimmed.strip_prefix(".user-data-rollback-") else {
+        return Err(CoreError::new(ErrorCode::UnsafePath, "非法快照目录名。"));
+    };
+    if Uuid::parse_str(id).is_err() || trimmed.contains(['\\', '/', ':']) {
+        return Err(CoreError::new(ErrorCode::UnsafePath, "快照目录名格式非法。"));
+    }
+    let path = profile_dir.join(trimmed);
+    check_no_reparse_points_in_ancestors(&path)?;
+    if !to_extended_path(&path).is_dir() {
+        return Err(CoreError::new(ErrorCode::ProfileNotFound, "指定的历史快照已不存在。"));
+    }
+    Ok(path)
+}
+
+/// 列出指定环境目录下的所有恢复前保底快照（`.user-data-rollback-<uuid>`）
+pub fn list_rollback_snapshots(profile_dir: &Path) -> CoreResult<Vec<(String, PathBuf, u64, String)>> {
+    if !to_extended_path(profile_dir).is_dir() {
+        return Ok(Vec::new());
+    }
+    check_no_reparse_points_in_ancestors(profile_dir)?;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(to_extended_path(profile_dir))? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_prefix(".user-data-rollback-") else {
+            continue;
+        };
+        if Uuid::parse_str(id).is_err() {
+            continue;
+        }
+        let full = profile_dir.join(&name);
+        let Ok(meta) = fs::symlink_metadata(to_extended_path(&full)) else {
+            continue;
+        };
+        if meta.file_attributes() & 0x400 != 0 || !meta.is_dir() {
+            continue;
+        }
+        let size = compute_dir_size_bytes(&full);
+        let modified = meta
+            .modified()
+            .ok()
+            .map(chrono::DateTime::<chrono::Utc>::from)
+            .map(|dt| dt.to_rfc3339())
+            .unwrap_or_default();
+        out.push((name, full, size, modified));
+    }
+    out.sort_by(|a, b| b.3.cmp(&a.3));
+    Ok(out)
+}
+
+/// 将指定恢复前快照重新切换回当前环境的 `user-data`（原当前数据保留为新的保底快照，失败自动回滚）
+pub fn swap_rollback_snapshot_into_user_data(
+    profile_dir: &Path,
+    user_data_dir: &Path,
+    snapshot_name: &str,
+) -> CoreResult<()> {
+    let snap_dir = resolve_validated_rollback_snapshot(profile_dir, snapshot_name)?;
+    check_no_reparse_points_in_ancestors(user_data_dir)?;
+    if !snap_dir.join("Default").join("Preferences").is_file() {
+        return Err(CoreError::new(
+            ErrorCode::StorageUnavailable,
+            "该快照缺少 Default/Preferences，拒绝切换恢复。",
+        ));
+    }
+
+    let ext_user = to_extended_path(user_data_dir);
+    let ext_snap = to_extended_path(&snap_dir);
+    let backup_current = profile_dir.join(format!(".user-data-rollback-{}", Uuid::new_v4()));
+    let ext_backup = to_extended_path(&backup_current);
+    let had_current = ext_user.exists();
+
+    if had_current {
+        fs::rename(&ext_user, &ext_backup).map_err(|e| {
+            CoreError::new(ErrorCode::ProfileBusy, format!("无法移动当前数据目录：{e}"))
+        })?;
+    }
+    if let Err(e) = fs::rename(&ext_snap, &ext_user) {
+        if had_current {
+            let _ = fs::rename(&ext_backup, &ext_user);
+        }
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            format!("切换到历史快照失败，已回滚原数据：{e}"),
+        ));
+    }
+    Ok(())
+}
+
+/// 彻底清理单个历史保底快照释放磁盘空间
+pub fn purge_rollback_snapshot(profile_dir: &Path, snapshot_name: &str) -> CoreResult<u64> {
+    let snap_dir = resolve_validated_rollback_snapshot(profile_dir, snapshot_name)?;
+    let freed = compute_dir_size_bytes(&snap_dir);
+    fs::remove_dir_all(to_extended_path(&snap_dir))?;
+    Ok(freed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,6 +1006,28 @@ mod tests {
         assert_eq!(count, 2);
         assert!(user_data.join("Local State").exists());
         assert!(user_data.join("Default").join("Preferences").exists());
+
+        // 3. Bug 24 & 15：无清单旧版 ZIP 默认拒绝；勾选兼容导入后可恢复并生成保底快照，且支持列举/回退/清理
+        let legacy_zip = base.join("legacy-backup.zip");
+        {
+            let f = fs::File::create(&legacy_zip).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("Default/Preferences", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"{\"profile\":{\"name\":\"legacy\"}}").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(restore_user_data_from_zip(&legacy_zip, &user_data, "profile-a").is_err());
+        let cnt = restore_user_data_from_zip_with_options(&legacy_zip, &user_data, "profile-a", true)
+            .unwrap();
+        assert_eq!(cnt, 1);
+        let snaps = list_rollback_snapshots(&base).unwrap();
+        assert!(snaps.len() >= 2);
+        let target_snap = snaps[0].0.clone();
+        swap_rollback_snapshot_into_user_data(&base, &user_data, &target_snap).unwrap();
+        let snaps_after = list_rollback_snapshots(&base).unwrap();
+        let freed = purge_rollback_snapshot(&base, &snaps_after[0].0).unwrap();
+        assert!(freed > 0);
 
         let _ = fs::remove_dir_all(&base);
     }

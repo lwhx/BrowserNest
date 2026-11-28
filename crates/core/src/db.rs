@@ -26,6 +26,8 @@ pub struct ProfileRow {
     pub updated_at: String,
     pub last_opened_at: Option<String>,
     pub deleted_at: Option<String>,
+    /// 删除移入回收站时的精确目录名（位于 `<data_root>\trash\` 下），避免恢复/清理时按文件名模糊推断
+    pub trash_dir_name: Option<String>,
 }
 
 /// 数据库中的会话快照行
@@ -132,6 +134,51 @@ impl Database {
             )?;
             conn.pragma_update(None, "user_version", 4)?;
         }
+        let ver_after_v4: i64 =
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if ver_after_v4 < 5 {
+            // 无损升级 v5：profiles 表新增精确回收站目录名 trash_dir_name，杜绝恢复/清理时模糊匹配错版本
+            let has_trash_col: bool = conn
+                .prepare("PRAGMA table_info(profiles)")?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(Result::ok)
+                .any(|col| col == "trash_dir_name");
+            if !has_trash_col {
+                conn.execute("ALTER TABLE profiles ADD COLUMN trash_dir_name TEXT", [])?;
+            }
+            conn.pragma_update(None, "user_version", 5)?;
+        }
+        let ver_after_v5: i64 =
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if ver_after_v5 < 6 {
+            // 无损升级 v6：重建 pending_operations 放宽 CHECK 约束以支持回收站恢复持久化事务（restore_trash）
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE TABLE pending_operations_v6 (
+                     operation_id TEXT PRIMARY KEY NOT NULL,
+                     profile_id TEXT NOT NULL REFERENCES profiles(id),
+                     kind TEXT NOT NULL CHECK (kind IN ('create','delete','restore_trash')),
+                     phase TEXT NOT NULL CHECK (phase IN (
+                         'db_reserved','dirs_created','prefs_seeded',
+                         'verified_stopped','moving_to_trash','moved',
+                         'moving_from_trash','moved_to_profiles','committed'
+                     )),
+                     target_path TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     last_error TEXT
+                 );
+                 INSERT INTO pending_operations_v6 (
+                     operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+                 )
+                 SELECT operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+                 FROM pending_operations;
+                 DROP TABLE pending_operations;
+                 ALTER TABLE pending_operations_v6 RENAME TO pending_operations;
+                 PRAGMA user_version = 6;
+                 COMMIT;",
+            )?;
+        }
         Ok(db)
     }
 
@@ -152,7 +199,7 @@ impl Database {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned, lifecycle,
-                    created_at, updated_at, last_opened_at, deleted_at
+                    created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
              FROM profiles
              WHERE lifecycle <> 'deleted'
              ORDER BY pinned DESC, COALESCE(last_opened_at, created_at) DESC, created_at DESC",
@@ -168,7 +215,7 @@ impl Database {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned, lifecycle,
-                    created_at, updated_at, last_opened_at, deleted_at
+                    created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
              FROM profiles
              WHERE lifecycle = 'active'
              ORDER BY pinned DESC, COALESCE(last_opened_at, created_at) DESC, created_at DESC",
@@ -184,7 +231,7 @@ impl Database {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned, lifecycle,
-                    created_at, updated_at, last_opened_at, deleted_at
+                    created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
              FROM profiles
              WHERE lifecycle = 'deleted'
              ORDER BY COALESCE(deleted_at, updated_at) DESC",
@@ -201,7 +248,7 @@ impl Database {
         let row = conn
             .query_row(
                 "SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned, lifecycle,
-                        created_at, updated_at, last_opened_at, deleted_at
+                        created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
                  FROM profiles
                  WHERE id = ?1",
                 params![id],
@@ -216,7 +263,7 @@ impl Database {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned, lifecycle,
-                    created_at, updated_at, last_opened_at, deleted_at
+                    created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
              FROM profiles
              WHERE name_key = ?1 AND lifecycle = 'active'",
         )?;
@@ -231,7 +278,7 @@ impl Database {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT p.id, p.name, p.name_key, p.notes, p.default_url, p.theme_color, p.locked, p.pinned, p.lifecycle,
-                    p.created_at, p.updated_at, p.last_opened_at, p.deleted_at
+                    p.created_at, p.updated_at, p.last_opened_at, p.deleted_at, p.trash_dir_name
              FROM profiles p
              INNER JOIN profile_accounts a ON a.profile_id = p.id
              WHERE a.label_key = ?1 AND p.lifecycle = 'active'",
@@ -503,14 +550,19 @@ impl Database {
         Ok(())
     }
 
-    /// 完成删除事务：将环境标记为 deleted 并清理会话与未决意图
-    pub fn commit_delete_profile(&self, profile_id: &str, operation_id: &str) -> CoreResult<()> {
+    /// 完成删除事务：将环境标记为 deleted、持久化精确回收站目录名并清理会话与未决意图
+    pub fn commit_delete_profile(
+        &self,
+        profile_id: &str,
+        operation_id: &str,
+        trash_dir_name: Option<&str>,
+    ) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE profiles SET lifecycle = 'deleted', deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
-            params![now, profile_id],
+            "UPDATE profiles SET lifecycle = 'deleted', deleted_at = ?1, updated_at = ?1, trash_dir_name = ?2 WHERE id = ?3",
+            params![now, trash_dir_name, profile_id],
         )?;
         tx.execute(
             "DELETE FROM sessions WHERE profile_id = ?1",
@@ -524,6 +576,63 @@ impl Database {
         Ok(())
     }
 
+    /// 阶段 1（回收站恢复）：持久化 restore_trash 意图，防止目录移回后崩溃导致环境消失
+    pub fn begin_restore_trash_profile(
+        &self,
+        profile_id: &str,
+        operation_id: &str,
+        trash_dir_name: &str,
+    ) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO pending_operations (
+                operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+             ) VALUES (?1, ?2, 'restore_trash', 'moving_from_trash', ?3, ?4, ?4, NULL)",
+            params![operation_id, profile_id, trash_dir_name, now],
+        )?;
+        Ok(())
+    }
+
+    /// 清理单条未决操作记录（如恢复失败已安全回滚目录后）
+    pub fn delete_pending_operation(&self, operation_id: &str) -> CoreResult<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "DELETE FROM pending_operations WHERE operation_id = ?1",
+            params![operation_id],
+        )?;
+        Ok(())
+    }
+
+    /// 查询指定环境的未决操作记录（用于精确判断故障来源）
+    pub fn list_pending_operations_for_profile(
+        &self,
+        profile_id: &str,
+    ) -> CoreResult<Vec<PendingOperationRow>> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare(
+            "SELECT operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+             FROM pending_operations
+             WHERE profile_id = ?1
+             ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![profile_id], |row| {
+                Ok(PendingOperationRow {
+                    operation_id: row.get(0)?,
+                    profile_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    phase: row.get(3)?,
+                    target_path: row.get(4)?,
+                    created_at: row.get(5)?,
+                    updated_at: row.get(6)?,
+                    last_error: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// 从回收站恢复已删除环境记录为 `active`（必要时附带新名称避免重名冲突）
     pub fn restore_deleted_profile(
         &self,
@@ -535,7 +644,7 @@ impl Database {
         let conn = self.connect()?;
         conn.execute(
             "UPDATE profiles
-             SET name = ?1, name_key = ?2, lifecycle = 'active', deleted_at = NULL, updated_at = ?3
+             SET name = ?1, name_key = ?2, lifecycle = 'active', deleted_at = NULL, trash_dir_name = NULL, updated_at = ?3
              WHERE id = ?4 AND lifecycle = 'deleted'",
             params![new_name, new_name_key, now, profile_id],
         )?;
@@ -543,6 +652,7 @@ impl Database {
     }
 
     /// Update profile metadata and account labels in one transaction.
+    #[allow(clippy::too_many_arguments)]
     pub fn update_profile_and_accounts(&self, id: &str, name: &str, name_key: &str, notes: Option<&str>, theme_color: Option<&str>, locked: bool, accounts: &[(String, String)]) -> CoreResult<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
@@ -556,15 +666,29 @@ impl Database {
         Ok(())
     }
 
-    pub fn restore_deleted_profile_with_accounts(&self, id: &str, name: &str, name_key: &str, accounts: &[(String, String)]) -> CoreResult<()> {
+    /// 完成回收站恢复事务：恢复为 active、清空 trash_dir_name、同步保留账号标签并删除 pending_operations
+    pub fn restore_deleted_profile_with_accounts(
+        &self,
+        id: &str,
+        operation_id: Option<&str>,
+        name: &str,
+        name_key: &str,
+        accounts: &[(String, String)],
+    ) -> CoreResult<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         let now = chrono::Utc::now().to_rfc3339();
-        let changed = tx.execute("UPDATE profiles SET name=?1, name_key=?2, lifecycle='active', deleted_at=NULL, updated_at=?3 WHERE id=?4 AND lifecycle='deleted'", params![name, name_key, now, id])?;
+        let changed = tx.execute(
+            "UPDATE profiles SET name=?1, name_key=?2, lifecycle='active', deleted_at=NULL, trash_dir_name=NULL, updated_at=?3 WHERE id=?4 AND lifecycle='deleted'",
+            params![name, name_key, now, id],
+        )?;
         if changed != 1 {
             return Err(CoreError::new(ErrorCode::ProfileNotFound, "回收站记录不存在。"));
         }
         Self::replace_accounts_in_transaction(&tx, id, accounts, &now)?;
+        if let Some(op_id) = operation_id {
+            tx.execute("DELETE FROM pending_operations WHERE operation_id = ?1", params![op_id])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -613,14 +737,18 @@ impl Database {
         Ok(())
     }
 
-    /// 将故障环境标记为已删除
-    pub fn mark_error_profile_deleted(&self, profile_id: &str) -> CoreResult<()> {
+    /// 将故障环境标记为已删除，并记录精确回收站目录名（如有）
+    pub fn mark_error_profile_deleted(
+        &self,
+        profile_id: &str,
+        trash_dir_name: Option<&str>,
+    ) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE profiles SET lifecycle = 'deleted', deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
-            params![now, profile_id],
+            "UPDATE profiles SET lifecycle = 'deleted', deleted_at = ?1, updated_at = ?1, trash_dir_name = ?2 WHERE id = ?3",
+            params![now, trash_dir_name, profile_id],
         )?;
         tx.execute(
             "DELETE FROM sessions WHERE profile_id = ?1",
@@ -631,6 +759,16 @@ impl Database {
             params![profile_id],
         )?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// 彻底清理回收站目录后清空 `trash_dir_name` 记录
+    pub fn clear_profile_trash_dir_name(&self, profile_id: &str) -> CoreResult<()> {
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE profiles SET trash_dir_name = NULL WHERE id = ?1 AND lifecycle = 'deleted'",
+            params![profile_id],
+        )?;
         Ok(())
     }
 
@@ -900,6 +1038,7 @@ fn map_profile_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRow> {
         updated_at: row.get(10)?,
         last_opened_at: row.get(11)?,
         deleted_at: row.get(12)?,
+        trash_dir_name: row.get(13)?,
     })
 }
 
@@ -946,6 +1085,7 @@ mod tests {
             updated_at: now.clone(),
             last_opened_at: None,
             deleted_at: None,
+            trash_dir_name: None,
         };
         let op1 = Uuid::new_v4().hyphenated().to_string();
         db.begin_create_profile(&p1, &op1).unwrap();
@@ -958,8 +1098,12 @@ mod tests {
 
         let op_del = Uuid::new_v4().hyphenated().to_string();
         db.begin_delete_profile(&p1.id, &op_del, "trash/x").unwrap();
-        db.commit_delete_profile(&p1.id, &op_del).unwrap();
+        db.commit_delete_profile(&p1.id, &op_del, Some("x")).unwrap();
         assert_eq!(db.list_deleted_profiles().unwrap().len(), 1);
+        assert_eq!(
+            db.get_profile(&p1.id).unwrap().unwrap().trash_dir_name.as_deref(),
+            Some("x")
+        );
 
         db.restore_deleted_profile(&p1.id, "小红书主号", "小红书主号")
             .unwrap();

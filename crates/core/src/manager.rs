@@ -1,8 +1,8 @@
 //! 核心业务调度器：统一管理环境增删改查、单开互斥启动、受控 CDP 探活、优雅关闭、回收站与快捷方式。
 
 use crate::brave::{
-    detect_brave, seed_brave_preferences, update_stopped_profile_preferences,
-    validate_brave_executable,
+    detect_brave, seed_brave_preferences, sync_profile_downloads_directory,
+    update_stopped_profile_preferences, validate_brave_executable,
 };
 use crate::cdp::{build_cdp_url, find_available_cdp_port, probe_verified_cdp_version};
 use crate::db::{Database, ProfileRow, SessionRow};
@@ -14,12 +14,14 @@ use crate::process::{
 };
 use crate::storage::{
     check_no_reparse_points_in_ancestors, get_free_space_bytes, normalize_path_for_compare,
-    to_extended_path, VerifiedStorage,
+    paths_refer_same_target, to_extended_path, VerifiedStorage,
 };
 use crate::system::{
     backup_user_data_to_zip, build_backup_filename, clear_brave_regenerable_cache,
     compute_dir_size_bytes, create_brave_desktop_shortcut, get_auto_start_enabled,
-    recover_interrupted_restore, restore_user_data_from_zip, set_auto_start_enabled,
+    list_rollback_snapshots, purge_rollback_snapshot, recover_interrupted_restore,
+    restore_user_data_from_zip_with_options, set_auto_start_enabled,
+    swap_rollback_snapshot_into_user_data,
 };
 use crate::validation::{
     validate_and_normalize_name, validate_cdp_port, validate_optional_notes,
@@ -28,12 +30,12 @@ use crate::validation::{
 use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
     CliProfileSummary, CloseResult, DeleteResult, ErrorCode, ErrorProfileAction, IpcRequest,
-    IpcResponse, OpenAction, OpenResult, ProfileDetail, ProfileLifecycle, ProfileStatus,
-    PurgeResult, RestoreResult, StorageInfo, TrashedProfile, CDP_LOOPBACK_HOST, MAX_LIST_PROFILES,
-    PROTOCOL_VERSION,
+    IpcResponse, LeaseInfo, OpenAction, OpenResult, ProfileDetail, ProfileLifecycle, ProfileStatus,
+    PurgeResult, RestoreResult, RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile,
+    CDP_LOOPBACK_HOST, MAX_LIST_PROFILES, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -50,6 +52,47 @@ const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// 环境磁盘体积内存缓存有效期（60 秒，避免 4 秒轮询频繁递归扫盘）
 const SIZE_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// IPC 请求去重结果缓存有效期与容量上限（防止客户端超时重试引发重复执行）
+const IPC_DEDUP_TTL: Duration = Duration::from_secs(180);
+const IPC_DEDUP_MAX_ENTRIES: usize = 256;
+
+/// AI 任务租约默认与最大时长
+const DEFAULT_LEASE_TTL_SECS: u64 = 120;
+const MAX_LEASE_TTL_SECS: u64 = 600;
+
+/// 当前生效的 AI 任务租约（租约有效期间禁止其他任务自动切号或关闭）
+#[derive(Debug, Clone)]
+struct ActiveTaskLease {
+    lease_id: String,
+    profile_id: String,
+    profile_name: String,
+    owner: String,
+    expires_at_instant: Instant,
+    expires_at_rfc3339: String,
+}
+
+impl ActiveTaskLease {
+    fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires_at_instant
+    }
+
+    fn to_info(&self) -> LeaseInfo {
+        let remaining_secs = self
+            .expires_at_instant
+            .saturating_duration_since(Instant::now())
+            .as_secs();
+        LeaseInfo {
+            ok: true,
+            lease_id: self.lease_id.clone(),
+            profile_id: self.profile_id.clone(),
+            profile_name: self.profile_name.clone(),
+            owner: self.owner.clone(),
+            expires_at: self.expires_at_rfc3339.clone(),
+            remaining_secs,
+        }
+    }
+}
+
 /// 单次实时核验的环境运行态快照
 #[derive(Debug, Clone)]
 struct RuntimeSnapshot {
@@ -60,6 +103,9 @@ struct RuntimeSnapshot {
     ws_endpoint: Option<String>,
 }
 
+/// IPC 去重结果缓存内部类型
+type IpcDedupStore = (HashMap<String, (IpcResponse, Instant)>, VecDeque<String>);
+
 /// 单实例核心管理器
 pub struct CoreManager {
     storage: VerifiedStorage,
@@ -68,6 +114,10 @@ pub struct CoreManager {
     op_lock: Mutex<()>,
     /// 环境目录体积 TTL 缓存（uuid -> (bytes, captured_at)）
     size_cache: Mutex<HashMap<String, (u64, Instant)>>,
+    /// AI 任务独占租约（有效期内保护正在执行的任务不被其他任务切号或关闭）
+    active_lease: Mutex<Option<ActiveTaskLease>>,
+    /// IPC `request_id` 短时去重响应缓存（防止连接中断后重发造成重复执行）
+    ipc_dedup: Mutex<IpcDedupStore>,
 }
 
 impl CoreManager {
@@ -92,8 +142,11 @@ impl CoreManager {
             db,
             op_lock: Mutex::new(()),
             size_cache: Mutex::new(HashMap::new()),
+            active_lease: Mutex::new(None),
+            ipc_dedup: Mutex::new((HashMap::new(), VecDeque::new())),
         };
         mgr.recover_pending_operations()?;
+        mgr.sync_stopped_profiles_download_paths();
         for row in mgr.db.list_active_profiles()? {
             let dir = mgr.storage.profile_user_data_dir(&row.id);
             if !dir.exists() {
@@ -182,9 +235,16 @@ impl CoreManager {
                         .filter(|s| !s.trim().is_empty())
                         .map(PathBuf::from)
                         .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
+                    let trash_name = trash_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string());
                     let ext_trash = to_extended_path(&trash_dir);
                     if !ext_profile_dir.exists() && ext_trash.exists() {
-                        let _ = self.db.commit_delete_profile(&profile.id, &op.operation_id);
+                        let _ = self.db.commit_delete_profile(
+                            &profile.id,
+                            &op.operation_id,
+                            trash_name.as_deref(),
+                        );
                     } else if ext_profile_dir.exists() && !ext_trash.exists() {
                         let (matched, denied) = find_main_processes_for_profile(
                             &all_brave,
@@ -207,10 +267,229 @@ impl CoreManager {
                         );
                     }
                 }
+                "restore_trash" => {
+                    // 回收站恢复崩溃自愈：协调磁盘目录与数据库状态，防止环境消失
+                    let trash_dir = op
+                        .target_path
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|name| {
+                            let p = PathBuf::from(name);
+                            if p.is_absolute() {
+                                p
+                            } else {
+                                self.storage.trash_dir().join(name)
+                            }
+                        })
+                        .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
+                    let ext_trash = to_extended_path(&trash_dir);
+                    if ext_profile_dir.exists() && !ext_trash.exists() {
+                        // 目录已移回活动区但数据库尚未提交：计算安全名称并完成恢复提交
+                        let (final_name, final_key, _) = self
+                            .pick_safe_restore_name(&profile)
+                            .unwrap_or_else(|_| (profile.name.clone(), profile.name_key.clone(), false));
+                        let kept = self
+                            .filter_non_conflicting_accounts(&profile.id)
+                            .unwrap_or_default();
+                        let _ = self.db.restore_deleted_profile_with_accounts(
+                            &profile.id,
+                            Some(&op.operation_id),
+                            &final_name,
+                            &final_key,
+                            &kept,
+                        );
+                    } else if !ext_profile_dir.exists() && ext_trash.exists() {
+                        // 目录仍在回收站未移动：清理中断记录保持 deleted
+                        let _ = self.db.delete_pending_operation(&op.operation_id);
+                    } else {
+                        let _ = self.db.mark_profile_error(
+                            &profile.id,
+                            Some(&op.operation_id),
+                            "上次回收站恢复被意外中断且源/目标目录状态冲突，请人工核验。",
+                        );
+                    }
+                }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// 同步所有已停机活动环境的 Brave `Preferences` 默认下载路径（更换数据根目录或启动纠偏时调用）
+    pub fn sync_stopped_profiles_download_paths(&self) {
+        let Ok(rows) = self.db.list_active_profiles() else {
+            return;
+        };
+        let all_brave = enumerate_current_session_brave_processes().unwrap_or_default();
+        for row in rows {
+            let user_data_dir = self.storage.profile_user_data_dir(&row.id);
+            let downloads_dir = self.storage.profile_downloads_dir(&row.id);
+            if !user_data_dir.is_dir() {
+                continue;
+            }
+            let (has_proc, denied) = self.has_any_process_using_profile(&all_brave, &user_data_dir);
+            if !has_proc && !denied {
+                let _ = sync_profile_downloads_directory(&user_data_dir, &downloads_dir);
+            }
+        }
+    }
+
+    /// 校验当前 AI 任务租约是否允许关闭/切换/修改指定环境
+    fn ensure_lease_allows_mutation(
+        &self,
+        profile_id: &str,
+        provided_lease_id: Option<&str>,
+    ) -> CoreResult<()> {
+        let mut guard = self.active_lease.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "租约状态锁异常。")
+        })?;
+        if let Some(ref lease) = *guard {
+            if lease.is_expired() {
+                *guard = None;
+                return Ok(());
+            }
+            if lease.profile_id == profile_id
+                && provided_lease_id != Some(lease.lease_id.as_str())
+            {
+                let info = lease.to_info();
+                return Err(CoreError::new(
+                    ErrorCode::ProfileBusy,
+                    format!(
+                        "环境「{}」当前正被任务「{}」独占租约保护（剩余 {} 秒），禁止其他任务切号或关闭。请等待任务释放或提供匹配的 --lease-id。",
+                        info.profile_name, info.owner, info.remaining_secs
+                    ),
+                )
+                .with_id(profile_id)
+                .with_details(serde_json::to_value(info).unwrap_or_default()));
+            }
+        }
+        Ok(())
+    }
+
+    /// 申请 AI 任务独占租约（租约有效期间禁止其他任务自动切号或关闭该环境）
+    pub fn acquire_lease(
+        &self,
+        id_or_name: (&str, bool),
+        owner: &str,
+        ttl_secs: Option<u64>,
+    ) -> CoreResult<LeaseInfo> {
+        let owner_clean = owner.trim();
+        if owner_clean.is_empty() || owner_clean.len() > 80 {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                "owner 不能为空且长度不能超过 80 字符。",
+            ));
+        }
+        let ttl = ttl_secs.unwrap_or(DEFAULT_LEASE_TTL_SECS).clamp(5, MAX_LEASE_TTL_SECS);
+        let _op_guard = self.op_lock.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
+        })?;
+
+        let row = if id_or_name.1 {
+            let resolved = self.resolve_profile_unlocked(id_or_name.0)?;
+            self.db.get_profile(&resolved.id)?.ok_or_else(|| {
+                CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。")
+            })?
+        } else {
+            let uuid = validate_uuid(id_or_name.0)?;
+            let r = self.db.get_profile(&uuid)?.ok_or_else(|| {
+                CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
+            })?;
+            if r.lifecycle != ProfileLifecycle::Active {
+                return Err(CoreError::new(ErrorCode::ProfileNotFound, "仅允许为活动环境申请租约。").with_id(&uuid));
+            }
+            r
+        };
+
+        let mut guard = self.active_lease.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "租约状态锁异常。")
+        })?;
+        if let Some(ref existing) = *guard {
+            if !existing.is_expired() {
+                let info = existing.to_info();
+                return Err(CoreError::new(
+                    ErrorCode::ProfileBusy,
+                    format!(
+                        "当前已有任务「{}」持有环境「{}」的独占租约（剩余 {} 秒）。",
+                        info.owner, info.profile_name, info.remaining_secs
+                    ),
+                )
+                .with_id(&info.profile_id)
+                .with_details(serde_json::to_value(info).unwrap_or_default()));
+            }
+        }
+
+        let lease_id = Uuid::new_v4().hyphenated().to_string();
+        let expires_at_instant = Instant::now() + Duration::from_secs(ttl);
+        let expires_at_rfc3339 =
+            (chrono::Utc::now() + chrono::Duration::seconds(ttl as i64)).to_rfc3339();
+        let lease = ActiveTaskLease {
+            lease_id,
+            profile_id: row.id.clone(),
+            profile_name: row.name.clone(),
+            owner: owner_clean.to_string(),
+            expires_at_instant,
+            expires_at_rfc3339,
+        };
+        let info = lease.to_info();
+        *guard = Some(lease);
+        Ok(info)
+    }
+
+    /// 续期当前 AI 任务租约心跳
+    pub fn heartbeat_lease(&self, lease_id: &str, ttl_secs: Option<u64>) -> CoreResult<LeaseInfo> {
+        let ttl = ttl_secs.unwrap_or(DEFAULT_LEASE_TTL_SECS).clamp(5, MAX_LEASE_TTL_SECS);
+        let mut guard = self.active_lease.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "租约状态锁异常。")
+        })?;
+        let Some(ref mut lease) = *guard else {
+            return Err(CoreError::new(ErrorCode::ProfileNotFound, "当前没有活动租约。"));
+        };
+        if lease.is_expired() {
+            *guard = None;
+            return Err(CoreError::new(ErrorCode::ProfileNotFound, "租约已过期。"));
+        }
+        if lease.lease_id != lease_id.trim() {
+            return Err(CoreError::new(ErrorCode::ProfileBusy, "lease_id 与当前活动租约不匹配。"));
+        }
+        lease.expires_at_instant = Instant::now() + Duration::from_secs(ttl);
+        lease.expires_at_rfc3339 =
+            (chrono::Utc::now() + chrono::Duration::seconds(ttl as i64)).to_rfc3339();
+        Ok(lease.to_info())
+    }
+
+    /// 主动释放 AI 任务租约
+    pub fn release_lease(&self, lease_id: &str) -> CoreResult<Value> {
+        let mut guard = self.active_lease.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "租约状态锁异常。")
+        })?;
+        let Some(ref lease) = *guard else {
+            return Ok(json!({ "ok": true, "released": false }));
+        };
+        if lease.is_expired() {
+            *guard = None;
+            return Ok(json!({ "ok": true, "released": false }));
+        }
+        if lease.lease_id != lease_id.trim() {
+            return Err(CoreError::new(ErrorCode::ProfileBusy, "lease_id 与当前活动租约不匹配，拒绝释放。"));
+        }
+        *guard = None;
+        Ok(json!({ "ok": true, "released": true }))
+    }
+
+    /// 查询当前活动租约状态
+    pub fn get_lease_status(&self) -> CoreResult<Option<LeaseInfo>> {
+        let mut guard = self.active_lease.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "租约状态锁异常。")
+        })?;
+        if let Some(ref lease) = *guard {
+            if lease.is_expired() {
+                *guard = None;
+                return Ok(None);
+            }
+            return Ok(Some(lease.to_info()));
+        }
+        Ok(None)
     }
 
     /// 核验单个环境的实时运行状态与 CDP 可达性
@@ -294,7 +573,6 @@ impl CoreManager {
         all_brave: &[BraveProcessInfo],
         user_data_dir: &Path,
     ) -> (bool, bool) {
-        let target_norm = normalize_path_for_compare(user_data_dir);
         let mut any_denied = false;
         for proc in all_brave {
             if proc.access_denied {
@@ -302,7 +580,7 @@ impl CoreManager {
                 continue;
             }
             if let Some(ref ud) = proc.user_data_dir {
-                if normalize_path_for_compare(Path::new(ud)) == target_norm {
+                if paths_refer_same_target(Path::new(ud), user_data_dir) {
                     return (true, any_denied);
                 }
             }
@@ -450,6 +728,10 @@ impl CoreManager {
 
     /// 按完整规范化名称或绑定的账号标签（如 `抖音-01`、`小红书-01`）精确反查唯一活动浏览器环境
     pub fn resolve_profile(&self, exact_name: &str) -> CoreResult<CliProfileSummary> {
+        self.resolve_profile_unlocked(exact_name)
+    }
+
+    fn resolve_profile_unlocked(&self, exact_name: &str) -> CoreResult<CliProfileSummary> {
         let (_, key) = validate_and_normalize_name(exact_name)?;
         let by_name = self.db.find_active_by_name_key(&key)?;
         let by_account = self.db.find_active_by_account_key(&key)?;
@@ -605,6 +887,7 @@ impl CoreManager {
             updated_at: now,
             last_opened_at: None,
             deleted_at: None,
+            trash_dir_name: None,
         };
 
         self.db.begin_create_profile(&row, &op_id)?;
@@ -788,10 +1071,13 @@ impl CoreManager {
             )
             .with_id(&uuid));
         }
+        self.ensure_lease_allows_mutation(&uuid, None)?;
 
         let profile_dir = self.storage.profile_dir(&uuid);
         let user_data_dir = self.storage.profile_user_data_dir(&uuid);
         check_no_reparse_points_in_ancestors(&profile_dir)?;
+        check_no_reparse_points_in_ancestors(&user_data_dir)?;
+        check_no_reparse_points_in_ancestors(&self.storage.trash_dir())?;
 
         let all_brave = enumerate_current_session_brave_processes()?;
         let (has_proc, denied) = self.has_any_process_using_profile(&all_brave, &user_data_dir);
@@ -814,13 +1100,13 @@ impl CoreManager {
         }
 
         fs::create_dir_all(to_extended_path(&self.storage.trash_dir()))?;
-        let mut trash_dir = self.storage.profile_trash_dir(&uuid);
+        let mut trash_dir_name = uuid.clone();
+        let mut trash_dir = self.storage.trash_dir().join(&trash_dir_name);
         if to_extended_path(&trash_dir).exists() {
-            trash_dir = self
-                .storage
-                .trash_dir()
-                .join(format!("{}-{}", uuid, chrono::Utc::now().timestamp()));
+            trash_dir_name = format!("{}-{}-{}", uuid, chrono::Utc::now().timestamp(), Uuid::new_v4().simple());
+            trash_dir = self.storage.trash_dir().join(&trash_dir_name);
         }
+        check_no_reparse_points_in_ancestors(&trash_dir)?;
 
         let op_id = Uuid::new_v4().hyphenated().to_string();
         let trash_str = trash_dir.to_string_lossy().to_string();
@@ -842,7 +1128,8 @@ impl CoreManager {
         }
 
         self.db.update_operation_phase(&op_id, "moved", None)?;
-        self.db.commit_delete_profile(&uuid, &op_id)?;
+        self.db
+            .commit_delete_profile(&uuid, &op_id, Some(&trash_dir_name))?;
         self.invalidate_size_cache(&uuid);
         let _ = self.db.record_activity(
             "gui",
@@ -861,28 +1148,137 @@ impl CoreManager {
         })
     }
 
-    /// 定位指定 UUID 在 `trash\` 下的真实回收目录（匹配 `<uuid>` 或 `<uuid>-*`）
-    fn find_trash_dir_for_uuid(&self, uuid: &str) -> Option<(String, PathBuf)> {
+    /// 精确解析回收站记录对应的真实回收目录（优先严格使用数据库持久化的 `trash_dir_name`，禁止在多副本间模糊猜选）
+    fn resolve_exact_trash_dir_for_profile(
+        &self,
+        row: &ProfileRow,
+    ) -> CoreResult<Option<(String, PathBuf)>> {
         let trash_root = self.storage.trash_dir();
-        let exact = trash_root.join(uuid);
-        if to_extended_path(&exact).is_dir() {
-            return Some((uuid.to_string(), exact));
+        if let Some(ref saved_name) = row.trash_dir_name {
+            let clean = saved_name.trim();
+            if clean.is_empty()
+                || clean.contains(['\\', '/', ':'])
+                || clean == "."
+                || clean == ".."
+            {
+                return Err(CoreError::new(
+                    ErrorCode::UnsafePath,
+                    "数据库中记录的回收站目录名格式非法。",
+                )
+                .with_id(&row.id));
+            }
+            let full = trash_root.join(clean);
+            if to_extended_path(&full).is_dir() {
+                check_no_reparse_points_in_ancestors(&full)?;
+                return Ok(Some((clean.to_string(), full)));
+            }
+            return Ok(None);
         }
-        let prefix = format!("{uuid}-");
-        let entries = fs::read_dir(to_extended_path(&trash_root)).ok()?;
-        let mut matches: Vec<(String, PathBuf)> = entries
+
+        // 兼容历史旧库记录（无 trash_dir_name 列）：仅当回收站中存在唯一匹配目录时才允许定位，多副本拒绝猜测
+        let prefix = format!("{}-", row.id);
+        let Ok(entries) = fs::read_dir(to_extended_path(&trash_root)) else {
+            return Ok(None);
+        };
+        let mut candidates: Vec<(String, PathBuf)> = entries
             .flatten()
             .filter_map(|e| {
                 let fname = e.file_name().to_string_lossy().to_string();
-                if fname.starts_with(&prefix) && e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                let is_match = fname == row.id || fname.starts_with(&prefix);
+                if is_match && e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     Some((fname.clone(), trash_root.join(fname)))
                 } else {
                     None
                 }
             })
             .collect();
-        matches.sort_by(|a, b| b.0.cmp(&a.0));
-        matches.into_iter().next()
+        if candidates.len() > 1 {
+            return Err(CoreError::new(
+                ErrorCode::StorageError,
+                format!(
+                    "回收站中发现多个归属 {} 的旧版本目录且缺少精确记录，为防止恢复/清理错误版本已拒绝自动选择，请人工核对 trash 目录。",
+                    row.id
+                ),
+            )
+            .with_id(&row.id));
+        }
+        if let Some((name, path)) = candidates.pop() {
+            check_no_reparse_points_in_ancestors(&path)?;
+            return Ok(Some((name, path)));
+        }
+        Ok(None)
+    }
+
+    /// 检查回收站是否存在任意归属该 UUID 的目录（用于故障重试防盲建空白目录）
+    fn any_trash_dir_exists_for_uuid(&self, uuid: &str) -> bool {
+        let trash_root = self.storage.trash_dir();
+        if to_extended_path(&trash_root.join(uuid)).exists() {
+            return true;
+        }
+        let prefix = format!("{uuid}-");
+        fs::read_dir(to_extended_path(&trash_root))
+            .ok()
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    let fname = e.file_name().to_string_lossy().to_string();
+                    fname == uuid || fname.starts_with(&prefix)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// 为回收站恢复挑选不与现有环境/标签冲突的安全名称
+    fn pick_safe_restore_name(&self, row: &ProfileRow) -> CoreResult<(String, String, bool)> {
+        let mut final_name = row.name.clone();
+        let mut final_key = row.name_key.clone();
+        let mut renamed = false;
+        if self
+            .db
+            .find_identifier_conflict(&final_key, Some(&row.id))?
+            .is_some()
+        {
+            let base: String = row.name.chars().take(65).collect();
+            for idx in 1..=99 {
+                let candidate = if idx == 1 {
+                    format!("{base}-恢复")
+                } else {
+                    format!("{base}-恢复{idx}")
+                };
+                if let Ok((n, k)) = validate_and_normalize_name(&candidate) {
+                    if self.db.find_identifier_conflict(&k, Some(&row.id))?.is_none() {
+                        final_name = n;
+                        final_key = k;
+                        renamed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if self
+            .db
+            .find_identifier_conflict(&final_key, Some(&row.id))?
+            .is_some()
+        {
+            return Err(CoreError::new(
+                ErrorCode::InvalidName,
+                "找不到可用的恢复名称，原回收站数据未移动。",
+            ));
+        }
+        Ok((final_name, final_key, renamed))
+    }
+
+    /// 过滤掉恢复期间已被其他活动环境占用的旧账号标签，防串号
+    fn filter_non_conflicting_accounts(&self, uuid: &str) -> CoreResult<Vec<(String, String)>> {
+        let old_labels = self.db.list_accounts_for_profile(uuid)?;
+        let mut kept_accounts = Vec::new();
+        for lbl in old_labels {
+            if let Ok((n, k)) = validate_and_normalize_name(&lbl) {
+                if self.db.find_identifier_conflict(&k, Some(uuid))?.is_none() {
+                    kept_accounts.push((n, k));
+                }
+            }
+        }
+        Ok(kept_accounts)
     }
 
     /// 列出回收站中可恢复或可彻底清理的环境目录
@@ -890,7 +1286,8 @@ impl CoreManager {
         let deleted_rows = self.db.list_deleted_profiles()?;
         let mut out = Vec::new();
         for row in deleted_rows {
-            if let Some((dir_name, full_path)) = self.find_trash_dir_for_uuid(&row.id) {
+            if let Ok(Some((dir_name, full_path))) = self.resolve_exact_trash_dir_for_profile(&row)
+            {
                 let size_bytes = compute_dir_size_bytes(&full_path);
                 out.push(TrashedProfile {
                     id: row.id,
@@ -906,7 +1303,7 @@ impl CoreManager {
         Ok(out)
     }
 
-    /// 从本地回收站恢复指定环境（若原名被占用自动附加 `-恢复` 后缀，保留原 UUID 与完整登录数据）
+    /// 从本地回收站恢复指定环境（持久化 pending_operations 事务防崩溃丢失，精确目录定位不猜副本）
     pub fn restore_trashed_profile(&self, raw_uuid: &str) -> CoreResult<RestoreResult> {
         let _guard = self.op_lock.lock().map_err(|_| {
             CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
@@ -924,16 +1321,19 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        let (_, trash_path) = self.find_trash_dir_for_uuid(&uuid).ok_or_else(|| {
-            CoreError::new(
-                ErrorCode::StorageUnavailable,
-                "回收目录中已不存在该环境的磁盘文件，无法恢复。",
-            )
-            .with_id(&uuid)
-        })?;
+        let (trash_dir_name, trash_path) = self
+            .resolve_exact_trash_dir_for_profile(&row)?
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::StorageUnavailable,
+                    "回收目录中已不存在该环境的磁盘文件，无法恢复。",
+                )
+                .with_id(&uuid)
+            })?;
 
         check_no_reparse_points_in_ancestors(&trash_path)?;
         let target_profile_dir = self.storage.profile_dir(&uuid);
+        check_no_reparse_points_in_ancestors(&target_profile_dir)?;
         if to_extended_path(&target_profile_dir).exists() {
             return Err(CoreError::new(
                 ErrorCode::StorageError,
@@ -942,52 +1342,46 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        // 若原名或账号标签已被其他活动环境占用，安全避免冲突
-        let mut final_name = row.name.clone();
-        let mut final_key = row.name_key.clone();
-        let mut renamed = false;
-        if self.db.find_identifier_conflict(&final_key, Some(&uuid))?.is_some() {
-            let base: String = row.name.chars().take(65).collect();
-            for idx in 1..=99 {
-                let candidate = if idx == 1 {
-                    format!("{base}-恢复")
-                } else {
-                    format!("{base}-恢复{idx}")
-                };
-                if let Ok((n, k)) = validate_and_normalize_name(&candidate) {
-                    if self.db.find_identifier_conflict(&k, Some(&uuid))?.is_none() {
-                        final_name = n;
-                        final_key = k;
-                        renamed = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let (final_name, final_key, renamed) = self.pick_safe_restore_name(&row)?;
+        let kept_accounts = self.filter_non_conflicting_accounts(&uuid)?;
 
-        if self.db.find_identifier_conflict(&final_key, Some(&uuid))?.is_some() {
-            return Err(CoreError::new(ErrorCode::InvalidName, "找不到可用的恢复名称，原回收站数据未移动。"));
-        }
-        // 过滤掉恢复期间已被其他活动环境占用的旧账号标签，防串号
-        let old_labels = self.db.list_accounts_for_profile(&uuid)?;
-        let mut kept_accounts = Vec::new();
-        for lbl in old_labels {
-            if let Ok((n, k)) = validate_and_normalize_name(&lbl) {
-                if self.db.find_identifier_conflict(&k, Some(&uuid))?.is_none() {
-                    kept_accounts.push((n, k));
-                }
-            }
-        }
+        let op_id = Uuid::new_v4().hyphenated().to_string();
+        self.db
+            .begin_restore_trash_profile(&uuid, &op_id, &trash_dir_name)?;
 
         fs::create_dir_all(to_extended_path(&self.storage.profiles_dir()))?;
-        fs::rename(
+        if let Err(e) = fs::rename(
             to_extended_path(&trash_path),
             to_extended_path(&target_profile_dir),
-        )?;
-        if let Err(err) = self.db.restore_deleted_profile_with_accounts(&uuid, &final_name, &final_key, &kept_accounts) {
-            if let Err(rollback) = fs::rename(to_extended_path(&target_profile_dir), to_extended_path(&trash_path)) {
-                return Err(CoreError::new(ErrorCode::StorageError, format!("恢复数据库失败，且目录回滚失败：{rollback}；请保留目录 {} 并人工恢复。原错误：{}", target_profile_dir.display(), err.message)));
+        ) {
+            let _ = self.db.delete_pending_operation(&op_id);
+            return Err(CoreError::from(e));
+        }
+        let _ = self
+            .db
+            .update_operation_phase(&op_id, "moved_to_profiles", None);
+
+        if let Err(err) = self.db.restore_deleted_profile_with_accounts(
+            &uuid,
+            Some(&op_id),
+            &final_name,
+            &final_key,
+            &kept_accounts,
+        ) {
+            if let Err(rollback) = fs::rename(
+                to_extended_path(&target_profile_dir),
+                to_extended_path(&trash_path),
+            ) {
+                return Err(CoreError::new(
+                    ErrorCode::StorageError,
+                    format!(
+                        "恢复数据库失败，且目录回滚失败：{rollback}；请保留目录 {} 并人工恢复。原错误：{}",
+                        target_profile_dir.display(),
+                        err.message
+                    ),
+                ));
             }
+            let _ = self.db.delete_pending_operation(&op_id);
             return Err(err);
         }
         self.invalidate_size_cache(&uuid);
@@ -1028,13 +1422,15 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        let (_, trash_path) = self.find_trash_dir_for_uuid(&uuid).ok_or_else(|| {
-            CoreError::new(
-                ErrorCode::ProfileNotFound,
-                "回收目录中该文件已被清理。",
-            )
-            .with_id(&uuid)
-        })?;
+        let (_, trash_path) = self
+            .resolve_exact_trash_dir_for_profile(&row)?
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::ProfileNotFound,
+                    "回收目录中该文件已被清理。",
+                )
+                .with_id(&uuid)
+            })?;
 
         // 严格防越界校验：确认待删目录严格位于 `<data_root>\trash\` 之下且无符号链接
         check_no_reparse_points_in_ancestors(&trash_path)?;
@@ -1050,6 +1446,7 @@ impl CoreManager {
 
         let freed_bytes = compute_dir_size_bytes(&trash_path);
         fs::remove_dir_all(to_extended_path(&trash_path))?;
+        let _ = self.db.clear_profile_trash_dir_name(&uuid);
 
         Ok(PurgeResult {
             ok: true,
@@ -1078,7 +1475,7 @@ impl CoreManager {
         create_brave_desktop_shortcut(&row.name, &uuid)
     }
 
-    /// 处置处于 `error` 状态的故障环境（重试修复或人工移除）
+    /// 处置处于 `error` 状态的故障环境（区分故障来源禁止盲建空白目录，移除强制校验保护锁）
     pub fn resolve_error_profile(
         &self,
         raw_uuid: &str,
@@ -1107,8 +1504,12 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
+        let profile_dir = self.storage.profile_dir(&uuid);
         let user_data_dir = self.storage.profile_user_data_dir(&uuid);
         let downloads_dir = self.storage.profile_downloads_dir(&uuid);
+        check_no_reparse_points_in_ancestors(&profile_dir)?;
+        check_no_reparse_points_in_ancestors(&user_data_dir)?;
+
         let all_brave = enumerate_current_session_brave_processes()?;
         let (has_proc, denied) = self.has_any_process_using_profile(&all_brave, &user_data_dir);
         if has_proc || denied {
@@ -1121,6 +1522,38 @@ impl CoreManager {
 
         match action {
             ErrorProfileAction::Retry => {
+                let pending = self.db.list_pending_operations_for_profile(&uuid)?;
+                let has_create_op = pending.iter().any(|op| op.kind == "create");
+                let has_delete_or_restore_op = pending
+                    .iter()
+                    .any(|op| op.kind == "delete" || op.kind == "restore_trash");
+
+                let prefs_ok = user_data_dir.join("Default").join("Preferences").is_file();
+                if prefs_ok {
+                    // 磁盘原数据完好：仅确保下载目录存在并恢复 active，不覆写用户数据
+                    fs::create_dir_all(to_extended_path(&downloads_dir))?;
+                    self.db.restore_profile_active(&uuid)?;
+                    return Ok(json!({ "ok": true, "id": uuid, "action": "restored" }));
+                }
+
+                // 严格区分故障来源：严禁对删除中断、恢复中断或回收站已有数据的环境盲建空白目录
+                if has_delete_or_restore_op || self.any_trash_dir_exists_for_uuid(&uuid) {
+                    return Err(CoreError::new(
+                        ErrorCode::StorageUnavailable,
+                        "检测到该故障来源于删除/恢复中断，或回收站中仍存有原数据目录；为防止生成空白环境冒名顶替，已禁止自动新建空白目录，请检查回收站或人工恢复。",
+                    )
+                    .with_id(&uuid));
+                }
+
+                if !has_create_op {
+                    return Err(CoreError::new(
+                        ErrorCode::StorageUnavailable,
+                        "该环境不是新建中断且磁盘核心数据（Default/Preferences）已缺失，拒绝生成空白环境；请先从冷备份恢复或确认移除。",
+                    )
+                    .with_id(&uuid));
+                }
+
+                // 确认为 create 阶段中断且无历史数据：允许继续完成初始化
                 fs::create_dir_all(to_extended_path(&user_data_dir))?;
                 fs::create_dir_all(to_extended_path(&downloads_dir))?;
                 seed_brave_preferences(
@@ -1133,19 +1566,36 @@ impl CoreManager {
                 Ok(json!({ "ok": true, "id": uuid, "action": "restored" }))
             }
             ErrorProfileAction::Remove => {
-                let profile_dir = self.storage.profile_dir(&uuid);
+                // 统一保护锁与租约校验：故障移除严禁绕过防误删保护锁
+                if row.locked {
+                    return Err(CoreError::new(
+                        ErrorCode::ProfileLocked,
+                        format!("环境「{}」已开启防误删保护锁，请先解锁后再移除。", row.name),
+                    )
+                    .with_id(&uuid));
+                }
+                self.ensure_lease_allows_mutation(&uuid, None)?;
+
                 let ext_src = to_extended_path(&profile_dir);
                 let mut moved_to: Option<String> = None;
+                let mut trash_dir_name: Option<String> = None;
                 if ext_src.exists() {
+                    check_no_reparse_points_in_ancestors(&self.storage.trash_dir())?;
                     fs::create_dir_all(to_extended_path(&self.storage.trash_dir()))?;
-                    let trash_dst = self
-                        .storage
-                        .trash_dir()
-                        .join(format!("{}-err-{}", uuid, chrono::Utc::now().timestamp()));
+                    let dir_name = format!(
+                        "{}-err-{}-{}",
+                        uuid,
+                        chrono::Utc::now().timestamp(),
+                        Uuid::new_v4().simple()
+                    );
+                    let trash_dst = self.storage.trash_dir().join(&dir_name);
+                    check_no_reparse_points_in_ancestors(&trash_dst)?;
                     fs::rename(&ext_src, to_extended_path(&trash_dst))?;
                     moved_to = Some(trash_dst.to_string_lossy().to_string());
+                    trash_dir_name = Some(dir_name);
                 }
-                self.db.mark_error_profile_deleted(&uuid)?;
+                self.db
+                    .mark_error_profile_deleted(&uuid, trash_dir_name.as_deref())?;
                 Ok(json!({ "ok": true, "id": uuid, "action": "removed", "trash_path": moved_to }))
             }
         }
@@ -1264,6 +1714,15 @@ impl CoreManager {
         raw_uuid: &str,
         zip_path: &Path,
     ) -> CoreResult<BackupRestoreResult> {
+        self.restore_profile_from_backup_with_options(raw_uuid, zip_path, false)
+    }
+
+    pub fn restore_profile_from_backup_with_options(
+        &self,
+        raw_uuid: &str,
+        zip_path: &Path,
+        allow_legacy_without_manifest: bool,
+    ) -> CoreResult<BackupRestoreResult> {
         let _guard = self.op_lock.lock().map_err(|_| {
             CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
         })?;
@@ -1272,6 +1731,7 @@ impl CoreManager {
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
         })?;
+        self.ensure_lease_allows_mutation(&uuid, None)?;
         let user_data_dir = self.storage.profile_user_data_dir(&uuid);
         check_no_reparse_points_in_ancestors(&user_data_dir)?;
 
@@ -1288,7 +1748,16 @@ impl CoreManager {
         if row.lifecycle != ProfileLifecycle::Active || row.locked {
             return Err(CoreError::new(ErrorCode::ProfileLocked, "恢复会覆盖浏览器数据，请先确认环境为活动状态并解除保护锁。"));
         }
-        let restored_files = restore_user_data_from_zip(zip_path, &user_data_dir, &uuid)?;
+        let restored_files = restore_user_data_from_zip_with_options(
+            zip_path,
+            &user_data_dir,
+            &uuid,
+            allow_legacy_without_manifest,
+        )?;
+        let _ = sync_profile_downloads_directory(
+            &user_data_dir,
+            &self.storage.profile_downloads_dir(&uuid),
+        );
         self.invalidate_size_cache(&uuid);
         let _ = self.db.record_activity(
             "gui",
@@ -1304,6 +1773,111 @@ impl CoreManager {
             id: uuid,
             name: row.name,
             restored_files,
+        })
+    }
+
+    /// 列出指定环境目录中的历史恢复前保底快照（`.user-data-rollback-<uuid>`）
+    pub fn list_profile_rollback_snapshots(
+        &self,
+        raw_uuid: &str,
+    ) -> CoreResult<Vec<RollbackSnapshot>> {
+        let uuid = validate_uuid(raw_uuid)?;
+        let _row = self.db.get_profile(&uuid)?.ok_or_else(|| {
+            CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
+        })?;
+        let profile_dir = self.storage.profile_dir(&uuid);
+        let raw_list = list_rollback_snapshots(&profile_dir)?;
+        Ok(raw_list
+            .into_iter()
+            .map(|(name, full, size, created_at)| RollbackSnapshot {
+                snapshot_name: name,
+                full_path: full.to_string_lossy().to_string(),
+                size_bytes: size,
+                created_at,
+            })
+            .collect())
+    }
+
+    /// 将指定环境切换回某个历史保底快照（仅停机、未锁定且无租约占用时允许）
+    pub fn restore_profile_rollback_snapshot(
+        &self,
+        raw_uuid: &str,
+        snapshot_name: &str,
+    ) -> CoreResult<Value> {
+        let _guard = self.op_lock.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
+        })?;
+
+        let uuid = validate_uuid(raw_uuid)?;
+        let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
+            CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
+        })?;
+        if row.lifecycle != ProfileLifecycle::Active || row.locked {
+            return Err(CoreError::new(
+                ErrorCode::ProfileLocked,
+                "切换历史快照会替换浏览器数据，请先确认环境为活动状态并解除保护锁。",
+            )
+            .with_id(&uuid));
+        }
+        self.ensure_lease_allows_mutation(&uuid, None)?;
+
+        let profile_dir = self.storage.profile_dir(&uuid);
+        let user_data_dir = self.storage.profile_user_data_dir(&uuid);
+        let all_brave = enumerate_current_session_brave_processes()?;
+        let (has_proc, denied) = self.has_any_process_using_profile(&all_brave, &user_data_dir);
+        if has_proc || denied {
+            return Err(CoreError::new(
+                ErrorCode::ProfileBusy,
+                "环境仍在运行或进程状态未知，请先关闭浏览器后再切换快照。",
+            )
+            .with_id(&uuid));
+        }
+
+        swap_rollback_snapshot_into_user_data(&profile_dir, &user_data_dir, snapshot_name)?;
+        let _ = sync_profile_downloads_directory(
+            &user_data_dir,
+            &self.storage.profile_downloads_dir(&uuid),
+        );
+        self.invalidate_size_cache(&uuid);
+        let _ = self.db.record_activity(
+            "gui",
+            "restore_snapshot",
+            Some(&uuid),
+            Some(&row.name),
+            true,
+            &format!("已回退至恢复前快照 {snapshot_name}"),
+        );
+        Ok(json!({ "ok": true, "id": uuid, "snapshot_name": snapshot_name }))
+    }
+
+    /// 彻底清理指定环境的单个恢复前保底快照以释放磁盘空间
+    pub fn purge_profile_rollback_snapshot(
+        &self,
+        raw_uuid: &str,
+        snapshot_name: &str,
+        gui_confirmed: bool,
+    ) -> CoreResult<SnapshotPurgeResult> {
+        if !gui_confirmed {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                "清理历史快照需要明确确认。",
+            ));
+        }
+        let _guard = self.op_lock.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
+        })?;
+        let uuid = validate_uuid(raw_uuid)?;
+        let _row = self.db.get_profile(&uuid)?.ok_or_else(|| {
+            CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
+        })?;
+        let profile_dir = self.storage.profile_dir(&uuid);
+        let freed_bytes = purge_rollback_snapshot(&profile_dir, snapshot_name)?;
+        self.invalidate_size_cache(&uuid);
+        Ok(SnapshotPurgeResult {
+            ok: true,
+            id: uuid,
+            snapshot_name: snapshot_name.to_string(),
+            freed_bytes,
         })
     }
 
@@ -1327,28 +1901,69 @@ impl CoreManager {
         self.open_profile_with_options(raw_uuid, false, "gui")
     }
 
-    /// 按名称或账号标签（如 `抖音-01`）精确反查并一步打开对应浏览器（可选自动切号）
+    /// 按名称或账号标签（如 `抖音-01`）在单次 `op_lock` 串行事务内完成精确反查与打开，消除 TOCTOU 竞态
     pub fn open_profile_by_name(
         &self,
         exact_name: &str,
         switch_if_busy: bool,
         source: &str,
     ) -> CoreResult<OpenResult> {
-        let resolved = match self.resolve_profile(exact_name) {
-            Ok(r) => r,
-            Err(e) => {
+        self.open_profile_by_name_guarded(exact_name, switch_if_busy, None, None, source)
+    }
+
+    pub fn open_profile_by_name_guarded(
+        &self,
+        exact_name: &str,
+        switch_if_busy: bool,
+        expected_running_id: Option<&str>,
+        lease_id: Option<&str>,
+        source: &str,
+    ) -> CoreResult<OpenResult> {
+        let res = {
+            let _guard = self.op_lock.lock().map_err(|_| {
+                CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
+            })?;
+            let resolved = self.resolve_profile_unlocked(exact_name)?;
+            self.open_profile_unlocked(
+                &resolved.id,
+                switch_if_busy,
+                expected_running_id,
+                lease_id,
+                source,
+            )
+        };
+        self.record_open_activity(source, exact_name, &res);
+        res
+    }
+
+    fn record_open_activity(&self, source: &str, fallback_target: &str, res: &CoreResult<OpenResult>) {
+        match res {
+            Ok(ok) => {
+                let action_text = match ok.action {
+                    OpenAction::Started => "冷启动成功",
+                    OpenAction::Reused => "复用前置窗口",
+                    OpenAction::ReopenedWindow => "从后台重新唤起窗口",
+                };
                 let _ = self.db.record_activity(
                     source,
                     "open",
-                    None,
-                    Some(exact_name),
-                    false,
-                    &e.message,
+                    Some(&ok.id),
+                    Some(&ok.name),
+                    true,
+                    &format!("{action_text}（CDP {}）", ok.cdp_url),
                 );
-                return Err(e);
             }
-        };
-        self.open_profile_with_options(&resolved.id, switch_if_busy, source)
+            Err(err) => {
+                let _ = self.db.record_activity(
+                    source,
+                    "open",
+                    err.id.as_deref().or(Some(fallback_target)),
+                    None,
+                    false,
+                    &err.message,
+                );
+            }
+        }
     }
 
     /// 内部无锁优雅关闭辅助（供 `--switch` 切号时在持有 `op_lock` 期间调用）
@@ -1400,47 +2015,42 @@ impl CoreManager {
         switch_if_busy: bool,
         source: &str,
     ) -> CoreResult<OpenResult> {
-        let res = self.open_profile_inner(raw_uuid, switch_if_busy, source);
-        match &res {
-            Ok(ok) => {
-                let action_text = match ok.action {
-                    OpenAction::Started => "冷启动成功",
-                    OpenAction::Reused => "复用前置窗口",
-                    OpenAction::ReopenedWindow => "从后台重新唤起窗口",
-                };
-                let _ = self.db.record_activity(
-                    source,
-                    "open",
-                    Some(&ok.id),
-                    Some(&ok.name),
-                    true,
-                    &format!("{action_text}（CDP {}）", ok.cdp_url),
-                );
-            }
-            Err(err) => {
-                let _ = self.db.record_activity(
-                    source,
-                    "open",
-                    err.id.as_deref().or(Some(raw_uuid)),
-                    None,
-                    false,
-                    &err.message,
-                );
-            }
-        }
-        res
+        self.open_profile_guarded(raw_uuid, switch_if_busy, None, None, source)
     }
 
-    fn open_profile_inner(
+    /// 带切号期望对象校验（`expected_running_id`）与 AI 任务租约校验（`lease_id`）的安全打开入口
+    pub fn open_profile_guarded(
         &self,
         raw_uuid: &str,
         switch_if_busy: bool,
+        expected_running_id: Option<&str>,
+        lease_id: Option<&str>,
         source: &str,
     ) -> CoreResult<OpenResult> {
-        let _guard = self.op_lock.lock().map_err(|_| {
-            CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
-        })?;
+        let res = {
+            let _guard = self.op_lock.lock().map_err(|_| {
+                CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
+            })?;
+            self.open_profile_unlocked(
+                raw_uuid,
+                switch_if_busy,
+                expected_running_id,
+                lease_id,
+                source,
+            )
+        };
+        self.record_open_activity(source, raw_uuid, &res);
+        res
+    }
 
+    fn open_profile_unlocked(
+        &self,
+        raw_uuid: &str,
+        switch_if_busy: bool,
+        expected_running_id: Option<&str>,
+        lease_id: Option<&str>,
+        source: &str,
+    ) -> CoreResult<OpenResult> {
         let uuid = validate_uuid(raw_uuid)?;
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(
@@ -1486,6 +2096,28 @@ impl CoreManager {
                 ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
             ) {
                 if switch_if_busy {
+                    // GUI 切号二次确认校验：若确认期间当前运行对象已变化，拒绝误关新环境并要求重新确认
+                    if let Some(expected_id) = expected_running_id.map(str::trim).filter(|s| !s.is_empty()) {
+                        if expected_id != p.id {
+                            return Err(CoreError::new(
+                                ErrorCode::AnotherProfileRunning,
+                                format!(
+                                    "运行中的环境已变更为「{}」（原确认关闭对象已过时），请重新确认是否切换。",
+                                    p.name
+                                ),
+                            )
+                            .with_id(&uuid)
+                            .with_details(json!({
+                                "running_id": p.id,
+                                "running_name": p.name,
+                                "running_status": snap.status,
+                                "stale_confirmation": true,
+                            })));
+                        }
+                    }
+                    // 校验独占租约：租约有效期间禁止其他任务切走当前环境
+                    self.ensure_lease_allows_mutation(&p.id, lease_id)?;
+
                     let proc = snap.main_proc.as_ref().ok_or_else(|| {
                         CoreError::new(
                             ErrorCode::StateUnknown,
@@ -1666,6 +2298,8 @@ impl CoreManager {
         let brave_exe = self.require_brave_exe()?;
         // Active profiles must never silently become a fresh empty browser.
         fs::create_dir_all(to_extended_path(&downloads_dir))?;
+        // 每次冷启动前纠偏默认下载路径，确保更换数据根目录后 Brave 下载目录同步生效
+        let _ = sync_profile_downloads_directory(&user_data_dir, &downloads_dir);
 
         let gen_id = Uuid::new_v4().hyphenated().to_string();
         let now = chrono::Utc::now().to_rfc3339();
@@ -1789,14 +2423,32 @@ impl CoreManager {
     }
 
     pub fn close_profile_with_source(&self, raw_uuid: &str, source: &str) -> CoreResult<CloseResult> {
+        self.close_profile_guarded(raw_uuid, None, source)
+    }
+
+    pub fn close_profile_guarded(
+        &self,
+        raw_uuid: &str,
+        lease_id: Option<&str>,
+        source: &str,
+    ) -> CoreResult<CloseResult> {
         let _guard = self.op_lock.lock().map_err(|_| {
             CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
         })?;
+        self.close_profile_unlocked(raw_uuid, lease_id, source)
+    }
 
+    fn close_profile_unlocked(
+        &self,
+        raw_uuid: &str,
+        lease_id: Option<&str>,
+        source: &str,
+    ) -> CoreResult<CloseResult> {
         let uuid = validate_uuid(raw_uuid)?;
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
         })?;
+        self.ensure_lease_allows_mutation(&uuid, lease_id)?;
 
         let all_brave = enumerate_current_session_brave_processes()?;
         let snap = self.inspect_profile_runtime(&row, &all_brave);
@@ -1856,14 +2508,37 @@ impl CoreManager {
         }
     }
 
-    /// 按名称或账号标签精确反查并优雅关闭对应浏览器
+    /// 在单次 `op_lock` 串行事务内按名称或账号标签精确反查并优雅关闭对应浏览器
     pub fn close_profile_by_name(&self, exact_name: &str, source: &str) -> CoreResult<CloseResult> {
-        let resolved = self.resolve_profile(exact_name)?;
-        self.close_profile_with_source(&resolved.id, source)
+        self.close_profile_by_name_guarded(exact_name, None, source)
     }
 
-    /// 单开模式下优雅关闭当前正在运行的唯一受管环境（若无运行中环境则幂等返回已停止）
+    pub fn close_profile_by_name_guarded(
+        &self,
+        exact_name: &str,
+        lease_id: Option<&str>,
+        source: &str,
+    ) -> CoreResult<CloseResult> {
+        let _guard = self.op_lock.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
+        })?;
+        let resolved = self.resolve_profile_unlocked(exact_name)?;
+        self.close_profile_unlocked(&resolved.id, lease_id, source)
+    }
+
+    /// 在单次 `op_lock` 串行事务内查询并优雅关闭当前正在运行的唯一受管环境（消除状态竞争）
     pub fn close_current_running_profile(&self, source: &str) -> CoreResult<CloseResult> {
+        self.close_current_running_profile_guarded(None, source)
+    }
+
+    pub fn close_current_running_profile_guarded(
+        &self,
+        lease_id: Option<&str>,
+        source: &str,
+    ) -> CoreResult<CloseResult> {
+        let _guard = self.op_lock.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
+        })?;
         let active_profiles = self.db.list_active_profiles()?;
         let all_brave = enumerate_current_session_brave_processes()?;
         let mut running = Vec::new();
@@ -1880,7 +2555,7 @@ impl CoreManager {
             return Err(CoreError::new(ErrorCode::StateUnknown, "发现多个运行环境，请明确指定 UUID。"));
         }
         if let Some(id) = running.pop() {
-            return self.close_profile_with_source(&id, source);
+            return self.close_profile_unlocked(&id, lease_id, source);
         }
         Ok(CloseResult {
             ok: true,
@@ -1945,7 +2620,51 @@ impl CoreManager {
         Ok(enabled)
     }
 
-    /// Named Pipe 白名单方法分发器（严禁暴露删除、配置修改或写目录接口）
+    /// 从短期去重缓存查询指定 `request_id` 的历史响应（清理过期条目）
+    fn lookup_cached_ipc_response(&self, request_id: &str) -> Option<IpcResponse> {
+        if request_id.trim().is_empty() {
+            return None;
+        }
+        let mut guard = self.ipc_dedup.lock().ok()?;
+        let (map, order) = &mut *guard;
+        let now = Instant::now();
+        while let Some(front_id) = order.front() {
+            let expired = map
+                .get(front_id)
+                .map(|(_, ts)| now.saturating_duration_since(*ts) >= IPC_DEDUP_TTL)
+                .unwrap_or(true);
+            if expired {
+                if let Some(id) = order.pop_front() {
+                    map.remove(&id);
+                }
+            } else {
+                break;
+            }
+        }
+        map.get(request_id).map(|(resp, _)| resp.clone())
+    }
+
+    /// 缓存本次 `request_id` 响应结果以防止网络/管道断开后重发导致重复执行
+    fn store_cached_ipc_response(&self, request_id: &str, resp: &IpcResponse) {
+        if request_id.trim().is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.ipc_dedup.lock() else {
+            return;
+        };
+        let (map, order) = &mut *guard;
+        if !map.contains_key(request_id) {
+            order.push_back(request_id.to_string());
+        }
+        map.insert(request_id.to_string(), (resp.clone(), Instant::now()));
+        while order.len() > IPC_DEDUP_MAX_ENTRIES {
+            if let Some(oldest) = order.pop_front() {
+                map.remove(&oldest);
+            }
+        }
+    }
+
+    /// Named Pipe 白名单方法分发器（严禁暴露删除、配置修改或写目录接口；内置 request_id 幂等去重与任务租约保护）
     pub fn dispatch_ipc_request<F>(&self, req: IpcRequest, on_ui_activate: F) -> IpcResponse
     where
         F: Fn() -> bool,
@@ -1962,6 +2681,40 @@ impl CoreManager {
                 )
                 .to_payload(),
             );
+        }
+
+        // 查询历史 request_id 执行结果（供通信断连后核实是否已执行）
+        if req.method == "request.status" {
+            let target_id = req
+                .params
+                .get("request_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if target_id.trim().is_empty() {
+                return IpcResponse::err(
+                    req.request_id,
+                    CoreError::new(ErrorCode::InvalidArgument, "request.status 必须提供 request_id。")
+                        .to_payload(),
+                );
+            }
+            return match self.lookup_cached_ipc_response(target_id) {
+                Some(cached) => IpcResponse::ok(
+                    req.request_id,
+                    json!({ "ok": true, "found": true, "cached_response": cached }),
+                ),
+                None => IpcResponse::ok(req.request_id, json!({ "ok": true, "found": false })),
+            };
+        }
+
+        // 幂等去重：相同 request_id 命中缓存直接返回上次执行结果，绝不重复执行
+        let should_cache = matches!(
+            req.method.as_str(),
+            "profile.open" | "profile.close" | "lease.acquire" | "lease.heartbeat" | "lease.release"
+        );
+        if should_cache {
+            if let Some(cached) = self.lookup_cached_ipc_response(&req.request_id) {
+                return cached;
+            }
         }
 
         let res: CoreResult<Value> = match req.method.as_str() {
@@ -1991,18 +2744,35 @@ impl CoreManager {
                     .get("switch")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let expected_running_id = req
+                    .params
+                    .get("expected_running_id")
+                    .and_then(|v| v.as_str());
+                let lease_id = req.params.get("lease_id").and_then(|v| v.as_str());
                 if let Some(name) = req
                     .params
                     .get("name")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                 {
-                    self.open_profile_by_name(name, switch, "cli")
-                        .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
+                    self.open_profile_by_name_guarded(
+                        name,
+                        switch,
+                        expected_running_id,
+                        lease_id,
+                        "cli",
+                    )
+                    .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
                 } else {
                     let id = req.params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    self.open_profile_with_options(id, switch, "cli")
-                        .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
+                    self.open_profile_guarded(
+                        id,
+                        switch,
+                        expected_running_id,
+                        lease_id,
+                        "cli",
+                    )
+                    .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
                 }
             }
 
@@ -2012,8 +2782,9 @@ impl CoreManager {
                     .get("current")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let lease_id = req.params.get("lease_id").and_then(|v| v.as_str());
                 if current {
-                    self.close_current_running_profile("cli")
+                    self.close_current_running_profile_guarded(lease_id, "cli")
                         .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
                 } else if let Some(name) = req
                     .params
@@ -2021,14 +2792,66 @@ impl CoreManager {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                 {
-                    self.close_profile_by_name(name, "cli")
+                    self.close_profile_by_name_guarded(name, lease_id, "cli")
                         .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
                 } else {
                     let id = req.params.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                    self.close_profile_with_source(id, "cli")
+                    self.close_profile_guarded(id, lease_id, "cli")
                         .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
                 }
             }
+
+            "lease.acquire" => {
+                let owner = req
+                    .params
+                    .get("owner")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ttl_secs = req.params.get("ttl_secs").and_then(|v| v.as_u64());
+                let target = if let Some(name) = req
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    (name, true)
+                } else {
+                    (
+                        req.params.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                        false,
+                    )
+                };
+                self.acquire_lease(target, owner, ttl_secs)
+                    .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
+            }
+
+            "lease.heartbeat" => {
+                let lease_id = req
+                    .params
+                    .get("lease_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ttl_secs = req.params.get("ttl_secs").and_then(|v| v.as_u64());
+                self.heartbeat_lease(lease_id, ttl_secs)
+                    .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
+            }
+
+            "lease.release" => {
+                let lease_id = req
+                    .params
+                    .get("lease_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                self.release_lease(lease_id)
+            }
+
+            "lease.status" => self.get_lease_status().map(|opt| {
+                json!({
+                    "ok": true,
+                    "active": opt.is_some(),
+                    "lease": opt,
+                })
+            }),
 
             "ui.activate" => {
                 let activated = on_ui_activate();
@@ -2041,10 +2864,14 @@ impl CoreManager {
             )),
         };
 
-        match res {
-            Ok(val) => IpcResponse::ok(req.request_id, val),
-            Err(e) => IpcResponse::err(req.request_id, e.to_payload()),
+        let response = match res {
+            Ok(val) => IpcResponse::ok(req.request_id.clone(), val),
+            Err(e) => IpcResponse::err(req.request_id.clone(), e.to_payload()),
+        };
+        if should_cache {
+            self.store_cached_ipc_response(&req.request_id, &response);
         }
+        response
     }
 
     fn require_brave_exe(&self) -> CoreResult<String> {
@@ -2117,6 +2944,7 @@ mod tests {
             updated_at: now,
             last_opened_at: None,
             deleted_at: None,
+            trash_dir_name: None,
         };
         let op = Uuid::new_v4().hyphenated().to_string();
         db.begin_create_profile(&p, &op).unwrap();
@@ -2134,5 +2962,144 @@ mod tests {
         assert!(profiles[0].pinned);
 
         let _ = fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn test_error_recovery_lock_trash_precision_lease_and_ipc_dedup() {
+        use crate::storage::{StorageLocator, VerifiedStorage};
+
+        let base = std::env::temp_dir().join(format!("bn-mgr-sec-{}", Uuid::new_v4()));
+        let app_data = base.join("app_data");
+        let data_root = base.join("data_root");
+        fs::create_dir_all(&app_data).unwrap();
+        fs::create_dir_all(data_root.join("profiles")).unwrap();
+        fs::create_dir_all(data_root.join("trash")).unwrap();
+        fs::create_dir_all(data_root.join("backups")).unwrap();
+
+        let storage = VerifiedStorage {
+            app_data_dir: app_data.clone(),
+            data_root: data_root.clone(),
+            locator: StorageLocator {
+                schema_version: 3,
+                installation_id: "inst-sec-1".into(),
+                data_root: data_root.to_string_lossy().to_string(),
+                volume_guid: "test-guid".into(),
+                volume_serial: 1,
+            },
+        };
+
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let created = mgr
+            .create_profile("主号-01", &["抖音-01".into()], None, Some("#E11D48"), true)
+            .unwrap();
+        let id = created.id.clone();
+
+        // Bug 03：故障移除必须校验保护锁
+        mgr.db.mark_profile_error(&id, None, "模拟故障").unwrap();
+        let err_remove = mgr
+            .resolve_error_profile(&id, ErrorProfileAction::Remove, true)
+            .unwrap_err();
+        assert_eq!(err_remove.code, ErrorCode::ProfileLocked);
+
+        // Bug 02：目录移至回收站后，故障重试不得盲建空白目录
+        let orig_dir = storage.profile_dir(&id);
+        let trash_old = storage.trash_dir().join(&id);
+        fs::rename(&orig_dir, &trash_old).unwrap();
+        let err_retry = mgr
+            .resolve_error_profile(&id, ErrorProfileAction::Retry, true)
+            .unwrap_err();
+        assert_eq!(err_retry.code, ErrorCode::StorageUnavailable);
+        assert!(!orig_dir.exists());
+        fs::rename(&trash_old, &orig_dir).unwrap();
+        mgr.db.restore_profile_active(&id).unwrap();
+
+        // Bug 08 & 09：AI 任务租约保护 + IPC request_id 幂等去重与查询
+        let lease_req_id = Uuid::new_v4().hyphenated().to_string();
+        let req1 = IpcRequest {
+            version: PROTOCOL_VERSION,
+            request_id: lease_req_id.clone(),
+            method: "lease.acquire".into(),
+            params: json!({ "name": "抖音-01", "owner": "agent-a", "ttl_secs": 120 }),
+        };
+        let resp1 = mgr.dispatch_ipc_request(req1.clone(), || false);
+        assert!(resp1.error.is_none());
+        let lease_id = resp1.result.as_ref().unwrap()["lease_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 同一 request_id 重放直接命中缓存，不会报 ProfileBusy
+        let resp1_dup = mgr.dispatch_ipc_request(req1, || false);
+        assert!(resp1_dup.error.is_none());
+        assert_eq!(
+            resp1_dup.result.as_ref().unwrap()["lease_id"].as_str().unwrap(),
+            lease_id
+        );
+
+        // request.status 可查回已缓存响应
+        let status_resp = mgr.dispatch_ipc_request(
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                request_id: Uuid::new_v4().hyphenated().to_string(),
+                method: "request.status".into(),
+                params: json!({ "request_id": lease_req_id }),
+            },
+            || false,
+        );
+        assert_eq!(status_resp.result.unwrap()["found"], json!(true));
+
+        // 租约有效期内，另一个任务无法抢占租约或未带 lease_id 删除
+        let err_lease2 = mgr
+            .acquire_lease(("抖音-01", true), "agent-b", Some(60))
+            .unwrap_err();
+        assert_eq!(err_lease2.code, ErrorCode::ProfileBusy);
+        mgr.release_lease(&lease_id).unwrap();
+
+        // Bug 04：回收站存在旧副本 `<uuid>` 时，删除写入带时间戳的新目录名，恢复必须精准恢复新版而非旧版
+        mgr.update_profile(&id, "主号-01", &["抖音-01".into()], None, None, false)
+            .unwrap();
+        fs::create_dir_all(storage.trash_dir().join(&id)).unwrap();
+        fs::write(storage.trash_dir().join(&id).join("marker.txt"), b"OLD_STALE").unwrap();
+        fs::write(storage.profile_dir(&id).join("marker.txt"), b"NEW_LATEST").unwrap();
+
+        let del = mgr.delete_profile(&id, true).unwrap();
+        assert_ne!(
+            PathBuf::from(&del.trash_path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy(),
+            id
+        );
+        let restored = mgr.restore_trashed_profile(&id).unwrap();
+        assert!(restored.ok);
+        assert_eq!(
+            fs::read(storage.profile_dir(&id).join("marker.txt")).unwrap(),
+            b"NEW_LATEST"
+        );
+
+        // Bug 05：模拟回收站恢复在 rename 后崩溃（磁盘在 profiles，DB 仍是 deleted + pending restore_trash），重启自动协调完成恢复
+        let del2 = mgr.delete_profile(&id, true).unwrap();
+        let trash_name2 = PathBuf::from(&del2.trash_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let crash_op = Uuid::new_v4().hyphenated().to_string();
+        mgr.db
+            .begin_restore_trash_profile(&id, &crash_op, &trash_name2)
+            .unwrap();
+        fs::rename(storage.trash_dir().join(&trash_name2), storage.profile_dir(&id)).unwrap();
+        drop(mgr);
+
+        let mgr_restarted = CoreManager::new(storage).unwrap();
+        let recovered = mgr_restarted.db.get_profile(&id).unwrap().unwrap();
+        assert_eq!(recovered.lifecycle, ProfileLifecycle::Active);
+        assert!(mgr_restarted
+            .db
+            .list_pending_operations_for_profile(&id)
+            .unwrap()
+            .is_empty());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

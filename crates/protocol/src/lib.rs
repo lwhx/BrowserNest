@@ -190,6 +190,36 @@ pub struct BackupRestoreResult {
     pub restored_files: usize,
 }
 
+/// 恢复前保留的历史快照条目（`.user-data-rollback-<uuid>`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackSnapshot {
+    pub snapshot_name: String,
+    pub full_path: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
+/// 清理历史快照结果
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotPurgeResult {
+    pub ok: bool,
+    pub id: String,
+    pub snapshot_name: String,
+    pub freed_bytes: u64,
+}
+
+/// AI 任务租约信息（租约有效期间禁止其他任务自动切号或关闭）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseInfo {
+    pub ok: bool,
+    pub lease_id: String,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub owner: String,
+    pub expires_at: String,
+    pub remaining_secs: u64,
+}
+
 /// GUI / CLI 活动日志条目
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityLogEntry {

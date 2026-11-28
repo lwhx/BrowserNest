@@ -113,6 +113,20 @@ export interface BackupRestoreResult {
   restored_files: number;
 }
 
+export interface RollbackSnapshot {
+  snapshot_name: string;
+  full_path: string;
+  size_bytes: number;
+  created_at: string;
+}
+
+export interface SnapshotPurgeResult {
+  ok: boolean;
+  id: string;
+  snapshot_name: string;
+  freed_bytes: number;
+}
+
 export interface ActivityLogEntry {
   id: number;
   source: string;
@@ -221,8 +235,12 @@ export const api = {
       themeColor: payload.themeColor || null,
       locked: payload.locked,
     }),
-  openProfile: (id: string, switchIfBusy = false) =>
-    invoke<OpenResult>("open_profile", { id, switchIfBusy }),
+  openProfile: (id: string, switchIfBusy = false, expectedRunningId?: string | null) =>
+    invoke<OpenResult>("open_profile", {
+      id,
+      switchIfBusy,
+      expectedRunningId: expectedRunningId || null,
+    }),
   closeProfile: (id: string) => invoke<CloseResult>("close_profile", { id }),
   deleteProfile: (id: string, confirmed: boolean) =>
     invoke<DeleteResult>("delete_profile", { id, confirmed }),
@@ -232,8 +250,21 @@ export const api = {
     invoke<boolean>("set_profile_pinned", { id, pinned }),
   clearProfileCache: (id: string) => invoke<CacheCleanResult>("clear_profile_cache", { id }),
   backupProfile: (id: string) => invoke<BackupResult>("backup_profile", { id }),
-  pickAndRestoreBackup: (id: string) =>
-    invoke<BackupRestoreResult | null>("pick_and_restore_backup", { id }),
+  pickAndRestoreBackup: (id: string, allowLegacyWithoutManifest = false) =>
+    invoke<BackupRestoreResult | null>("pick_and_restore_backup", {
+      id,
+      allowLegacyWithoutManifest,
+    }),
+  listRollbackSnapshots: (id: string) =>
+    invoke<RollbackSnapshot[]>("list_rollback_snapshots", { id }),
+  restoreRollbackSnapshot: (id: string, snapshotName: string) =>
+    invoke("restore_rollback_snapshot", { id, snapshotName }),
+  purgeRollbackSnapshot: (id: string, snapshotName: string, confirmed: boolean) =>
+    invoke<SnapshotPurgeResult>("purge_rollback_snapshot", {
+      id,
+      snapshotName,
+      confirmed,
+    }),
   listActivityLogs: (limit = 100) => invoke<ActivityLogEntry[]>("list_activity_logs", { limit }),
   clearActivityLogs: () => invoke<void>("clear_activity_logs"),
   listTrashProfiles: () => invoke<TrashedProfile[]>("list_trash_profiles"),

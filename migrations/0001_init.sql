@@ -40,10 +40,11 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS pending_operations (
     operation_id TEXT PRIMARY KEY NOT NULL,
     profile_id TEXT NOT NULL REFERENCES profiles(id),
-    kind TEXT NOT NULL CHECK (kind IN ('create','delete')),
+    kind TEXT NOT NULL CHECK (kind IN ('create','delete','restore_trash')),
     phase TEXT NOT NULL CHECK (phase IN (
         'db_reserved','dirs_created','prefs_seeded',
-        'verified_stopped','moving_to_trash','moved','committed'
+        'verified_stopped','moving_to_trash','moved',
+        'moving_from_trash','moved_to_profiles','committed'
     )),
     target_path TEXT,
     created_at TEXT NOT NULL,

@@ -51,7 +51,7 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         json: bool,
     },
-    /// 单开启动或复用指定浏览器（支持 --id 或 --name 精确指定，支持 --switch 自动切号）
+    /// 单开启动或复用指定浏览器（支持 --id 或 --name 精确指定，支持 --switch 自动切号与租约校验）
     Open {
         /// 完整 UUID v4（与 --name 二选一）
         #[arg(long, conflicts_with = "name")]
@@ -62,6 +62,15 @@ enum Commands {
         /// 若有其他受管浏览器正在运行，自动优雅关闭旧浏览器再打开目标浏览器
         #[arg(long, default_value_t = false)]
         switch: bool,
+        /// 可选：切号时校验预期要关闭的运行中环境 UUID，避免误关新切换的环境
+        #[arg(long)]
+        expected_running_id: Option<String>,
+        /// 可选：持有当前独占租约的 lease_id（供任务切号/操作使用）
+        #[arg(long)]
+        lease_id: Option<String>,
+        /// 可选：调用方自定义幂等 request_id（相同 ID 重试时直接返回上次执行结果）
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value_t = true)]
         json: bool,
     },
@@ -76,6 +85,64 @@ enum Commands {
         /// 直接优雅关闭当前正在运行的唯一受管浏览器（单开模式收尾专用）
         #[arg(long, default_value_t = false, conflicts_with_all = ["id", "name"])]
         current: bool,
+        /// 可选：持有独占租约的 lease_id
+        #[arg(long)]
+        lease_id: Option<String>,
+        /// 可选：调用方自定义幂等 request_id
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+    /// AI 任务独占租约管理（租约有效期间禁止其他任务切号或关闭当前账号浏览器）
+    Lease {
+        #[command(subcommand)]
+        action: LeaseCommands,
+    },
+    /// 按 request_id 查询核心缓存的最近执行结果（用于通信中断后核实是否已执行）
+    RequestStatus {
+        #[arg(long)]
+        request_id: String,
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum LeaseCommands {
+    /// 为指定环境申请独占租约
+    Acquire {
+        #[arg(long, conflicts_with = "name")]
+        id: Option<String>,
+        #[arg(long, conflicts_with = "id")]
+        name: Option<String>,
+        /// 任务/Agent 标识名，例如 "hermes-xhs-publish"
+        #[arg(long)]
+        owner: String,
+        /// 租约有效期（秒，默认 120，范围 5..600）
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+    /// 续期已有租约
+    Heartbeat {
+        #[arg(long)]
+        lease_id: String,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+    /// 释放已有租约
+    Release {
+        #[arg(long)]
+        lease_id: String,
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+    /// 查询当前活动租约状态
+    Status {
         #[arg(long, default_value_t = true)]
         json: bool,
     },
@@ -99,17 +166,32 @@ fn main() -> ExitCode {
         }
     };
 
-    let (method, params) = match cli.command {
-        Commands::List { .. } => ("profile.list", json!({})),
-        Commands::Resolve { name, .. } => ("profile.resolve", json!({ "name": name })),
-        Commands::Status { id, .. } => ("profile.status", json!({ "id": id })),
+    let (method, params, custom_req_id) = match cli.command {
+        Commands::List { .. } => ("profile.list", json!({}), None),
+        Commands::Resolve { name, .. } => ("profile.resolve", json!({ "name": name }), None),
+        Commands::Status { id, .. } => ("profile.status", json!({ "id": id }), None),
         Commands::Open {
-            id, name, switch, ..
+            id,
+            name,
+            switch,
+            expected_running_id,
+            lease_id,
+            request_id,
+            ..
         } => {
+            let mut p = json!({ "switch": switch });
+            if let Some(exp) = expected_running_id {
+                p["expected_running_id"] = json!(exp);
+            }
+            if let Some(lid) = lease_id {
+                p["lease_id"] = json!(lid);
+            }
             if let Some(id_val) = id {
-                ("profile.open", json!({ "id": id_val, "switch": switch }))
+                p["id"] = json!(id_val);
+                ("profile.open", p, request_id)
             } else if let Some(name_val) = name {
-                ("profile.open", json!({ "name": name_val, "switch": switch }))
+                p["name"] = json!(name_val);
+                ("profile.open", p, request_id)
             } else {
                 let payload = ErrorPayload::new(
                     ErrorCode::InvalidArgument,
@@ -120,14 +202,26 @@ fn main() -> ExitCode {
             }
         }
         Commands::Close {
-            id, name, current, ..
+            id,
+            name,
+            current,
+            lease_id,
+            request_id,
+            ..
         } => {
+            let mut p = json!({});
+            if let Some(lid) = lease_id {
+                p["lease_id"] = json!(lid);
+            }
             if current {
-                ("profile.close", json!({ "current": true }))
+                p["current"] = json!(true);
+                ("profile.close", p, request_id)
             } else if let Some(id_val) = id {
-                ("profile.close", json!({ "id": id_val }))
+                p["id"] = json!(id_val);
+                ("profile.close", p, request_id)
             } else if let Some(name_val) = name {
-                ("profile.close", json!({ "name": name_val }))
+                p["name"] = json!(name_val);
+                ("profile.close", p, request_id)
             } else {
                 let payload = ErrorPayload::new(
                     ErrorCode::InvalidArgument,
@@ -137,11 +231,57 @@ fn main() -> ExitCode {
                 return ExitCode::from(ErrorCode::InvalidArgument.exit_code() as u8);
             }
         }
+        Commands::Lease { action } => match action {
+            LeaseCommands::Acquire {
+                id,
+                name,
+                owner,
+                ttl_secs,
+                ..
+            } => {
+                let mut p = json!({ "owner": owner });
+                if let Some(ttl) = ttl_secs {
+                    p["ttl_secs"] = json!(ttl);
+                }
+                if let Some(id_val) = id {
+                    p["id"] = json!(id_val);
+                    ("lease.acquire", p, None)
+                } else if let Some(name_val) = name {
+                    p["name"] = json!(name_val);
+                    ("lease.acquire", p, None)
+                } else {
+                    let payload = ErrorPayload::new(
+                        ErrorCode::InvalidArgument,
+                        "lease acquire 必须提供 --id 或 --name。",
+                    );
+                    print_json(&payload);
+                    return ExitCode::from(ErrorCode::InvalidArgument.exit_code() as u8);
+                }
+            }
+            LeaseCommands::Heartbeat {
+                lease_id, ttl_secs, ..
+            } => {
+                let mut p = json!({ "lease_id": lease_id });
+                if let Some(ttl) = ttl_secs {
+                    p["ttl_secs"] = json!(ttl);
+                }
+                ("lease.heartbeat", p, None)
+            }
+            LeaseCommands::Release { lease_id, .. } => {
+                ("lease.release", json!({ "lease_id": lease_id }), None)
+            }
+            LeaseCommands::Status { .. } => ("lease.status", json!({}), None),
+        },
+        Commands::RequestStatus { request_id, .. } => {
+            ("request.status", json!({ "request_id": request_id }), None)
+        }
     };
 
     let req = IpcRequest {
         version: PROTOCOL_VERSION,
-        request_id: Uuid::new_v4().hyphenated().to_string(),
+        request_id: custom_req_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string()),
         method: method.to_string(),
         params,
     };

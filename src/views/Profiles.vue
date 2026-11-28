@@ -4,6 +4,7 @@ import {
   NAlert,
   NButton,
   NCard,
+  NCheckbox,
   NDropdown,
   NDynamicTags,
   NEmpty,
@@ -23,6 +24,7 @@ import {
   parseError,
   type ProfileDetail,
   type ProfileStatus,
+  type RollbackSnapshot,
 } from "../api/client";
 
 const message = useMessage();
@@ -49,6 +51,14 @@ const deleteTarget = ref<ProfileDetail | null>(null);
 // 冷备份恢复二次确认弹窗
 const showRestoreBackupModal = ref(false);
 const restoreBackupTarget = ref<ProfileDetail | null>(null);
+const allowLegacyBackup = ref(false);
+
+// 恢复前历史快照管理弹窗（Bug 15）
+const showSnapshotsModal = ref(false);
+const snapshotsTarget = ref<ProfileDetail | null>(null);
+const snapshotsList = ref<RollbackSnapshot[]>([]);
+const loadingSnapshots = ref(false);
+const busySnapshotName = ref<string | null>(null);
 
 // 单开切号确认弹窗
 const showSwitchModal = ref(false);
@@ -83,23 +93,35 @@ const filteredProfiles = computed(() => {
 
 let pollTimer: number | null = null;
 let pollInFlight = false;
+let fetchSeq = 0;
 
-async function fetchProfiles(silent = false) {
-  if (silent && (document.hidden || pollInFlight || busyId.value !== null)) {
+/**
+ * 拉取环境列表：
+ * - 使用递增序号 `fetchSeq` 防止手动刷新与定时轮询乱序覆盖；
+ * - 操作完成后传 `forceAfterAction = true` 绕过 `busyId` 拦截，立即刷新界面状态。
+ */
+async function fetchProfiles(silent = false, forceAfterAction = false) {
+  if (silent && !forceAfterAction && (document.hidden || pollInFlight || busyId.value !== null)) {
     return;
   }
+  const seq = ++fetchSeq;
   pollInFlight = true;
   if (!silent) loading.value = true;
   try {
     // 4 秒静默轮询走 60 秒磁盘体积缓存；手动点「刷新状态」强制重算磁盘体积
-    profiles.value = await api.listProfiles(!silent);
+    const list = await api.listProfiles(!silent);
+    if (seq === fetchSeq) {
+      profiles.value = list;
+    }
   } catch (err) {
-    if (!silent) {
+    if (!silent && seq === fetchSeq) {
       message.error(parseError(err).message);
     }
   } finally {
-    pollInFlight = false;
-    if (!silent) loading.value = false;
+    if (seq === fetchSeq) {
+      pollInFlight = false;
+      if (!silent) loading.value = false;
+    }
   }
 }
 
@@ -174,6 +196,10 @@ function buildMoreOptions(p: ProfileDetail): DropdownOption[] {
       key: "restore_backup",
       disabled: !isStopped || p.locked,
     },
+    {
+      label: "管理恢复前保底快照",
+      key: "snapshots",
+    },
     { type: "divider", key: "d3" },
     { label: p.locked ? "解除防误删锁定" : "开启防误删锁定", key: "lock" },
     {
@@ -212,7 +238,7 @@ function openEditDialog(p: ProfileDetail) {
   formName.value = p.name;
   formAccounts.value = [...(p.accounts || [])];
   formNotes.value = p.notes || "";
-  formThemeColor.value = p.theme_color || "#E11D48";
+  formThemeColor.value = p.theme_color || "";
   formLocked.value = p.locked;
   showFormModal.value = true;
 }
@@ -265,7 +291,7 @@ async function handleSubmitForm() {
       message.success("已创建独立非 C 盘 Brave 环境");
     }
     showFormModal.value = false;
-    await fetchProfiles(true);
+    await fetchProfiles(true, true);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
@@ -282,7 +308,7 @@ async function handleOpen(p: ProfileDetail) {
     } else {
       message.success(`已精准打开「${res.name}」，受控 CDP 就绪：${res.cdp_url}`);
     }
-    await fetchProfiles(true);
+    await fetchProfiles(true, true);
   } catch (err) {
     const parsed = parseError(err);
     if (parsed.code === "ANOTHER_PROFILE_RUNNING" && parsed.details) {
@@ -305,12 +331,28 @@ async function handleConfirmSwitch() {
   if (!switchTarget.value) return;
   switching.value = true;
   try {
-    const res = await api.openProfile(switchTarget.value.id, true);
+    const res = await api.openProfile(
+      switchTarget.value.id,
+      true,
+      blockingProfile.value?.id || null
+    );
     message.success(`已优雅切换至「${res.name}」（CDP: ${res.cdp_url}）`);
     showSwitchModal.value = false;
-    await fetchProfiles(true);
+    await fetchProfiles(true, true);
   } catch (err) {
-    message.error(parseError(err).message);
+    const parsed = parseError(err);
+    // 若确认期间后台已切到另一环境，刷新弹窗对象并要求用户重新确认，防止误关新环境
+    if (parsed.code === "ANOTHER_PROFILE_RUNNING" && parsed.details) {
+      const runningId = String(parsed.details.running_id || "");
+      const runningName = String(parsed.details.running_name || "另一环境");
+      if (runningId) {
+        blockingProfile.value = { id: runningId, name: runningName };
+        message.warning(parsed.message);
+        await fetchProfiles(true, true);
+        return;
+      }
+    }
+    message.error(parsed.message);
   } finally {
     switching.value = false;
   }
@@ -321,7 +363,7 @@ async function handleClose(p: ProfileDetail) {
   try {
     const res = await api.closeProfile(p.id);
     message.success(res.already_stopped ? `「${p.name}」已处于停止状态` : `已优雅关闭「${p.name}」`);
-    await fetchProfiles(true);
+    await fetchProfiles(true, true);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
@@ -367,7 +409,7 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
       message.success(
         `已清理 ${res.removed_dirs} 个缓存目录，释放 ${formatBytes(res.freed_bytes)}`
       );
-      await fetchProfiles(true);
+      await fetchProfiles(true, true);
     } catch (err) {
       message.error(parseError(err).message);
     } finally {
@@ -393,7 +435,13 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
 
   if (key === "restore_backup") {
     restoreBackupTarget.value = p;
+    allowLegacyBackup.value = false;
     showRestoreBackupModal.value = true;
+    return;
+  }
+
+  if (key === "snapshots") {
+    await openSnapshotsDialog(p);
     return;
   }
 
@@ -408,7 +456,7 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
         locked: !p.locked,
       });
       message.success(!p.locked ? "已开启防误删保护锁" : "已解除保护锁");
-      await fetchProfiles(true);
+      await fetchProfiles(true, true);
     } catch (err) {
       message.error(parseError(err).message);
     }
@@ -421,16 +469,61 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
   }
 }
 
+async function openSnapshotsDialog(p: ProfileDetail) {
+  snapshotsTarget.value = p;
+  showSnapshotsModal.value = true;
+  loadingSnapshots.value = true;
+  try {
+    snapshotsList.value = await api.listRollbackSnapshots(p.id);
+  } catch (err) {
+    snapshotsList.value = [];
+    message.error(parseError(err).message);
+  } finally {
+    loadingSnapshots.value = false;
+  }
+}
+
+async function handleRestoreSnapshot(snap: RollbackSnapshot) {
+  if (!snapshotsTarget.value) return;
+  busySnapshotName.value = snap.snapshot_name;
+  try {
+    await api.restoreRollbackSnapshot(snapshotsTarget.value.id, snap.snapshot_name);
+    message.success(`已回退至历史快照 ${snap.snapshot_name}`);
+    snapshotsList.value = await api.listRollbackSnapshots(snapshotsTarget.value.id);
+    await fetchProfiles(false, true);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    busySnapshotName.value = null;
+  }
+}
+
+async function handlePurgeSnapshot(snap: RollbackSnapshot) {
+  if (!snapshotsTarget.value) return;
+  busySnapshotName.value = snap.snapshot_name;
+  try {
+    const res = await api.purgeRollbackSnapshot(snapshotsTarget.value.id, snap.snapshot_name, true);
+    message.success(`已清理历史快照，释放 ${formatBytes(res.freed_bytes)}`);
+    snapshotsList.value = await api.listRollbackSnapshots(snapshotsTarget.value.id);
+    await fetchProfiles(false, true);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    busySnapshotName.value = null;
+  }
+}
+
 async function handleConfirmRestoreBackup() {
   if (!restoreBackupTarget.value) return;
   const target = restoreBackupTarget.value;
+  const allowLegacy = allowLegacyBackup.value;
   showRestoreBackupModal.value = false;
   busyId.value = target.id;
   try {
-    const res = await api.pickAndRestoreBackup(target.id);
+    const res = await api.pickAndRestoreBackup(target.id, allowLegacy);
     if (res) {
       message.success(`已安全恢复 ${res.restored_files} 个备份文件至「${res.name}」`);
-      await fetchProfiles(false);
+      await fetchProfiles(false, true);
     }
   } catch (err) {
     message.error(parseError(err).message);
@@ -446,7 +539,7 @@ async function handleConfirmDelete() {
     await api.deleteProfile(deleteTarget.value.id, true);
     message.success("已移入本地回收站，可在「设置与 AI 接入」中随时恢复或彻底清理");
     showDeleteModal.value = false;
-    await fetchProfiles(true);
+    await fetchProfiles(true, true);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
@@ -459,7 +552,7 @@ async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") 
   try {
     await api.resolveErrorProfile(p.id, action, true);
     message.success(action === "retry" ? "故障环境已修复为可用状态" : "故障环境已移入回收站");
-    await fetchProfiles(true);
+    await fetchProfiles(true, true);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
@@ -733,6 +826,14 @@ onUnmounted(() => {
               :style="{ backgroundColor: c }"
               @click="formThemeColor = c"
             />
+            <n-button
+              size="tiny"
+              quaternary
+              :type="!formThemeColor ? 'primary' : 'default'"
+              @click="formThemeColor = ''"
+            >
+              {{ formThemeColor ? "清除主题色" : "已恢复默认" }}
+            </n-button>
           </div>
         </n-form-item>
 
@@ -762,15 +863,79 @@ onUnmounted(() => {
       <p style="margin: 0 0 10px">
         即将为环境 <strong>{{ restoreBackupTarget?.name }}</strong> 选择冷备份 ZIP 文件并覆盖其当前 <code>user-data</code> 数据。
       </p>
-      <n-alert type="warning" :bordered="false">
-        程序会自动校验 ZIP 是否为有效的 Brave 备份包，替换失败时自动回滚原数据；为稳妥起见，建议恢复前先对当前状态执行一次冷备份。
+      <n-alert type="warning" :bordered="false" style="margin-bottom: 12px">
+        程序会自动校验 ZIP 是否为有效的 Brave 备份包，原数据会自动保留为保底快照以便回退。
       </n-alert>
+      <n-checkbox v-model:checked="allowLegacyBackup">
+        兼容导入旧版无清单备份 ZIP（仅在已确认该 ZIP 属于当前环境时勾选）
+      </n-checkbox>
       <template #footer>
         <n-space justify="end">
           <n-button @click="showRestoreBackupModal = false">取消</n-button>
           <n-button type="primary" @click="handleConfirmRestoreBackup">
             选择备份 ZIP 并恢复
           </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 恢复前保底快照管理弹窗 -->
+    <n-modal
+      v-model:show="showSnapshotsModal"
+      preset="card"
+      :title="`恢复前保底快照管理 — ${snapshotsTarget?.name || ''}`"
+      style="width: 560px"
+    >
+      <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
+        每次从 ZIP 恢复时，原有 <code>user-data</code> 会自动留存为保底快照。确认新数据正常后可在此清理释放磁盘空间，或一键回退至历史快照。
+      </n-alert>
+      <div v-if="loadingSnapshots" style="padding: 16px; text-align: center; color: #64748b">
+        正在扫描历史快照...
+      </div>
+      <n-empty
+        v-else-if="snapshotsList.length === 0"
+        description="当前环境没有遗留的恢复前保底快照"
+      />
+      <div v-else style="display: flex; flex-direction: column; gap: 10px">
+        <div
+          v-for="snap in snapshotsList"
+          :key="snap.snapshot_name"
+          style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc"
+        >
+          <div style="min-width: 0">
+            <div style="font-size: 12px; font-weight: 600; word-break: break-all">
+              {{ snap.snapshot_name }}
+            </div>
+            <div style="font-size: 12px; color: #64748b; margin-top: 2px">
+              体积：{{ formatBytes(snap.size_bytes) }} · 时间：{{ snap.created_at || "未知" }}
+            </div>
+          </div>
+          <n-space size="small" style="flex-shrink: 0">
+            <n-button
+              size="tiny"
+              type="warning"
+              secondary
+              :disabled="snapshotsTarget?.status !== 'stopped' || snapshotsTarget?.locked"
+              :loading="busySnapshotName === snap.snapshot_name"
+              @click="handleRestoreSnapshot(snap)"
+            >
+              回退
+            </n-button>
+            <n-button
+              size="tiny"
+              type="error"
+              secondary
+              :loading="busySnapshotName === snap.snapshot_name"
+              @click="handlePurgeSnapshot(snap)"
+            >
+              彻底清理
+            </n-button>
+          </n-space>
+        </div>
+      </div>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showSnapshotsModal = false">关闭</n-button>
         </n-space>
       </template>
     </n-modal>

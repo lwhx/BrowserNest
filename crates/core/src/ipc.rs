@@ -161,7 +161,7 @@ fn connect_pipe_bounded(pipe: HANDLE) -> bool {
         Err(e) if e.code() == windows::core::HRESULT::from_win32(ERROR_IO_PENDING.0) => {
             let mut transferred = 0;
             // Keep the first pipe instance alive while idle; only per-client IO is bounded.
-            unsafe { GetOverlappedResult(pipe, &mut ov, &mut transferred, true).is_ok() }
+            unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, true).is_ok() }
         }
         Err(_) => false,
     };
@@ -367,14 +367,24 @@ pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<
         unsafe {
             let _ = CloseHandle(handle);
         }
-        return Err(e);
+        // 请求已进入发送阶段，避免外层误判为核心未启动而盲目重试；标记为通信异常
+        return Err(CoreError::new(
+            ErrorCode::IpcTimeout,
+            format!("发送 IPC 请求至核心失败（结果未知，请勿盲目重复执行，可用 request_id={} 查询）：{}", request.request_id, e.message),
+        ));
     }
 
     let resp_bytes = read_framed_overlapped(handle, deadline);
     unsafe {
         let _ = CloseHandle(handle);
     }
-    let resp_bytes = resp_bytes?;
+    let resp_bytes = resp_bytes.map_err(|e| {
+        // 已成功发送请求，仅在等待或读取响应时断连：绝不返回 CoreUnavailable，防止 CLI 自动重发造成重复执行
+        CoreError::new(
+            ErrorCode::IpcTimeout,
+            format!("请求已发送至核心但读取响应中断（结果未知，request_id={}，可通过 request-status 查询）：{}", request.request_id, e.message),
+        )
+    })?;
     let resp: IpcResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
         CoreError::new(
             ErrorCode::IncompatibleProtocol,
