@@ -46,8 +46,9 @@ pub fn pipe_name_for_current_session() -> CoreResult<String> {
 /// 生成当前用户 + 当前交互会话专属单实例互斥锁名称
 pub fn mutex_name_for_current_session() -> CoreResult<String> {
     let sid = current_user_sid()?;
-    let session = current_windows_session_id()?;
-    Ok(format!(r"Local\BrowserNest.SingleInstance.v1.{sid}.{session}"))
+    // A user's database can be shared across interactive sessions. The pipe
+    // remains session-specific, but only one core per user may own storage.
+    Ok(format!(r"Global\BrowserNest.SingleInstance.v2.{sid}"))
 }
 
 /// 持有当前会话单实例互斥锁的守卫，Drop 时自动关闭句柄

@@ -156,8 +156,7 @@ function buildMoreOptions(p: ProfileDetail): DropdownOption[] {
   return [
     { label: p.pinned ? "取消置顶" : "置顶此环境", key: "pin" },
     { type: "divider", key: "d1" },
-    { label: "桌面快捷方式（人工直接打开）", key: "shortcut_normal" },
-    { label: "桌面快捷方式（带受控 CDP）", key: "shortcut_cdp" },
+    { label: "桌面快捷方式（统一受控启动）", key: "shortcut_cdp" },
     { label: "打开专属下载目录", key: "downloads" },
     { type: "divider", key: "d2" },
     {

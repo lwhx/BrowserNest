@@ -36,6 +36,88 @@ pub fn find_available_cdp_port(preferred: u16, max_offsets: u16) -> Option<u16> 
     None
 }
 
+// Windows TCP owner table: IPv4 listener rows are six DWORDs (state, local
+// address/port, remote address/port, owning PID). Use a bounded aligned buffer.
+#[link(name = "iphlpapi")]
+extern "system" {
+    fn GetExtendedTcpTable(
+        table: *mut std::ffi::c_void,
+        size: *mut u32,
+        order: i32,
+        family: u32,
+        class: i32,
+        reserved: u32,
+    ) -> u32;
+}
+
+pub fn listener_owned_by(port: u16, pid: u32) -> bool {
+    const AF_INET: u32 = 2;
+    const OWNER_PID_LISTENER: i32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    let mut bytes = 0u32;
+    let status = unsafe {
+        GetExtendedTcpTable(std::ptr::null_mut(), &mut bytes, 0, AF_INET, OWNER_PID_LISTENER, 0)
+    };
+    if status != ERROR_INSUFFICIENT_BUFFER {
+        return false;
+    }
+    for _ in 0..3 {
+        if !(4..=16 * 1024 * 1024).contains(&bytes) {
+            return false;
+        }
+        let mut table = vec![0u32; (bytes as usize + 3) / 4];
+        let status = unsafe {
+            GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut bytes, 0, AF_INET, OWNER_PID_LISTENER, 0)
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if status != 0 || bytes as usize > table.len() * 4 {
+            return false;
+        }
+        let count = table[0] as usize;
+        if count > (bytes as usize - 4) / 24 {
+            return false;
+        }
+        let mut found = false;
+        for row in table[1..1 + count * 6].chunks_exact(6) {
+            let raw = row[2].to_ne_bytes();
+            if u16::from_be_bytes([raw[0], raw[1]]) != port {
+                continue;
+            }
+            // Do not accept a wildcard listener or a different PID.
+            if row[1].to_ne_bytes() != [127, 0, 0, 1] || row[5] != pid {
+                return false;
+            }
+            found = true;
+        }
+        return found;
+    }
+    false
+}
+
+fn valid_browser_ws(url: &str, port: u16) -> bool {
+    let prefix = format!("ws://127.0.0.1:{port}/devtools/browser/");
+    url.strip_prefix(&prefix).map_or(false, |id| {
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// Verify the listening PID before and after the probe. Never publish an
+/// unverified endpoint to an AI client.
+pub fn probe_verified_cdp_version(port: u16, pid: u32, timeout: Duration) -> Option<CdpVersionInfo> {
+    if !listener_owned_by(port, pid) {
+        return None;
+    }
+    let info = probe_cdp_version(port, timeout)?;
+    if !valid_browser_ws(info.web_socket_debugger_url.as_deref()?, port)
+        || !listener_owned_by(port, pid)
+    {
+        return None;
+    }
+    Some(info)
+}
+
 /// 构造本地受控 CDP HTTP 基地址
 pub fn build_cdp_url(port: u16) -> String {
     format!("http://{CDP_LOOPBACK_HOST}:{port}")
@@ -133,6 +215,14 @@ fn parse_cdp_http_response(raw: &[u8]) -> Option<CdpVersionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_websocket_endpoint_is_bound_to_expected_port() {
+        assert!(valid_browser_ws("ws://127.0.0.1:9222/devtools/browser/abc-123", 9222));
+        assert!(!valid_browser_ws("ws://127.0.0.1:9223/devtools/browser/abc", 9222));
+        assert!(!valid_browser_ws("ws://example.com:9222/devtools/browser/abc", 9222));
+        assert!(!valid_browser_ws("ws://127.0.0.1:9222/devtools/browser/", 9222));
+    }
 
     #[test]
     fn test_parse_cdp_http_response() {

@@ -4,7 +4,7 @@ use crate::brave::{
     detect_brave, seed_brave_preferences, update_stopped_profile_preferences,
     validate_brave_executable,
 };
-use crate::cdp::{build_cdp_url, find_available_cdp_port, probe_cdp_version};
+use crate::cdp::{build_cdp_url, find_available_cdp_port, probe_verified_cdp_version};
 use crate::db::{Database, ProfileRow, SessionRow};
 use crate::error::{CoreError, CoreResult};
 use crate::process::{
@@ -126,7 +126,7 @@ impl CoreManager {
             return Ok(());
         }
 
-        let all_brave = enumerate_current_session_brave_processes().unwrap_or_default();
+        let all_brave = enumerate_current_session_brave_processes()?;
         for op in pending {
             let Some(profile) = self.db.get_profile(&op.profile_id)? else {
                 continue;
@@ -228,10 +228,10 @@ impl CoreManager {
             };
 
             let (cdp_url, ws_endpoint) = if let Some(port) = proc.cdp_port {
-                if let Some(ver) = probe_cdp_version(port, Duration::from_millis(400)) {
+                if let Some(ver) = probe_verified_cdp_version(port, proc.pid, Duration::from_millis(400)) {
                     (Some(build_cdp_url(port)), ver.web_socket_debugger_url)
                 } else {
-                    (Some(build_cdp_url(port)), None)
+                    (None, None)
                 }
             } else {
                 (None, None)
@@ -1049,15 +1049,10 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        let brave_exe = self.require_brave_exe()?;
-        let user_data_dir = self.storage.profile_user_data_dir(&uuid);
-        let cdp_port = if with_cdp {
-            Some(self.db.get_cdp_port()?)
-        } else {
-            None
-        };
-
-        create_brave_desktop_shortcut(&row.name, Path::new(&brave_exe), &user_data_dir, cdp_port)
+        // Both legacy shortcut options now use the same controlled core entry point.
+        let _ = with_cdp;
+        self.require_brave_exe()?;
+        create_brave_desktop_shortcut(&row.name, &uuid)
     }
 
     /// 处置处于 `error` 状态的故障环境（重试修复或人工移除）
@@ -1342,8 +1337,8 @@ impl CoreManager {
         let deadline = Instant::now() + CLOSE_WAIT_TIMEOUT;
         loop {
             let cur = enumerate_current_session_brave_processes()?;
-            let (still_running, _) = self.has_any_process_using_profile(&cur, &user_data_dir);
-            if !still_running {
+            let (still_running, unknown) = self.has_any_process_using_profile(&cur, &user_data_dir);
+            if !still_running && !unknown {
                 let now = chrono::Utc::now().to_rfc3339();
                 let _ = self.db.upsert_session(&SessionRow {
                     profile_id: uuid.to_string(),
@@ -1436,10 +1431,21 @@ impl CoreManager {
         let user_data_dir = self.storage.profile_user_data_dir(&uuid);
         let downloads_dir = self.storage.profile_downloads_dir(&uuid);
         check_no_reparse_points_in_ancestors(&user_data_dir)?;
+        if !user_data_dir.is_dir() || !user_data_dir.join("Default").join("Preferences").is_file() {
+            return Err(CoreError::new(ErrorCode::StorageUnavailable, "环境数据缺失，请重新定位原数据目录或恢复备份。").with_id(&uuid));
+        }
 
         // 1. 单开互斥检查（若 switch_if_busy=true 则自动优雅关闭占用中的旧环境）
         let all_brave = enumerate_current_session_brave_processes()?;
         let active_profiles = self.db.list_active_profiles()?;
+        // Validate the entire snapshot before any destructive switch side effect.
+        for profile in self.db.list_live_profiles()? {
+            let data = self.storage.profile_user_data_dir(&profile.id);
+            let (matched, unknown) = find_main_processes_for_profile(&all_brave, &data);
+            if unknown || matched.len() > 1 || (profile.lifecycle != ProfileLifecycle::Active && !matched.is_empty()) {
+                return Err(CoreError::new(ErrorCode::StateUnknown, "存在未能核验或非活动环境的 Brave 进程，已拒绝切号。").with_id(&profile.id));
+            }
+        }
 
         let mut target_snap: Option<RuntimeSnapshot> = None;
         for p in &active_profiles {
@@ -1517,7 +1523,7 @@ impl CoreManager {
                 )
                 .with_id(&uuid)
             })?;
-            let ver = probe_cdp_version(port, Duration::from_secs(2)).ok_or_else(|| {
+            let ver = probe_verified_cdp_version(port, proc.pid, Duration::from_secs(2)).ok_or_else(|| {
                 CoreError::new(
                     ErrorCode::CdpNotReady,
                     format!("无法连接到该环境的本地 CDP 端点 127.0.0.1:{port}，请关闭浏览器后重试。"),
@@ -1572,7 +1578,7 @@ impl CoreManager {
             loop {
                 let windows = find_visible_top_level_windows(existing_proc.pid);
                 if !windows.is_empty() {
-                    if let Some(ver) = probe_cdp_version(port, Duration::from_millis(500)) {
+                    if let Some(ver) = probe_verified_cdp_version(port, existing_proc.pid, Duration::from_millis(500)) {
                         if let Some(ws) = ver.web_socket_debugger_url {
                             let foreground = activate_window(windows[0]);
                             self.db.touch_last_opened(&uuid)?;
@@ -1629,7 +1635,10 @@ impl CoreManager {
         })?;
 
         let brave_exe = self.require_brave_exe()?;
-        fs::create_dir_all(to_extended_path(&user_data_dir))?;
+        // Active profiles must never silently become a fresh empty browser.
+        if !user_data_dir.is_dir() || !user_data_dir.join("Default").join("Preferences").is_file() {
+            return Err(CoreError::new(ErrorCode::StorageUnavailable, "环境数据缺失，请重新定位原数据目录或恢复备份。").with_id(&uuid));
+        }
         fs::create_dir_all(to_extended_path(&downloads_dir))?;
 
         let gen_id = Uuid::new_v4().hyphenated().to_string();
@@ -1668,14 +1677,18 @@ impl CoreManager {
         loop {
             let cur_brave = enumerate_current_session_brave_processes()?;
             let (matched, _) = find_main_processes_for_profile(&cur_brave, &user_data_dir);
-            if let Some(proc) = matched.into_iter().next() {
+            if matched.len() > 1 {
+                return Err(CoreError::new(ErrorCode::StateUnknown, "多个 Brave 主进程匹配同一环境，拒绝返回 CDP。").with_id(&uuid));
+            }
+            if let Some(proc) = matched.into_iter().next().filter(|p| p.cdp_port == Some(active_cdp_port)
+                && p.exe_path.as_deref().map(|s| normalize_path_for_compare(Path::new(s))) == Some(normalize_path_for_compare(Path::new(&brave_exe)))) {
                 let windows = find_visible_top_level_windows(proc.pid);
                 last_seen_window = !windows.is_empty();
                 last_seen_proc = Some(proc.clone());
 
                 if !windows.is_empty() {
                     if let Some(ver) =
-                        probe_cdp_version(active_cdp_port, Duration::from_millis(500))
+                        probe_verified_cdp_version(active_cdp_port, proc.pid, Duration::from_millis(500))
                     {
                         if let Some(ws) = ver.web_socket_debugger_url {
                             let foreground = activate_window(windows[0]);

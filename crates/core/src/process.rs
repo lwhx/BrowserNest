@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HLOCAL,
+    CloseHandle, GetLastError, LocalFree, BOOL, FILETIME, HANDLE, HLOCAL,
     HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -321,8 +321,9 @@ pub fn parse_brave_command_line(cmdline: &str) -> ParsedBraveArgs {
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let head = s.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -436,6 +437,9 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
             unsafe {
                 let _ = CloseHandle(handle);
             }
+            // A readable process handle does not guarantee a readable command line.
+            // Treat an unreadable process as unknown rather than absent.
+            let access_denied = command_line.as_ref().map_or(true, |s| s.trim().is_empty());
             let parsed = command_line
                 .as_deref()
                 .map(parse_brave_command_line)
@@ -450,12 +454,12 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
                 user_data_dir: parsed.user_data_dir,
                 cdp_port: parsed.cdp_port,
                 is_child_type: parsed.is_child_type,
-                access_denied: false,
+                access_denied,
             }
         }
         Err(_) => {
-            let last_err = unsafe { GetLastError() };
-            let access_denied = last_err == ERROR_ACCESS_DENIED;
+            // Conservatively retry enumeration if the process exited or became inaccessible.
+            let access_denied = true;
             let (creation_filetime, exe_path) =
                 if let Ok(limited) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
                     let ct = query_process_creation_time(limited);
@@ -687,6 +691,18 @@ pub fn spawn_detached_no_inherit(exe_path: &Path, args: &[String]) -> CoreResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unicode_arguments_do_not_panic() {
+        assert_eq!(strip_prefix_ignore_ascii_case("中文路径测试abcdef", "--user-data-dir="), None);
+        assert_eq!(strip_prefix_ignore_ascii_case("😀😀😀😀😀", "--user-data-dir="), None);
+        assert_eq!(
+            strip_prefix_ignore_ascii_case("--USER-DATA-DIR=D:\\测试", "--user-data-dir="),
+            Some("D:\\测试")
+        );
+        let parsed = parse_brave_command_line(r#"brave.exe "https://example.com/中文" "--user-data-dir=D:\测试目录" "#);
+        assert_eq!(parsed.user_data_dir.as_deref(), Some(r"D:\测试目录"));
+    }
 
     #[test]
     fn test_parse_brave_cmdline_main_and_child() {

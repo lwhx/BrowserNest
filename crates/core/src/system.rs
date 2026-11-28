@@ -2,7 +2,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::storage::{normalize_path_for_compare, to_extended_path, to_wide_null, wide_buf_to_string};
-use browsernest_protocol::{CliPathStatus, ErrorCode, CDP_LOOPBACK_HOST};
+use browsernest_protocol::{CliPathStatus, ErrorCode};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -256,27 +256,17 @@ fn get_user_desktop_dir() -> CoreResult<PathBuf> {
     ))
 }
 
-/// 在桌面创建指定 Brave 环境的标准 `.lnk` 快捷方式（脱离 BrowserNest 也可直接双击打开）
-pub fn create_brave_desktop_shortcut(
-    profile_name: &str,
-    brave_exe: &Path,
-    user_data_dir: &Path,
-    cdp_port: Option<u16>,
-) -> CoreResult<String> {
+/// Create a shortcut targeting the controlled CLI, never Brave directly.
+pub fn create_brave_desktop_shortcut(profile_name: &str, uuid: &str) -> CoreResult<String> {
     let desktop = get_user_desktop_dir()?;
     let safe_name = sanitize_shortcut_filename(profile_name);
     let lnk_path = desktop.join(format!("Brave - {safe_name}.lnk"));
-
-    let mut args = format!(
-        "--user-data-dir=\"{}\" --new-window",
-        user_data_dir.to_string_lossy()
-    );
-    if let Some(port) = cdp_port {
-        args = format!(
-            "--user-data-dir=\"{}\" --remote-debugging-address={CDP_LOOPBACK_HOST} --remote-debugging-port={port} --new-window",
-            user_data_dir.to_string_lossy()
-        );
+    let cli_exe = std::env::current_exe()?.with_file_name("browsernest-cli.exe");
+    if !cli_exe.is_file() {
+        return Err(CoreError::new(ErrorCode::CoreUnavailable, "未找到同目录 browsernest-cli.exe，请先完成便携打包。"));
     }
+    // No --switch by default: opening a shortcut must not silently interrupt another account.
+    let args = format!("open --id {uuid} --json");
 
     // 通过环境变量传参给 PowerShell，杜绝任何字符串拼接注入风险
     let ps_script = r#"
@@ -290,7 +280,7 @@ $sc.IconLocation = "$env:BN_TARGET_EXE,0"
 $sc.Save()
 "#;
 
-    let work_dir = brave_exe
+    let work_dir = cli_exe
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
@@ -298,7 +288,7 @@ $sc.Save()
     let status = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
         .env("BN_LNK_PATH", &lnk_path)
-        .env("BN_TARGET_EXE", brave_exe)
+        .env("BN_TARGET_EXE", &cli_exe)
         .env("BN_ARGS", &args)
         .env("BN_WORK_DIR", &work_dir)
         .env("BN_DESC", format!("BrowserNest 独立 Brave 环境：{profile_name}"))
