@@ -99,16 +99,29 @@ try {
         Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
     } catch {
         Write-Warning "升级替换过程中发生错误，正在自动回滚至原版本：$($_.Exception.Message)"
-        if (Test-Path $dstGui) { Remove-Item -Force $dstGui -ErrorAction SilentlyContinue }
-        if (Test-Path $dstCli) { Remove-Item -Force $dstCli -ErrorAction SilentlyContinue }
+        $rollbackOk = $true
         if ($movedOldGui -and (Test-Path (Join-Path $backupDir "browsernest.exe"))) {
-            Move-Item -Force (Join-Path $backupDir "browsernest.exe") $dstGui
+            try {
+                if (Test-Path $dstGui) { Remove-Item -Force $dstGui -ErrorAction Stop }
+                Move-Item -Force (Join-Path $backupDir "browsernest.exe") $dstGui -ErrorAction Stop
+            } catch {
+                $rollbackOk = $false
+                Write-Warning "回滚 browsernest.exe 失败，已保留备份目录：$backupDir"
+            }
         }
         if ($movedOldCli -and (Test-Path (Join-Path $backupDir "browsernest-cli.exe"))) {
-            Move-Item -Force (Join-Path $backupDir "browsernest-cli.exe") $dstCli
+            try {
+                if (Test-Path $dstCli) { Remove-Item -Force $dstCli -ErrorAction Stop }
+                Move-Item -Force (Join-Path $backupDir "browsernest-cli.exe") $dstCli -ErrorAction Stop
+            } catch {
+                $rollbackOk = $false
+                Write-Warning "回滚 browsernest-cli.exe 失败，已保留备份目录：$backupDir"
+            }
         }
         Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
-        Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
+        if ($rollbackOk) {
+            Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
+        }
         throw
     }
 

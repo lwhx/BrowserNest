@@ -334,14 +334,18 @@ pub fn update_stopped_profile_preferences(
     if !prefs_path.exists() {
         return Ok(());
     }
-    let raw = match fs::read_to_string(&prefs_path) {
-        Ok(s) => s,
-        Err(_) => return Ok(()),
-    };
-    let mut root: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return Ok(()),
-    };
+    let raw = fs::read_to_string(&prefs_path).map_err(|e| {
+        CoreError::new(
+            ErrorCode::StorageError,
+            format!("读取 Brave Preferences 失败（可能被外部程序占用）：{e}"),
+        )
+    })?;
+    let mut root: Value = serde_json::from_str(&raw).map_err(|e| {
+        CoreError::new(
+            ErrorCode::StorageError,
+            format!("解析 Brave Preferences JSON 失败（文件可能已损坏）：{e}"),
+        )
+    })?;
 
     if let Some(obj) = root.as_object_mut() {
         let profile_obj = obj

@@ -254,6 +254,7 @@ onMounted(loadAll);
             v-if="storage?.configured"
             size="small"
             secondary
+            :disabled="storage?.storage_online === false"
             @click="handleOpenFolder(storage?.data_root)"
           >
             打开 Brave 数据目录
@@ -262,6 +263,7 @@ onMounted(loadAll);
             v-if="storage?.configured && storage?.backups_dir"
             size="small"
             secondary
+            :disabled="storage?.storage_online === false"
             @click="handleOpenFolder(storage?.backups_dir)"
           >
             打开备份目录
@@ -310,7 +312,12 @@ onMounted(loadAll);
 
       <n-descriptions v-else :column="1" label-placement="left" bordered size="small">
         <n-descriptions-item label="当前状态">
-          <n-tag type="success" size="small">已就绪（便携模式 + 非 C 盘隔离生效）</n-tag>
+          <n-tag v-if="storage.storage_online !== false" type="success" size="small">
+            已就绪（便携模式 + 非 C 盘隔离生效）
+          </n-tag>
+          <n-tag v-else type="error" size="small">
+            数据盘离线或卷身份不匹配（写操作已自动锁定，请检查磁盘连接）
+          </n-tag>
         </n-descriptions-item>
         <n-descriptions-item label="BrowserNest 本体数据">
           <code>{{ storage.app_data_dir }}</code>（数据库、日志、界面缓存，固定随程序）

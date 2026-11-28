@@ -154,6 +154,9 @@ pub fn start_pipe_server(handler: IpcHandler) -> CoreResult<String> {
             }
         })
         .map_err(|e| {
+            unsafe {
+                let _ = CloseHandle(first_pipe);
+            }
             CoreError::new(
                 ErrorCode::InternalError,
                 format!("启动 Named Pipe 监听线程失败：{e}"),
@@ -381,7 +384,15 @@ pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<
         }
     };
 
-    let req_bytes = serde_json::to_vec(request)?;
+    let req_bytes = match serde_json::to_vec(request) {
+        Ok(b) => b,
+        Err(e) => {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return Err(CoreError::from(e));
+        }
+    };
     let write_res = write_framed_overlapped(handle, &req_bytes, deadline);
     if let Err(e) = write_res {
         unsafe {

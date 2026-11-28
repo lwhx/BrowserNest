@@ -198,14 +198,15 @@ impl TaskLeaseManager {
             ));
         }
         let expires_dt = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
-        lease.expires_at_ms = expires_dt.timestamp_millis();
-        lease.expires_at_rfc3339 = expires_dt.to_rfc3339();
-        let snapshot = lease.clone();
-        Self::persist(db, Some(&snapshot))?;
-        Ok(snapshot.to_holder_info())
+        let mut updated = lease.clone();
+        updated.expires_at_ms = expires_dt.timestamp_millis();
+        updated.expires_at_rfc3339 = expires_dt.to_rfc3339();
+        Self::persist(db, Some(&updated))?;
+        *lease = updated.clone();
+        Ok(updated.to_holder_info())
     }
 
-    /// 主动释放租约（须提供匹配的 `lease_id`）
+    /// 主动释放租约（须提供匹配的 `lease_id`；先持久化成功后更新内存，防内存与磁盘分裂）
     pub fn release(&self, db: &Database, lease_id: &str) -> CoreResult<Value> {
         let mut guard = self.inner.lock().map_err(|_| {
             CoreError::new(ErrorCode::InternalError, "租约状态锁异常。")
@@ -224,8 +225,8 @@ impl TaskLeaseManager {
                 "lease_id 与当前活动租约不匹配，拒绝释放。",
             ));
         }
-        *guard = None;
         Self::persist(db, None)?;
+        *guard = None;
         Ok(json!({ "ok": true, "released": true }))
     }
 
@@ -336,9 +337,15 @@ impl TaskLeaseManager {
                 return Ok(());
             }
             if lease.profile_id == profile_id {
-                lease.generation_id = Some(generation_id.to_string());
-                let snapshot = lease.clone();
-                Self::persist(db, Some(&snapshot))?;
+                // 仅在尚未绑定代次或与原代次一致时绑定，绝不静默覆盖已绑定的不同运行代次；先持久化再改内存
+                if lease.generation_id.is_none()
+                    || lease.generation_id.as_deref() == Some(generation_id)
+                {
+                    let mut updated = lease.clone();
+                    updated.generation_id = Some(generation_id.to_string());
+                    Self::persist(db, Some(&updated))?;
+                    *lease = updated;
+                }
             }
         }
         Ok(())
@@ -357,7 +364,7 @@ impl TaskLeaseManager {
         if let Some(ref lease) = *guard {
             if !lease.is_expired()
                 && lease.profile_id == profile_id
-                && provided_lease_id == Some(lease.lease_id.as_str())
+                && provided_lease_id.map(str::trim) == Some(lease.lease_id.as_str())
             {
                 if let (Some(bound_gen), Some(actual_gen)) =
                     (lease.generation_id.as_deref(), actual_generation_id)

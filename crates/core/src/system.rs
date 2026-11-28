@@ -284,8 +284,13 @@ fn sanitize_shortcut_filename(name: &str) -> String {
     }
 }
 
-/// 获取当前用户桌面路径
+/// 获取当前用户真实桌面路径（优先读取 Windows `User Shell Folders\Desktop` 以兼容 OneDrive / 桌面重定向）
 fn get_user_desktop_dir() -> CoreResult<PathBuf> {
+    if let Some(reg_desktop) = read_desktop_from_user_shell_folders() {
+        if reg_desktop.is_dir() {
+            return Ok(reg_desktop);
+        }
+    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let desktop = PathBuf::from(profile).join("Desktop");
         if desktop.exists() && desktop.is_dir() {
@@ -296,6 +301,88 @@ fn get_user_desktop_dir() -> CoreResult<PathBuf> {
         ErrorCode::StorageUnavailable,
         "无法定位当前用户的桌面目录。",
     ))
+}
+
+fn read_desktop_from_user_shell_folders() -> Option<PathBuf> {
+    let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
+    let value_name = to_wide_null("Desktop");
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if q1 != ERROR_SUCCESS || byte_len == 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return None;
+    }
+    let mut buf = vec![0u8; byte_len as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut val_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q2 != ERROR_SUCCESS {
+        return None;
+    }
+    let u16s: Vec<u16> = buf
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    let raw = wide_buf_to_string(&u16s);
+    if raw.trim().is_empty() {
+        return None;
+    }
+    // 展开 %USERPROFILE% / %OneDrive% 等常见环境变量占位符
+    let mut expanded = raw;
+    for var in ["USERPROFILE", "OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
+        let token = format!("%{var}%");
+        if expanded.to_ascii_lowercase().contains(&token.to_ascii_lowercase()) {
+            if let Ok(val) = std::env::var(var) {
+                let lower = expanded.to_ascii_lowercase();
+                let t_lower = token.to_ascii_lowercase();
+                if let Some(idx) = lower.find(&t_lower) {
+                    let mut out = String::new();
+                    out.push_str(&expanded[..idx]);
+                    out.push_str(&val);
+                    out.push_str(&expanded[idx + token.len()..]);
+                    expanded = out;
+                }
+            }
+        }
+    }
+    Some(PathBuf::from(expanded.trim()))
 }
 
 /// Create a shortcut targeting the controlled CLI, never Brave directly.
@@ -822,7 +909,7 @@ pub fn recover_interrupted_restore(user_data_dir: &Path) -> CoreResult<()> {
                 if stage.is_dir() && old.join("Default").join("Preferences").is_file() {
                     check_no_reparse_points_in_ancestors(&old)?;
                     check_no_reparse_points_in_ancestors(&stage)?;
-                    candidates.push(old);
+                    candidates.push((old, stage));
                 }
             }
         }
@@ -830,8 +917,12 @@ pub fn recover_interrupted_restore(user_data_dir: &Path) -> CoreResult<()> {
     if candidates.len() > 1 {
         return Err(CoreError::new(ErrorCode::StorageError, "存在多个中断恢复候选目录，请人工确认，原始数据未删除。"));
     }
-    if let Some(old) = candidates.pop() {
+    if let Some((old, stage)) = candidates.pop() {
         fs::rename(to_extended_path(&old), to_extended_path(user_data_dir))?;
+        // 恢复原目录成功后安全清理配对的 .restore-staging-<id> 暂存目录，防止磁盘空间泄漏
+        if check_no_reparse_points_in_ancestors(&stage).is_ok() {
+            let _ = fs::remove_dir_all(to_extended_path(&stage));
+        }
     }
     Ok(())
 }
@@ -891,22 +982,45 @@ pub fn restore_user_data_from_zip_with_options(
         ));
     }
 
-    // 校验备份清单与归属身份；若启用旧版兼容导入，仅在清单缺失时放行，但只要清单存在就必须严格匹配 profile_id
-    let manifest_opt: Option<BackupManifest> = match archive.by_name(BACKUP_MANIFEST) {
-        Ok(entry) => {
-            if entry.size() > 16384 {
-                return Err(CoreError::new(ErrorCode::InvalidArgument, "备份清单过大。"));
+    // 校验备份清单与归属身份：大小写无关查找清单，找到多个或清单损坏时绝不回退为旧版无清单放行（防串号绕过）
+    let mut manifest_indices = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| {
+            CoreError::new(ErrorCode::StorageError, format!("读取 ZIP 目录项失败：{e}"))
+        })?;
+        if let Some(rel) = entry.enclosed_name() {
+            if rel.to_string_lossy().eq_ignore_ascii_case(BACKUP_MANIFEST) {
+                manifest_indices.push(i);
             }
-            let parsed: BackupManifest = serde_json::from_reader(entry.take(16384))?;
-            Some(parsed)
         }
-        Err(_) if allow_legacy_without_manifest => None,
-        Err(_) => {
-            return Err(CoreError::new(
+    }
+    if manifest_indices.len() > 1 {
+        return Err(CoreError::new(
+            ErrorCode::InvalidArgument,
+            "ZIP 中包含多个备份清单文件，疑似异常压缩包，已拒绝恢复。",
+        ));
+    }
+    let manifest_opt: Option<BackupManifest> = if let Some(&idx) = manifest_indices.first() {
+        let entry = archive.by_index(idx).map_err(|e| {
+            CoreError::new(ErrorCode::StorageError, format!("读取备份清单失败：{e}"))
+        })?;
+        if entry.size() > 16384 {
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "备份清单过大。"));
+        }
+        let parsed: BackupManifest = serde_json::from_reader(entry.take(16384)).map_err(|e| {
+            CoreError::new(
                 ErrorCode::InvalidArgument,
-                "旧版或未知来源 ZIP 缺少环境身份清单，拒绝自动覆盖；如确认为旧版合法备份，请勾选“兼容导入旧版备份”后重试。",
-            ));
-        }
+                format!("备份清单 JSON 损坏，已拒绝恢复：{e}"),
+            )
+        })?;
+        Some(parsed)
+    } else if allow_legacy_without_manifest {
+        None
+    } else {
+        return Err(CoreError::new(
+            ErrorCode::InvalidArgument,
+            "旧版或未知来源 ZIP 缺少环境身份清单，拒绝自动覆盖；如确认为旧版合法备份，请勾选“兼容导入旧版备份”后重试。",
+        ));
     };
     if let Some(ref manifest) = manifest_opt {
         if !matches!(manifest.version, 1 | 2) || manifest.profile_id != profile_id {
@@ -1009,12 +1123,23 @@ pub fn restore_user_data_from_zip_with_options(
             }
         }
         if let Some(ref manifest) = manifest_opt {
+            if manifest.version >= 2 && !manifest.key_sha256.contains_key("default/preferences") {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidArgument,
+                    "v2 备份清单缺少关键文件 default/preferences 的 SHA-256 摘要，已拒绝恢复。",
+                ));
+            }
             for (rel_key, expected_hash) in &manifest.key_sha256 {
                 let target_rel = match rel_key.as_str() {
                     "default/preferences" => staging_dir.join("Default").join("Preferences"),
                     "local state" => staging_dir.join("Local State"),
                     "default/secure preferences" => staging_dir.join("Default").join("Secure Preferences"),
-                    _ => staging_dir.join(rel_key),
+                    _ => {
+                        return Err(CoreError::new(
+                            ErrorCode::UnsafePath,
+                            format!("备份清单包含非受控的校验路径键：{rel_key}"),
+                        ));
+                    }
                 };
                 if !to_extended_path(&target_rel).is_file() {
                     return Err(CoreError::new(
@@ -1160,7 +1285,19 @@ where
         fs::rename(&ext_user, &ext_backup).map_err(|e| {
             CoreError::new(ErrorCode::ProfileBusy, format!("无法移动当前数据目录：{e}"))
         })?;
-        on_phase("snapshot_moved_old")?;
+        if let Err(phase_err) = on_phase("snapshot_moved_old") {
+            if let Err(rollback_err) = fs::rename(&ext_backup, &ext_user) {
+                return Err(CoreError::new(
+                    ErrorCode::StorageError,
+                    format!(
+                        "记录快照切换阶段失败（{}），且自动回滚原目录失败（{rollback_err}）！原数据保留在 {}，请人工核验。",
+                        phase_err.message,
+                        backup_current.display()
+                    ),
+                ));
+            }
+            return Err(phase_err);
+        }
     }
     if let Err(e) = fs::rename(&ext_snap, &ext_user) {
         if had_current {
@@ -1179,7 +1316,13 @@ where
             format!("切换到历史快照失败，已核验原数据目录恢复完好：{e}"),
         ));
     }
-    on_phase("snapshot_swapped")?;
+    // 磁盘切换已成功生效，记录阶段告警不伪报为切换失败
+    if let Err(phase_err) = on_phase("snapshot_swapped") {
+        tracing::warn!(
+            "快照切换已在磁盘生效，但更新 snapshot_swapped 阶段记录失败: {}",
+            phase_err.message
+        );
+    }
     Ok(())
 }
 

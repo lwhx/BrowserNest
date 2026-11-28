@@ -541,9 +541,9 @@ pub fn configure_data_root(
     let verified_for_commit = verified.clone();
     let new_wv2 = verified.webview2_dir();
     let new_core = Arc::new(CoreManager::new(verified).map_err(|e| e.to_payload())?);
-    commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
-
     let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
+    // 先校验并组装完 info 后再原子落盘 storage-config.json，落盘后无任何可失败步骤，杜绝磁盘与内存核心分裂
+    commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
     state
         .minimize_to_tray
         .store(info.minimize_to_tray, Ordering::SeqCst);

@@ -901,7 +901,7 @@ impl Database {
         let mut conn = self.connect()?;
         let tx = conn.transaction()?;
         let now = chrono::Utc::now().to_rfc3339();
-        let changed = tx.execute("UPDATE profiles SET name=?1, name_key=?2, notes=?3, theme_color=?4, locked=?5, updated_at=?6 WHERE id=?7 AND lifecycle <> 'deleted'", params![name, name_key, notes, theme_color, if locked {1} else {0}, now, id])?;
+        let changed = tx.execute("UPDATE profiles SET name=?1, name_key=?2, notes=?3, theme_color=?4, locked=?5, updated_at=?6 WHERE id=?7 AND lifecycle NOT IN ('deleted','purged')", params![name, name_key, notes, theme_color, if locked {1} else {0}, now, id])?;
         if changed != 1 {
             return Err(CoreError::new(ErrorCode::ProfileNotFound, "环境不存在或已删除。"));
         }
@@ -957,27 +957,34 @@ impl Database {
     ) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.connect()?;
-        conn.execute(
-            "UPDATE profiles
+        let changed = conn
+            .execute(
+                "UPDATE profiles
              SET name = ?1, name_key = ?2, notes = ?3, theme_color = ?4, locked = ?5, updated_at = ?6
-             WHERE id = ?7 AND lifecycle <> 'deleted'",
-            params![
-                name,
-                name_key,
-                notes,
-                theme_color,
-                if locked { 1 } else { 0 },
-                now,
-                id
-            ],
-        )
-        .map_err(|e| {
-            if e.to_string().contains("UNIQUE") {
-                CoreError::new(ErrorCode::InvalidName, format!("已存在同名环境：{name}"))
-            } else {
-                CoreError::from(e)
-            }
-        })?;
+             WHERE id = ?7 AND lifecycle NOT IN ('deleted','purged')",
+                params![
+                    name,
+                    name_key,
+                    notes,
+                    theme_color,
+                    if locked { 1 } else { 0 },
+                    now,
+                    id
+                ],
+            )
+            .map_err(|e| {
+                if e.to_string().contains("UNIQUE") {
+                    CoreError::new(ErrorCode::InvalidName, format!("已存在同名环境：{name}"))
+                } else {
+                    CoreError::from(e)
+                }
+            })?;
+        if changed != 1 {
+            return Err(CoreError::new(
+                ErrorCode::ProfileNotFound,
+                "环境不存在或已删除。",
+            ));
+        }
         Ok(())
     }
 
@@ -1024,17 +1031,22 @@ impl Database {
         Ok(())
     }
 
-    /// 彻底清理回收站目录后，将生命周期转为不可逆终态 `purged` 并清空 `trash_dir_name`，
-    /// 彻底杜绝回收站回退到旧目录扫描导致历史遗留副本复活（Bug 04）
+    /// 彻底清理回收站目录后，将生命周期转为不可逆终态 `purged`、清空 `trash_dir_name` 并同步清理残留 `pending_operations`
     pub fn mark_profile_purged(&self, profile_id: &str) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        let conn = self.connect()?;
-        conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "UPDATE profiles
              SET lifecycle = 'purged', trash_dir_name = NULL, updated_at = ?1
              WHERE id = ?2 AND lifecycle = 'deleted'",
             params![now, profile_id],
         )?;
+        tx.execute(
+            "DELETE FROM pending_operations WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1156,12 +1168,12 @@ impl Database {
         Ok(rows)
     }
 
-    /// 查询某环境最近一次挂起操作的错误信息
+    /// 查询某环境最近一次挂起操作的非空错误信息
     pub fn get_latest_error_for_profile(&self, profile_id: &str) -> CoreResult<Option<String>> {
         let conn = self.connect()?;
         let err = conn
             .query_row(
-                "SELECT last_error FROM pending_operations WHERE profile_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+                "SELECT last_error FROM pending_operations WHERE profile_id = ?1 AND last_error IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
                 params![profile_id],
                 |row| row.get::<_, Option<String>>(0),
             )
@@ -1219,14 +1231,20 @@ impl Database {
         }
     }
 
-    /// 设置环境置顶状态
+    /// 设置环境置顶状态（排除已删除和已彻底清除的终态环境）
     pub fn set_profile_pinned(&self, id: &str, pinned: bool) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
         let conn = self.connect()?;
-        conn.execute(
-            "UPDATE profiles SET pinned = ?1, updated_at = ?2 WHERE id = ?3 AND lifecycle <> 'deleted'",
+        let changed = conn.execute(
+            "UPDATE profiles SET pinned = ?1, updated_at = ?2 WHERE id = ?3 AND lifecycle NOT IN ('deleted','purged')",
             params![if pinned { 1 } else { 0 }, now, id],
         )?;
+        if changed != 1 {
+            return Err(CoreError::new(
+                ErrorCode::ProfileNotFound,
+                "环境不存在或已删除。",
+            ));
+        }
         Ok(())
     }
 

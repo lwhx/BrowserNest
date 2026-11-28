@@ -53,9 +53,12 @@ const showRestoreBackupModal = ref(false);
 const restoreBackupTarget = ref<ProfileDetail | null>(null);
 const allowLegacyBackup = ref(false);
 
-// 恢复前历史快照管理弹窗（Bug 15）
+// 恢复前历史快照管理弹窗（仅保存目标环境 ID，通过 computed 实时派生，随 4 秒轮询同步状态）
 const showSnapshotsModal = ref(false);
-const snapshotsTarget = ref<ProfileDetail | null>(null);
+const snapshotsTargetId = ref<string | null>(null);
+const snapshotsTarget = computed(
+  () => profiles.value.find((p) => p.id === snapshotsTargetId.value) || null
+);
 const snapshotsList = ref<RollbackSnapshot[]>([]);
 const loadingSnapshots = ref(false);
 const busySnapshotName = ref<string | null>(null);
@@ -343,10 +346,12 @@ async function handleOpen(p: ProfileDetail) {
 
 async function handleConfirmSwitch() {
   if (!switchTarget.value) return;
+  const targetId = switchTarget.value.id;
   switching.value = true;
+  busyId.value = targetId;
   try {
     const res = await api.openProfile(
-      switchTarget.value.id,
+      targetId,
       true,
       blockingProfile.value?.id || null,
       blockingProfile.value?.generationId || null
@@ -373,6 +378,7 @@ async function handleConfirmSwitch() {
     message.error(parsed.message);
   } finally {
     switching.value = false;
+    busyId.value = null;
   }
 }
 
@@ -394,7 +400,7 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
     try {
       await api.setProfilePinned(p.id, !p.pinned);
       message.success(!p.pinned ? `已置顶「${p.name}」` : `已取消置顶「${p.name}」`);
-      await fetchProfiles(true);
+      await fetchProfiles(true, true);
     } catch (err) {
       message.error(parseError(err).message);
     }
@@ -483,18 +489,18 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
 
 async function openSnapshotsDialog(p: ProfileDetail) {
   const reqSeq = ++snapshotsReqSeq;
-  snapshotsTarget.value = p;
+  snapshotsTargetId.value = p.id;
   snapshotsList.value = [];
   showSnapshotsModal.value = true;
   loadingSnapshots.value = true;
   try {
     const list = await api.listRollbackSnapshots(p.id);
     // Bug 22：核验请求序号与当前目标环境 ID，快速切换弹窗时绝不串显示上一环境快照
-    if (reqSeq === snapshotsReqSeq && snapshotsTarget.value?.id === p.id) {
+    if (reqSeq === snapshotsReqSeq && snapshotsTargetId.value === p.id) {
       snapshotsList.value = list;
     }
   } catch (err) {
-    if (reqSeq === snapshotsReqSeq && snapshotsTarget.value?.id === p.id) {
+    if (reqSeq === snapshotsReqSeq && snapshotsTargetId.value === p.id) {
       snapshotsList.value = [];
       message.error(parseError(err).message);
     }
@@ -506,32 +512,46 @@ async function openSnapshotsDialog(p: ProfileDetail) {
 }
 
 async function handleRestoreSnapshot(snap: RollbackSnapshot) {
-  if (!snapshotsTarget.value) return;
+  const targetId = snapshotsTargetId.value;
+  if (!targetId) return;
+  const reqSeq = ++snapshotsReqSeq;
   busySnapshotName.value = snap.snapshot_name;
+  busyId.value = targetId;
   try {
-    await api.restoreRollbackSnapshot(snapshotsTarget.value.id, snap.snapshot_name);
+    await api.restoreRollbackSnapshot(targetId, snap.snapshot_name);
     message.success(`已回退至历史快照 ${snap.snapshot_name}`);
-    snapshotsList.value = await api.listRollbackSnapshots(snapshotsTarget.value.id);
+    const latestList = await api.listRollbackSnapshots(targetId);
+    if (reqSeq === snapshotsReqSeq && snapshotsTargetId.value === targetId) {
+      snapshotsList.value = latestList;
+    }
     await fetchProfiles(false, true);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
     busySnapshotName.value = null;
+    busyId.value = null;
   }
 }
 
 async function handlePurgeSnapshot(snap: RollbackSnapshot) {
-  if (!snapshotsTarget.value) return;
+  const targetId = snapshotsTargetId.value;
+  if (!targetId) return;
+  const reqSeq = ++snapshotsReqSeq;
   busySnapshotName.value = snap.snapshot_name;
+  busyId.value = targetId;
   try {
-    const res = await api.purgeRollbackSnapshot(snapshotsTarget.value.id, snap.snapshot_name, true);
+    const res = await api.purgeRollbackSnapshot(targetId, snap.snapshot_name, true);
     message.success(`已清理历史快照，释放 ${formatBytes(res.freed_bytes)}`);
-    snapshotsList.value = await api.listRollbackSnapshots(snapshotsTarget.value.id);
+    const latestList = await api.listRollbackSnapshots(targetId);
+    if (reqSeq === snapshotsReqSeq && snapshotsTargetId.value === targetId) {
+      snapshotsList.value = latestList;
+    }
     await fetchProfiles(false, true);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
     busySnapshotName.value = null;
+    busyId.value = null;
   }
 }
 
@@ -920,6 +940,9 @@ onUnmounted(() => {
       v-model:show="showSnapshotsModal"
       preset="card"
       :title="`恢复前保底快照管理 — ${snapshotsTarget?.name || ''}`"
+      :mask-closable="!busySnapshotName"
+      :close-on-esc="!busySnapshotName"
+      :closable="!busySnapshotName"
       style="width: 560px"
     >
       <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
@@ -951,7 +974,7 @@ onUnmounted(() => {
               size="tiny"
               type="warning"
               secondary
-              :disabled="snapshotsTarget?.status !== 'stopped' || snapshotsTarget?.locked"
+              :disabled="snapshotsTarget?.status !== 'stopped' || snapshotsTarget?.locked || Boolean(busySnapshotName)"
               :loading="busySnapshotName === snap.snapshot_name"
               @click="handleRestoreSnapshot(snap)"
             >
@@ -961,6 +984,7 @@ onUnmounted(() => {
               size="tiny"
               type="error"
               secondary
+              :disabled="snapshotsTarget?.status !== 'stopped' || snapshotsTarget?.locked || Boolean(busySnapshotName)"
               :loading="busySnapshotName === snap.snapshot_name"
               @click="handlePurgeSnapshot(snap)"
             >
@@ -971,7 +995,7 @@ onUnmounted(() => {
       </div>
       <template #footer>
         <n-space justify="end">
-          <n-button @click="showSnapshotsModal = false">关闭</n-button>
+          <n-button :disabled="Boolean(busySnapshotName)" @click="showSnapshotsModal = false">关闭</n-button>
         </n-space>
       </template>
     </n-modal>
@@ -1011,6 +1035,9 @@ onUnmounted(() => {
       v-model:show="showSwitchModal"
       preset="card"
       title="单开模式切号确认"
+      :mask-closable="!switching"
+      :close-on-esc="!switching"
+      :closable="!switching"
       style="width: 460px"
     >
       <p style="margin: 0 0 10px">
@@ -1021,7 +1048,7 @@ onUnmounted(() => {
       </p>
       <template #footer>
         <n-space justify="end">
-          <n-button @click="showSwitchModal = false">取消</n-button>
+          <n-button :disabled="switching" @click="showSwitchModal = false">取消</n-button>
           <n-button type="primary" :loading="switching" @click="handleConfirmSwitch">
             优雅关闭旧账号并切换
           </n-button>

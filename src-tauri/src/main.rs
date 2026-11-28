@@ -90,6 +90,7 @@ fn main() {
     let log_guard_slot = Arc::new(Mutex::new(initial_log_guard));
 
     let core_for_setup = Arc::clone(&core_slot);
+    let core_for_event = Arc::clone(&core_slot);
     let pipe_for_setup = Arc::clone(&pipe_started);
     let wv2_for_setup = Arc::clone(&wv2_slot);
     let minimize_for_event = Arc::clone(&minimize_flag);
@@ -162,7 +163,20 @@ fn main() {
                         api.prevent_close();
                         let _ = window.hide();
                     } else {
-                        window.app_handle().exit(0);
+                        let busy = core_for_event
+                            .read()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .is_some_and(|c| c.is_busy_with_critical_op());
+                        if busy {
+                            // 关键磁盘任务（备份/恢复/删除/切号）执行期间拦截窗口直接关闭，防止数据损坏
+                            api.prevent_close();
+                            tracing::warn!(
+                                "检测到关键磁盘任务正在执行，已拦截主窗口关闭退出请求，请等待任务完成。"
+                            );
+                        } else {
+                            window.app_handle().exit(0);
+                        }
                     }
                 }
             }

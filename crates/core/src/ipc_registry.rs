@@ -64,28 +64,25 @@ impl IpcRequestRegistry {
         format!("{method}::{serialized}")
     }
 
-    /// 清理已过期条目（保留仍在 `InProgress` 的活跃条目）
+    /// 全表扫描清理已过期条目（保留仍在 `InProgress` 的活跃条目，消除队头阻塞）
     fn evict_expired(
         map: &mut HashMap<String, RequestRecord>,
         order: &mut VecDeque<String>,
     ) {
         let now = Instant::now();
-        while let Some(front_id) = order.front() {
-            let should_evict = match map.get(front_id) {
-                None => true,
+        order.retain(|id| {
+            let keep = match map.get(id) {
+                None => false,
                 Some(rec) => {
-                    !matches!(rec.state, RequestState::InProgress)
-                        && now.saturating_duration_since(rec.updated_at) >= IPC_DEDUP_TTL
+                    matches!(rec.state, RequestState::InProgress)
+                        || now.saturating_duration_since(rec.updated_at) < IPC_DEDUP_TTL
                 }
             };
-            if should_evict {
-                if let Some(id) = order.pop_front() {
-                    map.remove(&id);
-                }
-            } else {
-                break;
+            if !keep {
+                map.remove(id);
             }
-        }
+            keep
+        });
     }
 
     /// 执行前原子占位或重放判定（严格拒绝含首尾空白的非法 request_id，防止客户端与服务端匹配不一致，Bug 07）

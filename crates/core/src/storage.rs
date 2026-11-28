@@ -11,6 +11,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetFileAttributesW, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -198,13 +199,40 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// 将已核验的绝对路径转为 `\\?\` 扩展长度路径前缀，供内部长路径 I/O 使用
+/// 将路径安全转为 `\\?\` 扩展长度路径前缀，兼容普通盘符路径、UNC 网络共享路径（`\\?\UNC\...`）与相对路径
 pub fn to_extended_path(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if s.starts_with(r"\\?\") {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\") {
+        return path.to_path_buf();
+    }
+    let normalized = raw.replace('/', "\\");
+    if let Some(unc_rest) = normalized.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{unc_rest}"));
+    }
+    let abs = if path.is_absolute() {
         path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
     } else {
-        PathBuf::from(format!(r"\\?\{}", s.replace('/', "\\")))
+        path.to_path_buf()
+    };
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    let clean_s = clean.to_string_lossy().replace('/', "\\");
+    if clean_s.starts_with(r"\\?\") {
+        clean
+    } else if let Some(unc_rest) = clean_s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{unc_rest}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{clean_s}"))
     }
 }
 
@@ -538,7 +566,7 @@ pub fn validate_candidate_data_root(
     Ok((path, vol))
 }
 
-/// 校验路径及其所有已存在祖先均不含 reparse point（符号链接/目录联接）
+/// 校验路径及其所有已存在祖先均不含 reparse point（符号链接/目录联接，包括指向不存在目标的断链 Junction 与长路径）
 pub fn check_no_reparse_points_in_ancestors(path: &Path) -> CoreResult<()> {
     let mut cur = PathBuf::new();
     for comp in path.components() {
@@ -546,15 +574,18 @@ pub fn check_no_reparse_points_in_ancestors(path: &Path) -> CoreResult<()> {
         if matches!(comp, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        if !cur.exists() {
-            continue;
-        }
-        let w = to_wide_null(&cur.to_string_lossy());
+        // 使用扩展路径直接调用 GetFileAttributesW，禁止先调 cur.exists() 以防断链 Junction/符号链接被静默跳过
+        let ext_cur = to_extended_path(&cur);
+        let w = to_wide_null(&ext_cur.to_string_lossy());
         let attrs = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
         if attrs == INVALID_FILE_ATTRIBUTES {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
+                continue;
+            }
             return Err(CoreError::new(
                 ErrorCode::StorageUnavailable,
-                format!("无法读取路径属性：{}", cur.display()),
+                format!("无法读取路径属性（Win32 错误 {:?}）：{}", err, cur.display()),
             ));
         }
         if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
@@ -604,7 +635,18 @@ pub fn prepare_data_root_without_saving(
             return Err(CoreError::new(ErrorCode::StorageIdMismatch, "已有数据库不能绑定空白数据目录。"));
         }
         if let Some(bound) = db.get_setting("storage_installation_id")? {
-            let marker: RootMarker = serde_json::from_str(&fs::read_to_string(&marker_path)?)?;
+            let marker_raw = fs::read_to_string(&marker_path).map_err(|_| {
+                CoreError::new(
+                    ErrorCode::StorageIdMismatch,
+                    "目标目录缺少 .browsernest-root.json 标识，已有数据库不能绑定不匹配的空白目录。",
+                )
+            })?;
+            let marker: RootMarker = serde_json::from_str(&marker_raw).map_err(|_| {
+                CoreError::new(
+                    ErrorCode::StorageIdMismatch,
+                    "目标目录中的 .browsernest-root.json 标识文件损坏。",
+                )
+            })?;
             if bound != marker.installation_id {
                 return Err(CoreError::new(ErrorCode::StorageIdMismatch, "数据库与目标数据根身份不一致。"));
             }
@@ -632,6 +674,10 @@ pub fn prepare_data_root_without_saving(
         )
     })?;
     let _ = fs::remove_file(&probe_file);
+
+    // 仅在 `<exe目录>\data\browsernest.sqlite3` 完全不存在时，兼容迁入旧版 Brave 目录中的数据库；
+    // 先完成旧库迁移再落盘新的 .browsernest-root.json，防止迁移失败时在空白目录残留半成品标识文件。
+    let _ = migrate_legacy_db_if_missing(&app_data_dir, &root_path)?;
 
     let marker_path = root_path.join(ROOT_MARKER_FILE);
     let installation_id = if marker_path.exists() {
@@ -661,10 +707,6 @@ pub fn prepare_data_root_without_saving(
         volume_guid: vol.volume_guid,
         volume_serial: vol.volume_serial,
     };
-
-    // 仅在 `<exe目录>\data\browsernest.sqlite3` 完全不存在时，兼容迁入旧版 Brave 目录中的数据库；
-    // 若 `data\browsernest.sqlite3` 已存在，铁律绝不覆盖。
-    let _ = migrate_legacy_db_if_missing(&app_data_dir, &root_path)?;
 
     Ok(VerifiedStorage {
         app_data_dir,

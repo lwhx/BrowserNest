@@ -7,8 +7,8 @@ use std::ffi::c_void;
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HLOCAL,
-    HWND, LPARAM, RECT, WPARAM,
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    FILETIME, HANDLE, HLOCAL, HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -430,21 +430,26 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
             let mut proc_sid = 0u32;
             let sid_ok = unsafe { ProcessIdToSessionId(pid, &mut proc_sid) } != 0;
             if sid_ok {
-                // inspect_brave_process 在无权打开进程或无法读取命令行时会自动置 access_denied = true；
-                // 若能完整读出命令行且确实不含受控 --user-data-dir（普通日常 Brave），不误标 access_denied。
-                list.push(inspect_brave_process(pid, proc_sid));
+                // inspect_brave_process 在进程已瞬时退出（ERROR_INVALID_PARAMETER）时返回 None，
+                // 仅在真实无权访问或无法读取命令行时置 access_denied = true，避免短命子进程误触发全量 STATE_UNKNOWN。
+                if let Some(info) = inspect_brave_process(pid, proc_sid) {
+                    list.push(info);
+                }
             } else {
-                list.push(BraveProcessInfo {
-                    pid,
-                    creation_filetime: None,
-                    exe_path: None,
-                    session_id: u32::MAX,
-                    command_line: None,
-                    user_data_dir: None,
-                    cdp_port: None,
-                    is_child_type: false,
-                    access_denied: true,
-                });
+                let err = unsafe { GetLastError() };
+                if err != ERROR_INVALID_PARAMETER {
+                    list.push(BraveProcessInfo {
+                        pid,
+                        creation_filetime: None,
+                        exe_path: None,
+                        session_id: u32::MAX,
+                        command_line: None,
+                        user_data_dir: None,
+                        cdp_port: None,
+                        is_child_type: false,
+                        access_denied: true,
+                    });
+                }
             }
         }
         if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
@@ -465,8 +470,8 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
     Ok(list)
 }
 
-/// 检查单个 PID 的 Brave 进程信息
-pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
+/// 检查单个 PID 的 Brave 进程信息；若该进程在快照后已瞬时退出（`ERROR_INVALID_PARAMETER`）则返回 `None`
+pub fn inspect_brave_process(pid: u32, session_id: u32) -> Option<BraveProcessInfo> {
     match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) } {
         Ok(handle) => {
             let creation_filetime = query_process_creation_time(handle);
@@ -483,7 +488,7 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
                 .map(parse_brave_command_line)
                 .unwrap_or_default();
 
-            BraveProcessInfo {
+            Some(BraveProcessInfo {
                 pid,
                 creation_filetime,
                 exe_path,
@@ -493,11 +498,14 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
                 cdp_port: parsed.cdp_port,
                 is_child_type: parsed.is_child_type,
                 access_denied,
-            }
+            })
         }
         Err(_) => {
-            // Conservatively retry enumeration if the process exited or became inaccessible.
-            let access_denied = true;
+            let last_err = unsafe { GetLastError() };
+            if last_err == ERROR_INVALID_PARAMETER {
+                // 进程在快照后已退出，不再误判为权限拒绝
+                return None;
+            }
             let (creation_filetime, exe_path) =
                 if let Ok(limited) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
                     let ct = query_process_creation_time(limited);
@@ -507,10 +515,13 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
                     }
                     (ct, ep)
                 } else {
+                    if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                        return None;
+                    }
                     (None, None)
                 };
 
-            BraveProcessInfo {
+            Some(BraveProcessInfo {
                 pid,
                 creation_filetime,
                 exe_path,
@@ -519,8 +530,8 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
                 user_data_dir: None,
                 cdp_port: None,
                 is_child_type: false,
-                access_denied,
-            }
+                access_denied: true,
+            })
         }
     }
 }
