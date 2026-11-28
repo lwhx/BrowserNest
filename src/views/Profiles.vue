@@ -160,7 +160,7 @@ function buildMoreOptions(p: ProfileDetail): DropdownOption[] {
     { label: "打开专属下载目录", key: "downloads" },
     { type: "divider", key: "d2" },
     {
-      label: "清理垃圾缓存（不掉登录态）",
+      label: "清理可再生缓存",
       key: "clear_cache",
       disabled: !isStopped,
     },
@@ -170,9 +170,9 @@ function buildMoreOptions(p: ProfileDetail): DropdownOption[] {
       disabled: !isStopped,
     },
     {
-      label: "从冷备份 ZIP 恢复登录态",
+      label: "从同环境冷备份 ZIP 恢复",
       key: "restore_backup",
-      disabled: !isStopped,
+      disabled: !isStopped || p.locked,
     },
     { type: "divider", key: "d3" },
     { label: p.locked ? "解除防误删锁定" : "开启防误删锁定", key: "lock" },
@@ -365,7 +365,7 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
     try {
       const res = await api.clearProfileCache(p.id);
       message.success(
-        `已清理 ${res.removed_dirs} 个缓存目录，释放 ${formatBytes(res.freed_bytes)}（登录态未受影响）`
+        `已清理 ${res.removed_dirs} 个缓存目录，释放 ${formatBytes(res.freed_bytes)}`
       );
       await fetchProfiles(true);
     } catch (err) {

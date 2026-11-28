@@ -1,9 +1,12 @@
 //! Windows 桌面快捷方式生成与当前用户 `PATH` 环境变量管理。
 
 use crate::error::{CoreError, CoreResult};
-use crate::storage::{normalize_path_for_compare, to_extended_path, to_wide_null, wide_buf_to_string};
+use crate::storage::{check_no_reparse_points_in_ancestors, get_free_space_bytes, normalize_path_for_compare, to_extended_path, to_wide_null, wide_buf_to_string};
 use browsernest_protocol::{CliPathStatus, ErrorCode};
 use std::fs;
+use std::io::{Read, Write};
+use std::os::windows::fs::MetadataExt;
+use uuid::Uuid;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use windows::core::PCWSTR;
@@ -457,8 +460,6 @@ const REGENERABLE_CACHE_REL_DIRS: &[&str] = &[
     "Default\\DawnCache",
     "Default\\DawnGraphiteCache",
     "Default\\DawnWebGPUCache",
-    "Default\\Service Worker\\CacheStorage",
-    "Default\\Service Worker\\ScriptCache",
 ];
 
 /// 仅清理可再生的 Brave 垃圾缓存（保留全部登录态、Cookie 与扩展），返回 `(释放字节数, 清理目录数)`
@@ -470,11 +471,11 @@ pub fn clear_brave_regenerable_cache(user_data_dir: &Path) -> CoreResult<(u64, u
         let target = user_data_dir.join(rel);
         let ext = to_extended_path(&target);
         if ext.exists() && ext.is_dir() {
+            check_no_reparse_points_in_ancestors(&target)?;
             let size = compute_dir_size_bytes(&target);
-            if fs::remove_dir_all(&ext).is_ok() {
-                freed_bytes = freed_bytes.saturating_add(size);
-                removed_dirs += 1;
-            }
+            fs::remove_dir_all(&ext)?;
+            freed_bytes = freed_bytes.saturating_add(size);
+            removed_dirs += 1;
         }
     }
 
@@ -498,81 +499,112 @@ fn should_skip_in_backup(rel_path: &str) -> bool {
 }
 
 /// 将已停止环境的 `user-data` 打包为轻量冷备份 `.zip`（自动排除垃圾缓存与锁文件），返回 `(文件数, 压缩包大小)`
+const BACKUP_MANIFEST: &str = ".browsernest-backup.json";
+const MAX_RESTORE_BYTES: u64 = 100 * 1024 * 1024 * 1024;
+const MAX_RESTORE_FILES: usize = 500_000;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BackupManifest {
+    version: u32,
+    profile_id: String,
+    file_count: usize,
+}
+
+fn require_regular_tree_entry(path: &Path) -> CoreResult<std::fs::Metadata> {
+    let meta = fs::symlink_metadata(to_extended_path(path))?;
+    if meta.file_attributes() & 0x400 != 0 {
+        return Err(CoreError::new(ErrorCode::UnsafePath, format!("备份路径包含重解析点：{}", path.display())));
+    }
+    Ok(meta)
+}
+
 pub fn backup_user_data_to_zip(
     user_data_dir: &Path,
     dest_zip_path: &Path,
+    profile_id: &str,
 ) -> CoreResult<(usize, u64)> {
-    if let Some(parent) = dest_zip_path.parent() {
-        fs::create_dir_all(to_extended_path(parent))?;
+    check_no_reparse_points_in_ancestors(user_data_dir)?;
+    if !user_data_dir.join("Default").join("Preferences").is_file() {
+        return Err(CoreError::new(ErrorCode::StorageUnavailable, "环境数据缺失，拒绝创建不完整备份。"));
     }
-
-    let file = fs::File::create(to_extended_path(dest_zip_path))?;
-    let mut zip = ZipWriter::new(file);
-    let options = SimpleFileOptions::default()
-        .compression_method(zip::CompressionMethod::Deflated)
-        .unix_permissions(0o644);
-
-    let mut file_count = 0usize;
-    let mut stack: Vec<(PathBuf, String)> = vec![(user_data_dir.to_path_buf(), String::new())];
-
-    while let Some((cur_dir, rel_prefix)) = stack.pop() {
-        let ext_dir = to_extended_path(&cur_dir);
-        let Ok(entries) = fs::read_dir(&ext_dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            let rel = if rel_prefix.is_empty() {
-                fname.clone()
-            } else {
-                format!("{rel_prefix}/{fname}")
-            };
-
-            if should_skip_in_backup(&rel) {
-                continue;
-            }
-
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-
-            let full_path = cur_dir.join(&fname);
-            if ft.is_dir() {
-                stack.push((full_path, rel));
-            } else if ft.is_file() {
-                if let Ok(mut src) = fs::File::open(to_extended_path(&full_path)) {
-                    zip.start_file(&rel, options).map_err(|e| {
-                        CoreError::new(ErrorCode::StorageError, format!("写入备份条目失败：{e}"))
-                    })?;
-                    std::io::copy(&mut src, &mut zip)?;
-                    file_count += 1;
+    let parent = dest_zip_path.parent().ok_or_else(|| CoreError::new(ErrorCode::UnsafePath, "无效备份路径。"))?;
+    check_no_reparse_points_in_ancestors(parent)?;
+    fs::create_dir_all(to_extended_path(parent))?;
+    let temp = parent.join(format!(".backup-{}.tmp", Uuid::new_v4()));
+    let result = (|| -> CoreResult<(usize, u64)> {
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(to_extended_path(&temp))?;
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(0o600).large_file(true);
+        let mut count = 0usize;
+        let mut stack = vec![(user_data_dir.to_path_buf(), String::new())];
+        while let Some((dir, prefix)) = stack.pop() {
+            for entry in fs::read_dir(to_extended_path(&dir))? {
+                let entry = entry?;
+                let fname = entry.file_name().into_string().map_err(|_| CoreError::new(ErrorCode::UnsafePath, "备份文件名不是有效 Unicode。"))?;
+                let rel = if prefix.is_empty() { fname.clone() } else { format!("{prefix}/{fname}") };
+                if should_skip_in_backup(&rel) { continue; }
+                if rel.eq_ignore_ascii_case(BACKUP_MANIFEST) {
+                    return Err(CoreError::new(ErrorCode::UnsafePath, "源目录包含保留备份清单名称。"));
+                }
+                let path = dir.join(&fname);
+                let meta = require_regular_tree_entry(&path)?;
+                if meta.is_dir() {
+                    stack.push((path, rel));
+                } else if meta.is_file() {
+                    let mut src = fs::File::open(to_extended_path(&path))?;
+                    zip.start_file(&rel, options).map_err(|e| CoreError::new(ErrorCode::StorageError, format!("ZIP 条目写入失败：{e}")))?;
+                    let copied = std::io::copy(&mut src, &mut zip)?;
+                    if copied != meta.len() {
+                        return Err(CoreError::new(ErrorCode::StorageError, "备份过程中源文件大小变化。"));
+                    }
+                    count += 1;
+                } else {
+                    return Err(CoreError::new(ErrorCode::UnsafePath, "无法备份特殊文件。"));
                 }
             }
         }
-    }
-
-    zip.finish().map_err(|e| {
-        CoreError::new(ErrorCode::StorageError, format!("完成冷备份压缩包失败：{e}"))
-    })?;
-
-    let size_bytes = fs::metadata(to_extended_path(dest_zip_path))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    Ok((file_count, size_bytes))
+        if count == 0 {
+            return Err(CoreError::new(ErrorCode::StorageError, "拒绝空备份。"));
+        }
+        let manifest = BackupManifest { version: 1, profile_id: profile_id.to_owned(), file_count: count };
+        zip.start_file(BACKUP_MANIFEST, options).map_err(|e| CoreError::new(ErrorCode::StorageError, e.to_string()))?;
+        zip.write_all(serde_json::to_string(&manifest)?.as_bytes())?;
+        let finished = zip.finish().map_err(|e| CoreError::new(ErrorCode::StorageError, format!("ZIP 完成失败：{e}")))?;
+        finished.sync_all()?;
+        drop(finished);
+        let file = fs::File::open(to_extended_path(&temp))?;
+        let mut check = zip::ZipArchive::new(file).map_err(|e| CoreError::new(ErrorCode::StorageError, e.to_string()))?;
+        if check.len() != count + 1 {
+            return Err(CoreError::new(ErrorCode::StorageError, "备份文件清单数量不一致。"));
+        }
+        for i in 0..check.len() {
+            let mut entry = check.by_index(i).map_err(|e| CoreError::new(ErrorCode::StorageError, e.to_string()))?;
+            std::io::copy(&mut entry, &mut std::io::sink())?;
+        }
+        drop(check);
+        let size = fs::metadata(to_extended_path(&temp))?.len();
+        if dest_zip_path.exists() {
+            return Err(CoreError::new(ErrorCode::StorageError, "同名备份已经存在。"));
+        }
+        fs::rename(to_extended_path(&temp), to_extended_path(dest_zip_path))?;
+        Ok((count, size))
+    })();
+    if result.is_err() { let _ = fs::remove_file(to_extended_path(&temp)); }
+    result
 }
 
-/// 生成安全的备份文件名（例如 `矩阵-01-20261127-155500.zip`）
 pub fn build_backup_filename(profile_name: &str) -> String {
     let safe = sanitize_shortcut_filename(profile_name);
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    format!("{safe}-{ts}.zip")
+    format!("{safe}-{ts}-{}.zip", Uuid::new_v4())
 }
 
 /// 从冷备份 ZIP 安全还原 `user-data`（防 Zip Slip 路径穿越 + 先解压暂存再原子替换，失败回滚原数据）
-pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path) -> CoreResult<usize> {
+pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path, profile_id: &str) -> CoreResult<usize> {
+    check_no_reparse_points_in_ancestors(user_data_dir)?;
+    if !user_data_dir.is_dir() {
+        return Err(CoreError::new(ErrorCode::StorageUnavailable, "目标数据目录缺失；请先处理未完成恢复或重新定位数据。"));
+    }
     if !zip_path.exists() || !zip_path.is_file() {
         return Err(CoreError::new(
             ErrorCode::StorageUnavailable,
@@ -592,40 +624,55 @@ pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path) -> Core
         ));
     }
 
-    // 1. 预检全部条目路径安全（防御 Zip Slip）并确认确为合法 Brave/BrowserNest 备份包
-    let mut has_brave_marker = false;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| {
-            CoreError::new(ErrorCode::StorageError, format!("读取 ZIP 条目失败：{e}"))
-        })?;
-        let Some(rel) = entry.enclosed_name() else {
-            return Err(CoreError::new(
-                ErrorCode::UnsafePath,
-                format!("备份包包含不安全的越界路径条目（{}），已拒绝恢复。", entry.name()),
-            ));
-        };
-        let norm = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        if norm == "local state" || norm == "default/preferences" {
-            has_brave_marker = true;
-        }
+    // Validate backup identity, every path and declared expansion size before touching original data.
+    let manifest: BackupManifest = {
+        let entry = archive.by_name(BACKUP_MANIFEST).map_err(|_| CoreError::new(ErrorCode::InvalidArgument, "旧版或未知来源 ZIP 缺少环境身份清单，拒绝自动覆盖。"))?;
+        if entry.size() > 16384 { return Err(CoreError::new(ErrorCode::InvalidArgument, "备份清单过大。")); }
+        serde_json::from_reader(entry.take(16384))?
+    };
+    if manifest.version != 1 || manifest.profile_id != profile_id {
+        return Err(CoreError::new(ErrorCode::InvalidArgument, "备份 UUID 与当前环境不一致，已拒绝覆盖。"));
     }
-    if !has_brave_marker {
-        return Err(CoreError::new(
-            ErrorCode::InvalidArgument,
-            "所选 ZIP 不是有效的 Brave/BrowserNest 环境备份包（缺少 Local State 或 Default/Preferences），已拒绝恢复，原账号数据未受影响。",
-        ));
+    if archive.len() > MAX_RESTORE_FILES || archive.len() != manifest.file_count + 1 {
+        return Err(CoreError::new(ErrorCode::InvalidArgument, "备份文件数量不合法。"));
+    }
+    let mut has_prefs = false;
+    let mut total = 0u64;
+    let mut names = std::collections::HashSet::new();
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| CoreError::new(ErrorCode::StorageError, e.to_string()))?;
+        let rel = entry.enclosed_name().ok_or_else(|| CoreError::new(ErrorCode::UnsafePath, "ZIP 包含越界路径。"))?;
+        let norm = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        for part in norm.split('/') {
+            if part.is_empty() || part == "." || part == ".." || part.contains(':') || part.ends_with('.') || part.ends_with(' ') {
+                return Err(CoreError::new(ErrorCode::UnsafePath, "ZIP 包含不安全的 Windows 路径。"));
+            }
+        }
+        if !names.insert(norm.clone()) {
+            return Err(CoreError::new(ErrorCode::UnsafePath, "ZIP 包含重复文件名。"));
+        }
+        if entry.unix_mode().map_or(false, |m| m & 0o170000 == 0o120000) {
+            return Err(CoreError::new(ErrorCode::UnsafePath, "ZIP 包含符号链接。"));
+        }
+        if norm == "default/preferences" && !entry.is_dir() { has_prefs = true; }
+        total = total.checked_add(entry.size()).ok_or_else(|| CoreError::new(ErrorCode::InvalidArgument, "解压大小溢出。"))?;
+    }
+    if !has_prefs || total > MAX_RESTORE_BYTES {
+        return Err(CoreError::new(ErrorCode::InvalidArgument, "备份缺少 Preferences 或解压大小超限。"));
+    }
+    if get_free_space_bytes(user_data_dir)? < total.saturating_add(64 * 1024 * 1024) {
+        return Err(CoreError::new(ErrorCode::InsufficientSpace, "剩余磁盘空间不足以安全恢复。"));
     }
 
     // 2. 解压至同卷同级暂存目录
     let parent = user_data_dir.parent().ok_or_else(|| {
         CoreError::new(ErrorCode::UnsafePath, "无法解析环境目录父路径。")
     })?;
-    let ts = chrono::Utc::now().timestamp();
-    let staging_dir = parent.join(format!(".restore-staging-{ts}"));
-    let rollback_dir = parent.join(format!(".user-data-rollback-{ts}"));
-
+    let txid = Uuid::new_v4();
+    let staging_dir = parent.join(format!(".restore-staging-{txid}"));
+    let rollback_dir = parent.join(format!(".user-data-rollback-{txid}"));
     let ext_staging = to_extended_path(&staging_dir);
-    fs::create_dir_all(&ext_staging)?;
+    fs::create_dir(&ext_staging)?;
 
     let mut restored_files = 0usize;
     let extract_res = (|| -> CoreResult<()> {
@@ -636,6 +683,7 @@ pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path) -> Core
             let Some(rel) = entry.enclosed_name() else {
                 continue;
             };
+            if rel.to_string_lossy().eq_ignore_ascii_case(BACKUP_MANIFEST) { continue; }
             let out_path = staging_dir.join(rel);
             let ext_out = to_extended_path(&out_path);
             if entry.is_dir() {
@@ -644,8 +692,13 @@ pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path) -> Core
                 if let Some(p) = out_path.parent() {
                     fs::create_dir_all(to_extended_path(p))?;
                 }
-                let mut dst = fs::File::create(&ext_out)?;
-                std::io::copy(&mut entry, &mut dst)?;
+                let declared = entry.size();
+                let mut dst = fs::OpenOptions::new().write(true).create_new(true).open(&ext_out)?;
+                let copied = std::io::copy(&mut entry.by_ref().take(declared.saturating_add(1)), &mut dst)?;
+                if copied != declared {
+                    return Err(CoreError::new(ErrorCode::StorageError, "ZIP 条目解压大小不匹配。"));
+                }
+                dst.sync_all()?;
                 restored_files += 1;
             }
         }
@@ -674,19 +727,15 @@ pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path) -> Core
     if let Err(e) = fs::rename(&ext_staging, &ext_user_data) {
         // 切换失败立即回滚原目录
         if had_old {
-            let _ = fs::rename(&ext_rollback, &ext_user_data);
+            if let Err(rollback_error) = fs::rename(&ext_rollback, &ext_user_data) {
+                return Err(CoreError::new(ErrorCode::StorageError, format!("恢复失败且回滚失败：{rollback_error}。原数据保留在 {}，请勿启动该环境。原错误：{e}", rollback_dir.display())));
+            }
         }
         let _ = fs::remove_dir_all(&ext_staging);
-        return Err(CoreError::new(
-            ErrorCode::StorageError,
-            format!("启用恢复目录失败（已自动回滚原数据）：{e}"),
-        ));
+        return Err(CoreError::new(ErrorCode::StorageError, format!("启用恢复目录失败，已回滚原数据：{e}")));
     }
 
-    if had_old {
-        let _ = fs::remove_dir_all(&ext_rollback);
-    }
-
+    // Keep the old data as a recoverable snapshot; never silently delete it.
     Ok(restored_files)
 }
 
@@ -712,7 +761,7 @@ mod tests {
             z.write_all(b"hello").unwrap();
             z.finish().unwrap();
         }
-        let err = restore_user_data_from_zip(&bad_zip, &user_data).unwrap_err();
+        let err = restore_user_data_from_zip(&bad_zip, &user_data, "profile-a").unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert!(user_data.join("keep.txt").exists());
 
@@ -726,9 +775,13 @@ mod tests {
             z.start_file("Default/Preferences", SimpleFileOptions::default())
                 .unwrap();
             z.write_all(b"{\"profile\":{\"name\":\"test\"}}").unwrap();
+            z.start_file(BACKUP_MANIFEST, SimpleFileOptions::default()).unwrap();
+            z.write_all(br#"{"version":1,"profile_id":"profile-a","file_count":2}"#).unwrap();
             z.finish().unwrap();
         }
-        let count = restore_user_data_from_zip(&good_zip, &user_data).unwrap();
+        assert!(restore_user_data_from_zip(&good_zip, &user_data, "profile-b").is_err());
+        assert!(user_data.join("keep.txt").exists());
+        let count = restore_user_data_from_zip(&good_zip, &user_data, "profile-a").unwrap();
         assert_eq!(count, 2);
         assert!(user_data.join("Local State").exists());
         assert!(user_data.join("Default").join("Preferences").exists());

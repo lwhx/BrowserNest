@@ -1217,10 +1217,13 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
+        if row.lifecycle != ProfileLifecycle::Active {
+            return Err(CoreError::new(ErrorCode::ProfileNotFound, "仅允许备份活动环境。"));
+        }
         let backups_dir = self.storage.backups_dir();
         let zip_name = build_backup_filename(&row.name);
         let dest_zip = backups_dir.join(zip_name);
-        let (file_count, size_bytes) = backup_user_data_to_zip(&user_data_dir, &dest_zip)?;
+        let (file_count, size_bytes) = backup_user_data_to_zip(&user_data_dir, &dest_zip, &uuid)?;
         let backup_path = dest_zip.to_string_lossy().to_string();
 
         let _ = self.db.record_activity(
@@ -1272,7 +1275,10 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        let restored_files = restore_user_data_from_zip(zip_path, &user_data_dir)?;
+        if row.lifecycle != ProfileLifecycle::Active || row.locked {
+            return Err(CoreError::new(ErrorCode::ProfileLocked, "恢复会覆盖浏览器数据，请先确认环境为活动状态并解除保护锁。"));
+        }
+        let restored_files = restore_user_data_from_zip(zip_path, &user_data_dir, &uuid)?;
         self.invalidate_size_cache(&uuid);
         let _ = self.db.record_activity(
             "gui",
