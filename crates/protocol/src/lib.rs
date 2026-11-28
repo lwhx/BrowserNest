@@ -64,6 +64,7 @@ pub enum ProfileLifecycle {
     Active,
     Deleting,
     Deleted,
+    Purged,
     Error,
 }
 
@@ -74,6 +75,7 @@ impl ProfileLifecycle {
             Self::Active => "active",
             Self::Deleting => "deleting",
             Self::Deleted => "deleted",
+            Self::Purged => "purged",
             Self::Error => "error",
         }
     }
@@ -84,6 +86,7 @@ impl ProfileLifecycle {
             "active" => Self::Active,
             "deleting" => Self::Deleting,
             "deleted" => Self::Deleted,
+            "purged" => Self::Purged,
             _ => Self::Error,
         }
     }
@@ -128,6 +131,9 @@ pub struct ProfileDetail {
     pub cdp_port: Option<u16>,
     pub cdp_url: Option<String>,
     pub ws_endpoint: Option<String>,
+    /// 当前会话运行代次（供 GUI 切号二次确认精确校验）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
     pub last_error: Option<String>,
 }
 
@@ -208,7 +214,7 @@ pub struct SnapshotPurgeResult {
     pub freed_bytes: u64,
 }
 
-/// AI 任务租约信息（租约有效期间禁止其他任务自动切号或关闭）
+/// AI 任务租约完整凭证（仅在 `lease.acquire` / `lease.heartbeat` 时返回给持有者）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseInfo {
     pub ok: bool,
@@ -216,6 +222,20 @@ pub struct LeaseInfo {
     pub profile_id: String,
     pub profile_name: String,
     pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
+    pub expires_at: String,
+    pub remaining_secs: u64,
+}
+
+/// AI 任务租约公开脱敏视图（用于 `lease.status` 与冲突错误详情，严禁暴露 `lease_id`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeasePublicInfo {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
     pub expires_at: String,
     pub remaining_secs: u64,
 }
@@ -264,6 +284,9 @@ pub struct OpenResult {
     pub cdp_port: u16,
     pub cdp_url: String,
     pub ws_endpoint: String,
+    /// 本次浏览器会话的唯一运行代次（供 AI 客户端校验归属，防切号重连串号）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
 }
 
 /// 优雅关闭环境返回结果
@@ -295,10 +318,17 @@ pub struct BraveInstallation {
     pub is_standard_path: bool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 存储目录状态信息（区分 BrowserNest 本体数据目录与 Brave 用户数据目录）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageInfo {
     pub configured: bool,
+    /// 运行期实时核验的存储卷在线状态（磁盘掉线或卷身份漂移时为 false）
+    #[serde(default = "default_true")]
+    pub storage_online: bool,
     /// BrowserNest 本体数据目录（固定为 `<exe所在目录>\data`，存放数据库、日志、WebView2）
     pub app_data_dir: String,
     /// Brave 独立用户数据根目录（非 C 盘固定 NTFS，存放 profiles / downloads / trash / backups）

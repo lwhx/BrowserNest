@@ -2,7 +2,7 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::process::{current_user_sid, current_windows_session_id, session_id_for_pid};
-use crate::storage::to_wide_null;
+use crate::storage::{instance_path_fingerprint, to_wide_null};
 use browsernest_protocol::{ErrorCode, IpcRequest, IpcResponse, MAX_FRAME_SIZE};
 use std::sync::Arc;
 use std::thread;
@@ -36,19 +36,30 @@ pub const CLI_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 /// CLI 拉起 `--background` 后等待管道就绪的独立超时
 pub const CLI_SPAWN_READY_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// 生成当前用户 + 当前交互会话专属 Named Pipe 名称
+/// 计算当前安装实例（`<exe目录>\data`）的唯一隔离指纹，避免同机多套便携目录互相误连核心（Bug 02）
+fn current_install_instance_hash() -> CoreResult<String> {
+    let exe = std::env::current_exe().map_err(|e| {
+        CoreError::new(ErrorCode::InternalError, format!("无法解析当前程序路径：{e}"))
+    })?;
+    let exe_dir = exe.parent().ok_or_else(|| {
+        CoreError::new(ErrorCode::InternalError, "无法解析程序所在目录。")
+    })?;
+    Ok(instance_path_fingerprint(&exe_dir.join("data")))
+}
+
+/// 生成当前用户 + 当前交互会话 + 当前安装实例专属 Named Pipe 名称（Bug 02）
 pub fn pipe_name_for_current_session() -> CoreResult<String> {
     let sid = current_user_sid()?;
     let session = current_windows_session_id()?;
-    Ok(format!(r"\\.\pipe\BrowserNest.v1.{sid}.{session}"))
+    let inst_hash = current_install_instance_hash()?;
+    Ok(format!(r"\\.\pipe\BrowserNest.v2.{sid}.{session}.{inst_hash}"))
 }
 
-/// 生成当前用户 + 当前交互会话专属单实例互斥锁名称
+/// 生成当前用户 + 当前安装实例专属单实例互斥锁名称（不同便携安装目录彼此隔离）
 pub fn mutex_name_for_current_session() -> CoreResult<String> {
     let sid = current_user_sid()?;
-    // A user's database can be shared across interactive sessions. The pipe
-    // remains session-specific, but only one core per user may own storage.
-    Ok(format!(r"Global\BrowserNest.SingleInstance.v2.{sid}"))
+    let inst_hash = current_install_instance_hash()?;
+    Ok(format!(r"Global\BrowserNest.SingleInstance.v3.{sid}.{inst_hash}"))
 }
 
 /// 持有当前会话单实例互斥锁的守卫，Drop 时自动关闭句柄

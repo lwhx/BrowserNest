@@ -112,6 +112,7 @@ fn main() {
             commands::delete_profile,
             commands::resolve_error_profile,
             commands::set_profile_pinned,
+            commands::set_profile_locked,
             commands::clear_profile_cache,
             commands::backup_profile,
             commands::pick_and_restore_backup,
@@ -139,7 +140,7 @@ fn main() {
             commands::open_allowed_folder,
         ])
         .setup(move |app| {
-            setup_tray(app.handle(), Arc::clone(&wv2_for_setup))?;
+            setup_tray(app.handle(), Arc::clone(&wv2_for_setup), Arc::clone(&core_for_setup))?;
 
             ensure_pipe_server_started(
                 app.handle(),
@@ -205,8 +206,12 @@ pub fn open_main_window(app: &AppHandle, webview2_dir: Option<&Path>) -> bool {
     }
 }
 
-/// 初始化系统托盘图标、左键直显主窗口与右键菜单
-fn setup_tray(app: &AppHandle, wv2_slot: Arc<RwLock<PathBuf>>) -> tauri::Result<()> {
+/// 初始化系统托盘图标、左键直显主窗口与右键菜单（退出前检查是否有进行中的关键磁盘任务，Bug 07）
+fn setup_tray(
+    app: &AppHandle,
+    wv2_slot: Arc<RwLock<PathBuf>>,
+    core_slot: Arc<RwLock<Option<Arc<CoreManager>>>>,
+) -> tauri::Result<()> {
     let show_item = MenuItemBuilder::with_id("show", "打开 BrowserNest 主窗口").build(app)?;
     let quit_item =
         MenuItemBuilder::with_id("quit", "退出管理器（不关闭运行中的 Brave）").build(app)?;
@@ -216,6 +221,7 @@ fn setup_tray(app: &AppHandle, wv2_slot: Arc<RwLock<PathBuf>>) -> tauri::Result<
 
     let wv2_for_menu = Arc::clone(&wv2_slot);
     let wv2_for_click = Arc::clone(&wv2_slot);
+    let core_for_quit = Arc::clone(&core_slot);
 
     let mut tray_builder = TrayIconBuilder::new()
         .tooltip("BrowserNest（单开 Brave + 本地 AI CDP）")
@@ -238,6 +244,18 @@ fn setup_tray(app: &AppHandle, wv2_slot: Arc<RwLock<PathBuf>>) -> tauri::Result<
                 open_main_window(app, dir.as_deref());
             }
             "quit" => {
+                // Bug 07：检查是否正在执行备份/恢复/删除/切号等关键任务，避免强退中断磁盘写入
+                let busy = core_for_quit
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .is_some_and(|c| c.is_busy_with_critical_op());
+                if busy {
+                    tracing::warn!("检测到有正在进行的备份/恢复/切换关键任务，已拦截托盘立即退出。");
+                    let dir = wv2_for_menu.read().ok().map(|d| d.clone());
+                    open_main_window(app, dir.as_deref());
+                    return;
+                }
                 app.exit(0);
             }
             _ => {}

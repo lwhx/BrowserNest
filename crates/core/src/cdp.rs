@@ -22,6 +22,16 @@ pub fn is_local_port_in_use(port: u16) -> bool {
 
 /// 从首选端口开始，依次探测最多 `max_offsets + 1` 个相邻回环端口，返回首个空闲端口
 pub fn find_available_cdp_port(preferred: u16, max_offsets: u16) -> Option<u16> {
+    find_available_cdp_port_avoiding(preferred, max_offsets, None)
+}
+
+/// 寻找空闲 CDP 端口，并优先避开 `avoid_port`（切号后避免新账号立即复用旧账号端口导致 AI 自动重连串号，Bug 03）
+pub fn find_available_cdp_port_avoiding(
+    preferred: u16,
+    max_offsets: u16,
+    avoid_port: Option<u16>,
+) -> Option<u16> {
+    let mut fallback: Option<u16> = None;
     for offset in 0..=max_offsets {
         let Some(candidate) = preferred.checked_add(offset) else {
             break;
@@ -30,10 +40,14 @@ pub fn find_available_cdp_port(preferred: u16, max_offsets: u16) -> Option<u16> 
             continue;
         }
         if !is_local_port_in_use(candidate) {
+            if avoid_port == Some(candidate) {
+                fallback = Some(candidate);
+                continue;
+            }
             return Some(candidate);
         }
     }
-    None
+    fallback
 }
 
 // Windows TCP owner table: IPv4 listener rows are six DWORDs (state, local
@@ -182,6 +196,94 @@ pub fn probe_cdp_version(port: u16, timeout: Duration) -> Option<CdpVersionInfo>
     }
 
     parse_cdp_http_response(&resp)
+}
+
+/// 经由已核验 PID 归属的本地受控 CDP WebSocket 发送 `Browser.close` 命令实现无窗口后台进程优雅退出（Bug 05）
+pub fn send_cdp_browser_close(port: u16, pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let Some(info) = probe_verified_cdp_version(port, pid, timeout.min(Duration::from_secs(2)))
+    else {
+        return false;
+    };
+    let Some(ws_url) = info.web_socket_debugger_url else {
+        return false;
+    };
+    let prefix = format!("ws://{CDP_LOOPBACK_HOST}:{port}");
+    let Some(ws_path) = ws_url.strip_prefix(&prefix) else {
+        return false;
+    };
+    if !ws_path.starts_with("/devtools/browser/") || !listener_owned_by(port, pid) {
+        return false;
+    }
+
+    let Ok(addr) = format!("{CDP_LOOPBACK_HOST}:{port}").parse::<SocketAddr>() else {
+        return false;
+    };
+    let remain = deadline.saturating_duration_since(Instant::now());
+    if remain.is_zero() {
+        return false;
+    }
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, remain) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(remain.min(Duration::from_secs(2))));
+    let _ = stream.set_write_timeout(Some(remain.min(Duration::from_secs(2))));
+
+    // 1. 标准 RFC 6455 WebSocket 握手升级
+    let handshake = format!(
+        "GET {ws_path} HTTP/1.1\r\n\
+         Host: {CDP_LOOPBACK_HOST}:{port}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    if stream.write_all(handshake.as_bytes()).is_err() {
+        return false;
+    }
+
+    let mut hdr_buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 256];
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(1))));
+        match stream.read(&mut tmp) {
+            Ok(0) => return false,
+            Ok(n) => {
+                hdr_buf.extend_from_slice(&tmp[..n]);
+                if find_header_end(&hdr_buf).is_some() {
+                    break;
+                }
+                if hdr_buf.len() > 8192 {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let hdr_str = String::from_utf8_lossy(&hdr_buf);
+    if !hdr_str.starts_with("HTTP/1.1 101") {
+        return false;
+    }
+
+    // 2. 发送带客户端掩码的文本帧（FIN=1, opcode=0x1, MASK=1）执行 Browser.close
+    let payload = br#"{"id":1,"method":"Browser.close"}"#;
+    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut frame = Vec::with_capacity(2 + 4 + payload.len());
+    frame.push(0x81);
+    frame.push(0x80 | (payload.len() as u8));
+    frame.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    if stream.write_all(&frame).is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    true
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {

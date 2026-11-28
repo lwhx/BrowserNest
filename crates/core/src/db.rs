@@ -57,13 +57,16 @@ pub struct PendingOperationRow {
     pub last_error: Option<String>,
 }
 
+/// 当前核心支持的最高 SQLite Schema 版本（拒绝降级打开更高版本的数据库以防损坏，Bug 13）
+pub const CURRENT_DB_SCHEMA_VERSION: i64 = 7;
+
 /// SQLite 仓储封装（短事务操作，每次按需打开）
 pub struct Database {
     db_path: PathBuf,
 }
 
 impl Database {
-    /// 打开并初始化数据库（支持从 v1 无损升级到 v2 增加 `notes` 列）
+    /// 打开并初始化数据库（支持无损顺序升级，拒绝打开高于当前支持版本的数据库）
     pub fn open(db_path: &Path) -> CoreResult<Self> {
         let db = Self {
             db_path: db_path.to_path_buf(),
@@ -71,6 +74,14 @@ impl Database {
         let conn = db.connect()?;
         let user_version: i64 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if user_version > CURRENT_DB_SCHEMA_VERSION {
+            return Err(CoreError::new(
+                ErrorCode::IncompatibleProtocol,
+                format!(
+                    "数据库结构版本过高（v{user_version} > 当前程序最高支持 v{CURRENT_DB_SCHEMA_VERSION}），请升级 BrowserNest 后再打开，已拒绝访问以防损坏数据。"
+                ),
+            ));
+        }
         if user_version == 0 {
             conn.execute_batch(INIT_SQL)?;
         }
@@ -179,6 +190,73 @@ impl Database {
                  COMMIT;",
             )?;
         }
+        let ver_after_v6: i64 =
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if ver_after_v6 < 7 {
+            // 无损升级 v7：
+            // 1. profiles.lifecycle 新增 'purged' 终态，永久清理后不再落回回收站旧目录扫描；
+            // 2. pending_operations 新增 'swap_snapshot' 事务支持历史快照切换崩溃自愈。
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 BEGIN IMMEDIATE;
+                 CREATE TABLE profiles_v7 (
+                     id TEXT PRIMARY KEY NOT NULL,
+                     name TEXT NOT NULL,
+                     name_key TEXT NOT NULL,
+                     notes TEXT,
+                     default_url TEXT,
+                     theme_color TEXT,
+                     locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
+                     pinned INTEGER NOT NULL DEFAULT 0,
+                     lifecycle TEXT NOT NULL DEFAULT 'creating'
+                         CHECK (lifecycle IN ('creating','active','deleting','deleted','purged','error')),
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     last_opened_at TEXT,
+                     deleted_at TEXT,
+                     trash_dir_name TEXT
+                 );
+                 INSERT INTO profiles_v7 (
+                     id, name, name_key, notes, default_url, theme_color, locked, pinned,
+                     lifecycle, created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
+                 )
+                 SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned,
+                        lifecycle, created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
+                 FROM profiles;
+                 DROP TABLE profiles;
+                 ALTER TABLE profiles_v7 RENAME TO profiles;
+                 CREATE UNIQUE INDEX IF NOT EXISTS uq_profiles_live_name
+                     ON profiles(name_key) WHERE lifecycle NOT IN ('deleted','purged');
+
+                 CREATE TABLE pending_operations_v7 (
+                     operation_id TEXT PRIMARY KEY NOT NULL,
+                     profile_id TEXT NOT NULL REFERENCES profiles(id),
+                     kind TEXT NOT NULL CHECK (kind IN ('create','delete','restore_trash','swap_snapshot')),
+                     phase TEXT NOT NULL CHECK (phase IN (
+                         'db_reserved','dirs_created','prefs_seeded',
+                         'verified_stopped','moving_to_trash','moved',
+                         'moving_from_trash','moved_to_profiles',
+                         'swapping_snapshot','snapshot_moved_old','snapshot_swapped',
+                         'committed'
+                     )),
+                     target_path TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     last_error TEXT
+                 );
+                 INSERT INTO pending_operations_v7 (
+                     operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+                 )
+                 SELECT operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+                 FROM pending_operations;
+                 DROP TABLE pending_operations;
+                 ALTER TABLE pending_operations_v7 RENAME TO pending_operations;
+
+                 PRAGMA user_version = 7;
+                 COMMIT;
+                 PRAGMA foreign_keys = ON;",
+            )?;
+        }
         Ok(db)
     }
 
@@ -194,14 +272,14 @@ impl Database {
         Ok(conn)
     }
 
-    /// 列出所有未删除的环境（置顶优先，其次按最近打开与创建时间排序）
+    /// 列出所有未删除且未永久清除的环境（置顶优先，其次按最近打开与创建时间排序）
     pub fn list_live_profiles(&self) -> CoreResult<Vec<ProfileRow>> {
         let conn = self.connect()?;
         let mut stmt = conn.prepare(
             "SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned, lifecycle,
                     created_at, updated_at, last_opened_at, deleted_at, trash_dir_name
              FROM profiles
-             WHERE lifecycle <> 'deleted'
+             WHERE lifecycle NOT IN ('deleted','purged')
              ORDER BY pinned DESC, COALESCE(last_opened_at, created_at) DESC, created_at DESC",
         )?;
         let rows = stmt
@@ -327,14 +405,14 @@ impl Database {
         let conflict_name: Option<String> = match exclude_profile_id {
             Some(ex) => conn
                 .query_row(
-                    "SELECT name FROM profiles WHERE name_key = ?1 AND lifecycle <> 'deleted' AND id <> ?2 LIMIT 1",
+                    "SELECT name FROM profiles WHERE name_key = ?1 AND lifecycle NOT IN ('deleted','purged') AND id <> ?2 LIMIT 1",
                     params![key, ex],
                     |r| r.get(0),
                 )
                 .optional()?,
             None => conn
                 .query_row(
-                    "SELECT name FROM profiles WHERE name_key = ?1 AND lifecycle <> 'deleted' LIMIT 1",
+                    "SELECT name FROM profiles WHERE name_key = ?1 AND lifecycle NOT IN ('deleted','purged') LIMIT 1",
                     params![key],
                     |r| r.get(0),
                 )
@@ -350,7 +428,7 @@ impl Database {
                     "SELECT p.name
                      FROM profile_accounts a
                      INNER JOIN profiles p ON p.id = a.profile_id
-                     WHERE a.label_key = ?1 AND p.lifecycle <> 'deleted' AND p.id <> ?2
+                     WHERE a.label_key = ?1 AND p.lifecycle NOT IN ('deleted','purged') AND p.id <> ?2
                      LIMIT 1",
                     params![key, ex],
                     |r| r.get(0),
@@ -361,7 +439,7 @@ impl Database {
                     "SELECT p.name
                      FROM profile_accounts a
                      INNER JOIN profiles p ON p.id = a.profile_id
-                     WHERE a.label_key = ?1 AND p.lifecycle <> 'deleted'
+                     WHERE a.label_key = ?1 AND p.lifecycle NOT IN ('deleted','purged')
                      LIMIT 1",
                     params![key],
                     |r| r.get(0),
@@ -400,12 +478,12 @@ impl Database {
         let conn = self.connect()?;
         let count: i64 = match exclude_id {
             Some(ex) => conn.query_row(
-                "SELECT COUNT(1) FROM profiles WHERE name_key = ?1 AND lifecycle <> 'deleted' AND id <> ?2",
+                "SELECT COUNT(1) FROM profiles WHERE name_key = ?1 AND lifecycle NOT IN ('deleted','purged') AND id <> ?2",
                 params![name_key, ex],
                 |r| r.get(0),
             )?,
             None => conn.query_row(
-                "SELECT COUNT(1) FROM profiles WHERE name_key = ?1 AND lifecycle <> 'deleted'",
+                "SELECT COUNT(1) FROM profiles WHERE name_key = ?1 AND lifecycle NOT IN ('deleted','purged')",
                 params![name_key],
                 |r| r.get(0),
             )?,
@@ -762,13 +840,52 @@ impl Database {
         Ok(())
     }
 
-    /// 彻底清理回收站目录后清空 `trash_dir_name` 记录
-    pub fn clear_profile_trash_dir_name(&self, profile_id: &str) -> CoreResult<()> {
+    /// 阶段 1（历史快照切换）：持久化 swap_snapshot 意图（target_path 存 JSON：snapshot_name + backup_name）
+    pub fn begin_swap_snapshot(
+        &self,
+        profile_id: &str,
+        operation_id: &str,
+        journal_payload: &str,
+    ) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
         let conn = self.connect()?;
         conn.execute(
-            "UPDATE profiles SET trash_dir_name = NULL WHERE id = ?1 AND lifecycle = 'deleted'",
-            params![profile_id],
+            "INSERT INTO pending_operations (
+                operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+             ) VALUES (?1, ?2, 'swap_snapshot', 'swapping_snapshot', ?3, ?4, ?4, NULL)",
+            params![operation_id, profile_id, journal_payload, now],
         )?;
+        Ok(())
+    }
+
+    /// 彻底清理回收站目录后，将生命周期转为不可逆终态 `purged` 并清空 `trash_dir_name`，
+    /// 彻底杜绝回收站回退到旧目录扫描导致历史遗留副本复活（Bug 04）
+    pub fn mark_profile_purged(&self, profile_id: &str) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE profiles
+             SET lifecycle = 'purged', trash_dir_name = NULL, updated_at = ?1
+             WHERE id = ?2 AND lifecycle = 'deleted'",
+            params![now, profile_id],
+        )?;
+        Ok(())
+    }
+
+    /// 独立原子切换防误删保护锁状态（不覆盖名称、备注或账号标签，Bug 23）
+    pub fn set_profile_locked(&self, profile_id: &str, locked: bool) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.connect()?;
+        let changed = conn.execute(
+            "UPDATE profiles SET locked = ?1, updated_at = ?2 WHERE id = ?3 AND lifecycle NOT IN ('deleted','purged')",
+            params![if locked { 1 } else { 0 }, now, profile_id],
+        )?;
+        if changed != 1 {
+            return Err(CoreError::new(
+                ErrorCode::ProfileNotFound,
+                "环境不存在或已删除。",
+            ));
+        }
         Ok(())
     }
 

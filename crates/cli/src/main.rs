@@ -29,8 +29,17 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 列出全部活动环境及其真实运行状态
+    /// 列出全部活动环境及其真实运行状态（支持 --page / --limit / --search 分页过滤，防超 1 MiB 协议上限）
     List {
+        /// 可选页码（从 1 开始，配合 --limit 使用）
+        #[arg(long)]
+        page: Option<usize>,
+        /// 可选每页条数上限（1..=500）
+        #[arg(long)]
+        limit: Option<usize>,
+        /// 可选按环境名称、账号标签、备注或 UUID 子串过滤
+        #[arg(long)]
+        search: Option<String>,
         /// 显式输出 JSON（默认即为 JSON）
         #[arg(long, default_value_t = true)]
         json: bool,
@@ -65,6 +74,9 @@ enum Commands {
         /// 可选：切号时校验预期要关闭的运行中环境 UUID，避免误关新切换的环境
         #[arg(long)]
         expected_running_id: Option<String>,
+        /// 可选：切号时校验预期要关闭的运行代次 generation_id
+        #[arg(long)]
+        expected_running_generation_id: Option<String>,
         /// 可选：持有当前独占租约的 lease_id（供任务切号/操作使用）
         #[arg(long)]
         lease_id: Option<String>,
@@ -167,7 +179,24 @@ fn main() -> ExitCode {
     };
 
     let (method, params, custom_req_id) = match cli.command {
-        Commands::List { .. } => ("profile.list", json!({}), None),
+        Commands::List {
+            page,
+            limit,
+            search,
+            ..
+        } => {
+            let mut p = json!({});
+            if let Some(pg) = page {
+                p["page"] = json!(pg);
+            }
+            if let Some(lim) = limit {
+                p["limit"] = json!(lim);
+            }
+            if let Some(q) = search.filter(|s| !s.trim().is_empty()) {
+                p["search"] = json!(q);
+            }
+            ("profile.list", p, None)
+        }
         Commands::Resolve { name, .. } => ("profile.resolve", json!({ "name": name }), None),
         Commands::Status { id, .. } => ("profile.status", json!({ "id": id }), None),
         Commands::Open {
@@ -175,6 +204,7 @@ fn main() -> ExitCode {
             name,
             switch,
             expected_running_id,
+            expected_running_generation_id,
             lease_id,
             request_id,
             ..
@@ -182,6 +212,9 @@ fn main() -> ExitCode {
             let mut p = json!({ "switch": switch });
             if let Some(exp) = expected_running_id {
                 p["expected_running_id"] = json!(exp);
+            }
+            if let Some(exp_gen) = expected_running_generation_id {
+                p["expected_running_generation_id"] = json!(exp_gen);
             }
             if let Some(lid) = lease_id {
                 p["lease_id"] = json!(lid);

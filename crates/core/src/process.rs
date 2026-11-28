@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, BOOL, FILETIME, HANDLE, HLOCAL,
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HLOCAL,
     HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -391,12 +391,10 @@ pub fn split_windows_command_line(cmdline: &str) -> Vec<String> {
     result
 }
 
-/// 枚举全机所有 `brave.exe` 进程并读取其详细信息（跨会话安全核验）：
-/// - 对同会话进程正常读取命令行与归属目录；
-/// - 对跨会话或无法取得会话 ID 的 `brave.exe` 同样纳入枚举（若无权读取命令行则 `access_denied = true`），
-///   确保删除、备份、恢复及切号等破坏性操作绝不会因跨会话漏检而误判为已停止。
+/// 枚举全机所有 `brave.exe` 进程并读取其详细信息（跨会话安全核验 + 完整性校验）：
+/// - 正确区分“能读出命令行、确实未指向受控目录的普通日常 Brave”与“无权打开/无法读取命令行的未知进程”（Bug 18）；
+/// - 校验 `Process32FirstW`/`Process32NextW` 结束时 `GetLastError() == ERROR_NO_MORE_FILES`，防止返回截断的不完整进程列表（Bug 19）。
 pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProcessInfo>> {
-    let my_session = current_windows_session_id()?;
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|e| {
         CoreError::new(
             ErrorCode::InternalError,
@@ -410,22 +408,32 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
     };
 
     let mut list = Vec::new();
-    let mut has_next = unsafe { Process32FirstW(snap, &mut entry).is_ok() };
-    while has_next {
+    let first_res = unsafe { Process32FirstW(snap, &mut entry) };
+    if first_res.is_err() {
+        let last_err = unsafe { GetLastError() };
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+        if last_err == ERROR_NO_MORE_FILES {
+            return Ok(list);
+        }
+        return Err(CoreError::new(
+            ErrorCode::InternalError,
+            format!("枚举系统进程快照起始条目失败（Win32 错误码：{:?}）。", last_err),
+        ));
+    }
+
+    loop {
         let exe_name = wide_buf_to_string(&entry.szExeFile);
         if exe_name.eq_ignore_ascii_case("brave.exe") {
             let pid = entry.th32ProcessID;
             let mut proc_sid = 0u32;
             let sid_ok = unsafe { ProcessIdToSessionId(pid, &mut proc_sid) } != 0;
             if sid_ok {
-                let mut info = inspect_brave_process(pid, proc_sid);
-                // 若位于其他 Windows 会话且无法读出归属目录，强制按未知权限保守拦截
-                if proc_sid != my_session && info.user_data_dir.is_none() {
-                    info.access_denied = true;
-                }
-                list.push(info);
+                // inspect_brave_process 在无权打开进程或无法读取命令行时会自动置 access_denied = true；
+                // 若能完整读出命令行且确实不含受控 --user-data-dir（普通日常 Brave），不误标 access_denied。
+                list.push(inspect_brave_process(pid, proc_sid));
             } else {
-                // 无法解析会话 ID 的 brave.exe 同样不能静默忽略，保守标记为不可核验
                 list.push(BraveProcessInfo {
                     pid,
                     creation_filetime: None,
@@ -439,12 +447,21 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
                 });
             }
         }
-        has_next = unsafe { Process32NextW(snap, &mut entry).is_ok() };
+        if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+            let last_err = unsafe { GetLastError() };
+            unsafe {
+                let _ = CloseHandle(snap);
+            }
+            if last_err != ERROR_NO_MORE_FILES {
+                return Err(CoreError::new(
+                    ErrorCode::InternalError,
+                    format!("枚举系统进程快照异常中断（Win32 错误码：{:?}），拒绝使用不完整的进程列表。", last_err),
+                ));
+            }
+            break;
+        }
     }
 
-    unsafe {
-        let _ = CloseHandle(snap);
-    }
     Ok(list)
 }
 

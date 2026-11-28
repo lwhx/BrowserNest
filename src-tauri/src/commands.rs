@@ -2,10 +2,11 @@
 
 use browsernest_core::brave::detect_brave;
 use browsernest_core::ipc::start_pipe_server;
-use browsernest_core::logging::{init_file_logging, WorkerGuard};
+use browsernest_core::logging::WorkerGuard;
 use browsernest_core::storage::{
-    commit_storage_locator, list_eligible_volumes, normalize_path_for_compare,
-    prepare_data_root_without_saving, resolve_and_prepare_app_data_dir, EligibleVolume,
+    canonical_path_for_compare, check_no_reparse_points_in_ancestors, commit_storage_locator,
+    list_eligible_volumes, prepare_data_root_without_saving, resolve_and_prepare_app_data_dir,
+    EligibleVolume,
 };
 use browsernest_core::system::{
     get_auto_start_enabled, get_cli_path_status, set_cli_in_user_path,
@@ -30,6 +31,8 @@ pub struct AppState {
     pub webview2_dir: Arc<RwLock<PathBuf>>,
     pub init_error: Arc<RwLock<Option<String>>>,
     pub minimize_to_tray: Arc<AtomicBool>,
+    /// 保持 tracing_appender 非阻塞日志线程存活直至进程退出（不再在切换目录时覆盖替换）
+    #[allow(dead_code)]
     pub log_guard: Arc<Mutex<Option<WorkerGuard>>>,
 }
 
@@ -142,6 +145,7 @@ pub async fn open_profile(
     id: String,
     switch_if_busy: Option<bool>,
     expected_running_id: Option<String>,
+    expected_running_generation_id: Option<String>,
 ) -> CmdResult<OpenResult> {
     let core = state.require_core()?;
     let switch = switch_if_busy.unwrap_or(false);
@@ -150,10 +154,25 @@ pub async fn open_profile(
             &id,
             switch,
             expected_running_id.as_deref(),
+            expected_running_generation_id.as_deref(),
             None,
             "gui",
         )
         .map_err(|e| e.to_payload())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_profile_locked(
+    state: State<'_, AppState>,
+    id: String,
+    locked: bool,
+) -> CmdResult<bool> {
+    let core = state.require_core()?;
+    run_blocking(move || {
+        core.set_profile_locked(&id, locked)
+            .map_err(|e| e.to_payload())
     })
     .await
 }
@@ -436,6 +455,7 @@ pub fn get_storage_info(state: State<'_, AppState>) -> CmdResult<StorageInfo> {
             .unwrap_or_default();
         Ok(StorageInfo {
             configured: false,
+            storage_online: false,
             app_data_dir,
             data_root: None,
             trash_dir: None,
@@ -502,20 +522,15 @@ pub fn configure_data_root(
         }
     }
     // 两阶段提交存储配置：先校验准备并初始化新 CoreManager，全部成功后再原子落盘 storage-config.json，
-    // 防止新核心启动失败却已覆盖磁盘配置导致内存与磁盘分裂。
+    // 防止新核心启动失败却已覆盖磁盘配置导致内存与磁盘分裂；
+    // 日志目录已固定在 `<exe目录>\data\logs`，不重复调用 init_file_logging 避免替换并停掉原日志线程（Bug 15）。
     let verified =
         prepare_data_root_without_saving(&chosen_path, true).map_err(|e| e.to_payload())?;
     let verified_for_commit = verified.clone();
     let new_wv2 = verified.webview2_dir();
-    let logs_dir = verified.logs_dir();
     let new_core = Arc::new(CoreManager::new(verified).map_err(|e| e.to_payload())?);
     commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
 
-    if let Some(guard) = init_file_logging(&logs_dir) {
-        if let Ok(mut lg) = state.log_guard.lock() {
-            *lg = Some(guard);
-        }
-    }
     let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
     state
         .minimize_to_tray
@@ -628,19 +643,37 @@ pub fn toggle_cli_user_path(enable: bool) -> CmdResult<CliPathStatus> {
     set_cli_in_user_path(enable).map_err(|e| e.to_payload())
 }
 
-/// 仅允许在资源管理器中打开本体 `data` 目录或受控 Brave 用户数据根目录及其子目录
+/// 仅允许在资源管理器中打开本体 `data` 目录或受控 Brave 用户数据根目录及其子目录（防 `..` 穿越与符号链接绕过，Bug 10）
 #[tauri::command]
 pub fn open_allowed_folder(state: State<'_, AppState>, target: String) -> CmdResult<()> {
-    let target_path = Path::new(&target);
-    let norm_target = normalize_path_for_compare(target_path);
+    let trimmed = target.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(ErrorPayload::new(
+            ErrorCode::UnsafePath,
+            "目标目录路径非法。",
+        ));
+    }
+    let target_path = Path::new(trimmed);
+    if !target_path.is_absolute()
+        || target_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+    {
+        return Err(ErrorPayload::new(
+            ErrorCode::UnsafePath,
+            "目标路径禁止包含相对跳转（. 或 ..），已拒绝打开。",
+        ));
+    }
+    check_no_reparse_points_in_ancestors(target_path).map_err(|e| e.to_payload())?;
 
+    let norm_target = canonical_path_for_compare(target_path);
     let app_data = resolve_and_prepare_app_data_dir().map_err(|e| e.to_payload())?;
-    let norm_app = normalize_path_for_compare(&app_data);
+    let norm_app = canonical_path_for_compare(&app_data);
     let in_app_data =
         norm_target == norm_app || norm_target.starts_with(&format!("{norm_app}\\"));
 
     let in_browser_root = if let Ok(core) = state.require_core() {
-        let norm_root = normalize_path_for_compare(&core.storage().data_root);
+        let norm_root = canonical_path_for_compare(&core.storage().data_root);
         norm_target == norm_root || norm_target.starts_with(&format!("{norm_root}\\"))
     } else {
         false
@@ -654,7 +687,25 @@ pub fn open_allowed_folder(state: State<'_, AppState>, target: String) -> CmdRes
     }
 
     if !target_path.exists() {
-        let _ = std::fs::create_dir_all(target_path);
+        std::fs::create_dir_all(target_path).map_err(|e| {
+            ErrorPayload::new(ErrorCode::StorageError, format!("创建目标目录失败：{e}"))
+        })?;
+        check_no_reparse_points_in_ancestors(target_path).map_err(|e| e.to_payload())?;
+        // 目录创建后再次基于真实规范路径复核归属，杜绝 TOCTOU 越界
+        let recheck = canonical_path_for_compare(target_path);
+        let still_in_app = recheck == norm_app || recheck.starts_with(&format!("{norm_app}\\"));
+        let still_in_root = if let Ok(core) = state.require_core() {
+            let norm_root = canonical_path_for_compare(&core.storage().data_root);
+            recheck == norm_root || recheck.starts_with(&format!("{norm_root}\\"))
+        } else {
+            false
+        };
+        if !still_in_app && !still_in_root {
+            return Err(ErrorPayload::new(
+                ErrorCode::UnsafePath,
+                "创建目录后真实路径超出受控白名单，已拒绝打开。",
+            ));
+        }
     }
     if !target_path.is_dir() {
         return Err(ErrorPayload::new(

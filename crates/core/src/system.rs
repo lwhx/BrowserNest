@@ -10,7 +10,7 @@ use uuid::Uuid;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, LPARAM, WPARAM};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -485,9 +485,16 @@ pub fn set_auto_start_enabled(enable: bool) -> CoreResult<bool> {
         }
         Ok(true)
     } else {
-        let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
+        let del_res = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
         unsafe {
             let _ = RegCloseKey(hkey);
+        }
+        // Bug 16：仅允许删除成功或键本就不存在，其他注册表权限/写入错误必须真实上报
+        if del_res != ERROR_SUCCESS && del_res != ERROR_FILE_NOT_FOUND {
+            return Err(CoreError::new(
+                ErrorCode::StorageError,
+                format!("关闭开机自启动失败（注册表错误码：{}）。", del_res.0),
+            ));
         }
         Ok(false)
     }
@@ -509,6 +516,18 @@ const REGENERABLE_CACHE_REL_DIRS: &[&str] = &[
 
 /// 仅清理可再生的 Brave 垃圾缓存（保留全部登录态、Cookie 与扩展），返回 `(释放字节数, 清理目录数)`
 pub fn clear_brave_regenerable_cache(user_data_dir: &Path) -> CoreResult<(u64, usize)> {
+    // Bug 14：目标 user-data 目录不存在时必须报错，避免误报“清理成功”
+    if !to_extended_path(user_data_dir).is_dir() {
+        return Err(CoreError::new(
+            ErrorCode::StorageUnavailable,
+            format!(
+                "目标浏览器数据目录不存在，无法清理缓存：{}",
+                user_data_dir.display()
+            ),
+        ));
+    }
+    check_no_reparse_points_in_ancestors(user_data_dir)?;
+
     let mut freed_bytes = 0u64;
     let mut removed_dirs = 0usize;
 
@@ -553,6 +572,89 @@ struct BackupManifest {
     version: u32,
     profile_id: String,
     file_count: usize,
+    /// v2 新增：关键配置文件（如 `default/preferences`、`local state`）的 SHA-256 摘要，保障恢复完整性（Bug 04）
+    #[serde(default)]
+    key_sha256: std::collections::BTreeMap<String, String>,
+}
+
+/// 纯标准库实现标准 FIPS 180-4 SHA-256，返回 64 位小写十六进制摘要（零外部依赖）
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+fn is_key_backup_integrity_file(norm_lower_rel: &str) -> bool {
+    matches!(
+        norm_lower_rel,
+        "default/preferences" | "local state" | "default/secure preferences"
+    )
 }
 
 fn require_regular_tree_entry(path: &Path) -> CoreResult<std::fs::Metadata> {
@@ -582,6 +684,7 @@ pub fn backup_user_data_to_zip(
         let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated).unix_permissions(0o600).large_file(true);
         let mut count = 0usize;
         let mut total_bytes = 0u64;
+        let mut key_sha256 = std::collections::BTreeMap::new();
         let free_space = get_free_space_bytes(parent)?;
         let mut stack = vec![(user_data_dir.to_path_buf(), String::new())];
         while let Some((dir, prefix)) = stack.pop() {
@@ -610,11 +713,28 @@ pub fn backup_user_data_to_zip(
                     if total_bytes.saturating_add(64 * 1024 * 1024) > free_space {
                         return Err(CoreError::new(ErrorCode::InsufficientSpace, "备份目标磁盘剩余空间不足，已中止备份。"));
                     }
-                    let mut src = fs::File::open(to_extended_path(&path))?;
-                    zip.start_file(&rel, options).map_err(|e| CoreError::new(ErrorCode::StorageError, format!("ZIP 条目写入失败：{e}")))?;
-                    let copied = std::io::copy(&mut src, &mut zip)?;
-                    if copied != meta.len() {
-                        return Err(CoreError::new(ErrorCode::StorageError, "备份过程中源文件大小变化。"));
+                    let norm_lower = rel.replace('\\', "/").to_ascii_lowercase();
+                    if is_key_backup_integrity_file(&norm_lower) {
+                        let bytes = fs::read(to_extended_path(&path))?;
+                        if bytes.len() as u64 != meta.len() {
+                            return Err(CoreError::new(ErrorCode::StorageError, "备份过程中关键配置文件大小变化。"));
+                        }
+                        if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+                            return Err(CoreError::new(
+                                ErrorCode::StorageError,
+                                format!("源环境关键配置文件 {rel} JSON 损坏，已中止创建无效备份。"),
+                            ));
+                        }
+                        key_sha256.insert(norm_lower, sha256_hex(&bytes));
+                        zip.start_file(&rel, options).map_err(|e| CoreError::new(ErrorCode::StorageError, format!("ZIP 条目写入失败：{e}")))?;
+                        zip.write_all(&bytes)?;
+                    } else {
+                        let mut src = fs::File::open(to_extended_path(&path))?;
+                        zip.start_file(&rel, options).map_err(|e| CoreError::new(ErrorCode::StorageError, format!("ZIP 条目写入失败：{e}")))?;
+                        let copied = std::io::copy(&mut src, &mut zip)?;
+                        if copied != meta.len() {
+                            return Err(CoreError::new(ErrorCode::StorageError, "备份过程中源文件大小变化。"));
+                        }
                     }
                     count += 1;
                 } else {
@@ -625,7 +745,12 @@ pub fn backup_user_data_to_zip(
         if count == 0 {
             return Err(CoreError::new(ErrorCode::StorageError, "拒绝空备份。"));
         }
-        let manifest = BackupManifest { version: 1, profile_id: profile_id.to_owned(), file_count: count };
+        let manifest = BackupManifest {
+            version: 2,
+            profile_id: profile_id.to_owned(),
+            file_count: count,
+            key_sha256,
+        };
         zip.start_file(BACKUP_MANIFEST, options).map_err(|e| CoreError::new(ErrorCode::StorageError, e.to_string()))?;
         zip.write_all(serde_json::to_string(&manifest)?.as_bytes())?;
         let finished = zip.finish().map_err(|e| CoreError::new(ErrorCode::StorageError, format!("ZIP 完成失败：{e}")))?;
@@ -708,9 +833,23 @@ pub fn restore_user_data_from_zip_with_options(
     profile_id: &str,
     allow_legacy_without_manifest: bool,
 ) -> CoreResult<usize> {
-    check_no_reparse_points_in_ancestors(user_data_dir)?;
-    if !user_data_dir.is_dir() {
-        return Err(CoreError::new(ErrorCode::StorageUnavailable, "目标数据目录缺失；请先处理未完成恢复或重新定位数据。"));
+    let parent = user_data_dir.parent().ok_or_else(|| {
+        CoreError::new(ErrorCode::UnsafePath, "无法解析环境目录父路径。")
+    })?;
+    check_no_reparse_points_in_ancestors(parent)?;
+    // 支持原 user-data 意外丢失时直接从冷备份 ZIP 重建修复（Bug 12），但若父目录存在残留中断恢复目录则先尝试/要求处理
+    fs::create_dir_all(to_extended_path(parent))?;
+    if user_data_dir.exists() {
+        check_no_reparse_points_in_ancestors(user_data_dir)?;
+        if !user_data_dir.is_dir() {
+            return Err(CoreError::new(
+                ErrorCode::UnsafePath,
+                "目标 user-data 路径不是有效目录，拒绝覆盖。",
+            ));
+        }
+    } else {
+        // 若原目录缺失且存在唯一中断恢复快照，拒绝盲覆盖；若确实干净丢失，允许从 ZIP 重建
+        recover_interrupted_restore(user_data_dir)?;
     }
     if !zip_path.exists() || !zip_path.is_file() {
         return Err(CoreError::new(
@@ -749,8 +888,8 @@ pub fn restore_user_data_from_zip_with_options(
         }
     };
     if let Some(ref manifest) = manifest_opt {
-        if manifest.version != 1 || manifest.profile_id != profile_id {
-            return Err(CoreError::new(ErrorCode::InvalidArgument, "备份 UUID 与当前环境不一致，已拒绝覆盖。"));
+        if !matches!(manifest.version, 1 | 2) || manifest.profile_id != profile_id {
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "备份 UUID 或清单版本与当前环境不一致，已拒绝覆盖。"));
         }
         if archive.len() > MAX_RESTORE_FILES || archive.len() != manifest.file_count + 1 {
             return Err(CoreError::new(ErrorCode::InvalidArgument, "备份文件数量不合法。"));
@@ -782,14 +921,11 @@ pub fn restore_user_data_from_zip_with_options(
     if !has_prefs || total > MAX_RESTORE_BYTES {
         return Err(CoreError::new(ErrorCode::InvalidArgument, "备份缺少 Preferences 或解压大小超限。"));
     }
-    if get_free_space_bytes(user_data_dir)? < total.saturating_add(64 * 1024 * 1024) {
+    if get_free_space_bytes(parent)? < total.saturating_add(64 * 1024 * 1024) {
         return Err(CoreError::new(ErrorCode::InsufficientSpace, "剩余磁盘空间不足以安全恢复。"));
     }
 
     // 2. 解压至同卷同级暂存目录
-    let parent = user_data_dir.parent().ok_or_else(|| {
-        CoreError::new(ErrorCode::UnsafePath, "无法解析环境目录父路径。")
-    })?;
     let txid = Uuid::new_v4();
     let staging_dir = parent.join(format!(".restore-staging-{txid}"));
     let rollback_dir = parent.join(format!(".user-data-rollback-{txid}"));
@@ -828,6 +964,56 @@ pub fn restore_user_data_from_zip_with_options(
     })();
 
     if let Err(e) = extract_res {
+        let _ = fs::remove_dir_all(&ext_staging);
+        return Err(e);
+    }
+
+    // Bug 04：内容完整性二次校验（校验 Default/Preferences、Local State 合法 JSON，并核对 v2 清单 SHA-256 哈希）
+    let integrity_res = (|| -> CoreResult<()> {
+        let prefs_bytes = fs::read(to_extended_path(&staging_dir.join("Default").join("Preferences")))?;
+        if serde_json::from_slice::<serde_json::Value>(&prefs_bytes).is_err() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                "备份中的 Default/Preferences 不是合法 JSON，已拒绝恢复以防损坏原环境。",
+            ));
+        }
+        let local_state_path = staging_dir.join("Local State");
+        if to_extended_path(&local_state_path).is_file() {
+            let ls_bytes = fs::read(to_extended_path(&local_state_path))?;
+            if serde_json::from_slice::<serde_json::Value>(&ls_bytes).is_err() {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidArgument,
+                    "备份中的 Local State 不是合法 JSON，已拒绝恢复。",
+                ));
+            }
+        }
+        if let Some(ref manifest) = manifest_opt {
+            for (rel_key, expected_hash) in &manifest.key_sha256 {
+                let target_rel = match rel_key.as_str() {
+                    "default/preferences" => staging_dir.join("Default").join("Preferences"),
+                    "local state" => staging_dir.join("Local State"),
+                    "default/secure preferences" => staging_dir.join("Default").join("Secure Preferences"),
+                    _ => staging_dir.join(rel_key),
+                };
+                if !to_extended_path(&target_rel).is_file() {
+                    return Err(CoreError::new(
+                        ErrorCode::StorageError,
+                        format!("备份缺失清单登记的关键文件 {rel_key}，完整性校验失败。"),
+                    ));
+                }
+                let actual_bytes = fs::read(to_extended_path(&target_rel))?;
+                let actual_hash = sha256_hex(&actual_bytes);
+                if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+                    return Err(CoreError::new(
+                        ErrorCode::StorageError,
+                        format!("备份关键文件 {rel_key} SHA-256 校验不匹配，疑似损坏或被篡改，已拒绝恢复。"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = integrity_res {
         let _ = fs::remove_dir_all(&ext_staging);
         return Err(e);
     }
@@ -914,12 +1100,26 @@ pub fn list_rollback_snapshots(profile_dir: &Path) -> CoreResult<Vec<(String, Pa
     Ok(out)
 }
 
-/// 将指定恢复前快照重新切换回当前环境的 `user-data`（原当前数据保留为新的保底快照，失败自动回滚）
+/// 将指定恢复前快照重新切换回当前环境的 `user-data`（支持外部持久化事务回调 + 严格核验回滚结果，Bug 03 & 16）
 pub fn swap_rollback_snapshot_into_user_data(
     profile_dir: &Path,
     user_data_dir: &Path,
     snapshot_name: &str,
 ) -> CoreResult<()> {
+    let backup_name = format!(".user-data-rollback-{}", Uuid::new_v4());
+    swap_rollback_snapshot_with_journal(profile_dir, user_data_dir, snapshot_name, &backup_name, |_| Ok(()))
+}
+
+pub fn swap_rollback_snapshot_with_journal<F>(
+    profile_dir: &Path,
+    user_data_dir: &Path,
+    snapshot_name: &str,
+    backup_current_name: &str,
+    mut on_phase: F,
+) -> CoreResult<()>
+where
+    F: FnMut(&str) -> CoreResult<()>,
+{
     let snap_dir = resolve_validated_rollback_snapshot(profile_dir, snapshot_name)?;
     check_no_reparse_points_in_ancestors(user_data_dir)?;
     if !snap_dir.join("Default").join("Preferences").is_file() {
@@ -931,7 +1131,7 @@ pub fn swap_rollback_snapshot_into_user_data(
 
     let ext_user = to_extended_path(user_data_dir);
     let ext_snap = to_extended_path(&snap_dir);
-    let backup_current = profile_dir.join(format!(".user-data-rollback-{}", Uuid::new_v4()));
+    let backup_current = profile_dir.join(backup_current_name);
     let ext_backup = to_extended_path(&backup_current);
     let had_current = ext_user.exists();
 
@@ -939,16 +1139,26 @@ pub fn swap_rollback_snapshot_into_user_data(
         fs::rename(&ext_user, &ext_backup).map_err(|e| {
             CoreError::new(ErrorCode::ProfileBusy, format!("无法移动当前数据目录：{e}"))
         })?;
+        on_phase("snapshot_moved_old")?;
     }
     if let Err(e) = fs::rename(&ext_snap, &ext_user) {
         if had_current {
-            let _ = fs::rename(&ext_backup, &ext_user);
+            if let Err(rollback_err) = fs::rename(&ext_backup, &ext_user) {
+                return Err(CoreError::new(
+                    ErrorCode::StorageError,
+                    format!(
+                        "切换到历史快照失败（{e}），且自动回滚原目录也失败（{rollback_err}）！原数据保留在 {}，请勿启动该环境并人工核验。",
+                        backup_current.display()
+                    ),
+                ));
+            }
         }
         return Err(CoreError::new(
             ErrorCode::StorageError,
-            format!("切换到历史快照失败，已回滚原数据：{e}"),
+            format!("切换到历史快照失败，已核验原数据目录恢复完好：{e}"),
         ));
     }
+    on_phase("snapshot_swapped")?;
     Ok(())
 }
 
@@ -1028,6 +1238,58 @@ mod tests {
         let snaps_after = list_rollback_snapshots(&base).unwrap();
         let freed = purge_rollback_snapshot(&base, &snaps_after[0].0).unwrap();
         assert!(freed > 0);
+
+        // 4. Bug 04：SHA-256 标准 NIST 测试向量 & 篡改校验拒绝 + 损坏 JSON 拒绝
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let tampered_zip = base.join("tampered-v2.zip");
+        {
+            let f = fs::File::create(&tampered_zip).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("Default/Preferences", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"{\"profile\":{\"name\":\"tampered\"}}").unwrap();
+            z.start_file(BACKUP_MANIFEST, SimpleFileOptions::default())
+                .unwrap();
+            // 故意写入错误的 SHA-256
+            z.write_all(
+                br#"{"version":2,"profile_id":"profile-a","file_count":1,"key_sha256":{"default/preferences":"0000000000000000000000000000000000000000000000000000000000000000"}}"#,
+            )
+            .unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(
+            restore_user_data_from_zip(&tampered_zip, &user_data, "profile-a")
+                .unwrap_err()
+                .code,
+            ErrorCode::StorageError
+        );
+
+        let broken_json_zip = base.join("broken-json.zip");
+        {
+            let f = fs::File::create(&broken_json_zip).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("Default/Preferences", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"{not-valid-json").unwrap();
+            z.finish().unwrap();
+        }
+        assert_eq!(
+            restore_user_data_from_zip_with_options(&broken_json_zip, &user_data, "profile-a", true)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 5. Bug 14：不存在的目录清理缓存必须返回 StorageUnavailable
+        assert_eq!(
+            clear_brave_regenerable_cache(&base.join("non-existent-ud"))
+                .unwrap_err()
+                .code,
+            ErrorCode::StorageUnavailable
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

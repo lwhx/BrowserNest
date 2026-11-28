@@ -60,10 +60,10 @@ const snapshotsList = ref<RollbackSnapshot[]>([]);
 const loadingSnapshots = ref(false);
 const busySnapshotName = ref<string | null>(null);
 
-// 单开切号确认弹窗
+// 单开切号确认弹窗（同时记录运行环境 ID 与会话运行代次，Bug 11）
 const showSwitchModal = ref(false);
 const switchTarget = ref<ProfileDetail | null>(null);
-const blockingProfile = ref<{ id: string; name: string } | null>(null);
+const blockingProfile = ref<{ id: string; name: string; generationId: string | null } | null>(null);
 const switching = ref(false);
 
 const quickTags = [
@@ -94,10 +94,13 @@ const filteredProfiles = computed(() => {
 let pollTimer: number | null = null;
 let pollInFlight = false;
 let fetchSeq = 0;
+let manualLoadingCount = 0;
+let snapshotsReqSeq = 0;
 
 /**
  * 拉取环境列表：
  * - 使用递增序号 `fetchSeq` 防止手动刷新与定时轮询乱序覆盖；
+ * - 使用独立 `manualLoadingCount` 计数管理按钮转圈状态，防止手动刷新与静默刷新交错卡死（Bug 21）；
  * - 操作完成后传 `forceAfterAction = true` 绕过 `busyId` 拦截，立即刷新界面状态。
  */
 async function fetchProfiles(silent = false, forceAfterAction = false) {
@@ -106,7 +109,10 @@ async function fetchProfiles(silent = false, forceAfterAction = false) {
   }
   const seq = ++fetchSeq;
   pollInFlight = true;
-  if (!silent) loading.value = true;
+  if (!silent) {
+    manualLoadingCount += 1;
+    loading.value = true;
+  }
   try {
     // 4 秒静默轮询走 60 秒磁盘体积缓存；手动点「刷新状态」强制重算磁盘体积
     const list = await api.listProfiles(!silent);
@@ -120,7 +126,12 @@ async function fetchProfiles(silent = false, forceAfterAction = false) {
   } finally {
     if (seq === fetchSeq) {
       pollInFlight = false;
-      if (!silent) loading.value = false;
+    }
+    if (!silent) {
+      manualLoadingCount = Math.max(0, manualLoadingCount - 1);
+      if (manualLoadingCount === 0) {
+        loading.value = false;
+      }
     }
   }
 }
@@ -314,9 +325,12 @@ async function handleOpen(p: ProfileDetail) {
     if (parsed.code === "ANOTHER_PROFILE_RUNNING" && parsed.details) {
       const runningId = String(parsed.details.running_id || "");
       const runningName = String(parsed.details.running_name || "另一环境");
+      const runningGen = parsed.details.running_generation_id
+        ? String(parsed.details.running_generation_id)
+        : null;
       if (runningId) {
         switchTarget.value = p;
-        blockingProfile.value = { id: runningId, name: runningName };
+        blockingProfile.value = { id: runningId, name: runningName, generationId: runningGen };
         showSwitchModal.value = true;
         return;
       }
@@ -334,19 +348,23 @@ async function handleConfirmSwitch() {
     const res = await api.openProfile(
       switchTarget.value.id,
       true,
-      blockingProfile.value?.id || null
+      blockingProfile.value?.id || null,
+      blockingProfile.value?.generationId || null
     );
     message.success(`已优雅切换至「${res.name}」（CDP: ${res.cdp_url}）`);
     showSwitchModal.value = false;
     await fetchProfiles(true, true);
   } catch (err) {
     const parsed = parseError(err);
-    // 若确认期间后台已切到另一环境，刷新弹窗对象并要求用户重新确认，防止误关新环境
+    // 若确认期间后台已切到另一环境或运行代次变化，刷新弹窗对象并要求用户重新确认，防止误关新环境
     if (parsed.code === "ANOTHER_PROFILE_RUNNING" && parsed.details) {
       const runningId = String(parsed.details.running_id || "");
       const runningName = String(parsed.details.running_name || "另一环境");
+      const runningGen = parsed.details.running_generation_id
+        ? String(parsed.details.running_generation_id)
+        : null;
       if (runningId) {
-        blockingProfile.value = { id: runningId, name: runningName };
+        blockingProfile.value = { id: runningId, name: runningName, generationId: runningGen };
         message.warning(parsed.message);
         await fetchProfiles(true, true);
         return;
@@ -447,14 +465,8 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
 
   if (key === "lock") {
     try {
-      await api.updateProfile({
-        id: p.id,
-        name: p.name,
-        accounts: p.accounts || [],
-        notes: p.notes,
-        themeColor: p.theme_color,
-        locked: !p.locked,
-      });
+      // Bug 23：使用独立原子保护锁接口，绝不用旧表单缓存覆盖并发修改的名称/备注/标签
+      await api.setProfileLocked(p.id, !p.locked);
       message.success(!p.locked ? "已开启防误删保护锁" : "已解除保护锁");
       await fetchProfiles(true, true);
     } catch (err) {
@@ -470,16 +482,26 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
 }
 
 async function openSnapshotsDialog(p: ProfileDetail) {
+  const reqSeq = ++snapshotsReqSeq;
   snapshotsTarget.value = p;
+  snapshotsList.value = [];
   showSnapshotsModal.value = true;
   loadingSnapshots.value = true;
   try {
-    snapshotsList.value = await api.listRollbackSnapshots(p.id);
+    const list = await api.listRollbackSnapshots(p.id);
+    // Bug 22：核验请求序号与当前目标环境 ID，快速切换弹窗时绝不串显示上一环境快照
+    if (reqSeq === snapshotsReqSeq && snapshotsTarget.value?.id === p.id) {
+      snapshotsList.value = list;
+    }
   } catch (err) {
-    snapshotsList.value = [];
-    message.error(parseError(err).message);
+    if (reqSeq === snapshotsReqSeq && snapshotsTarget.value?.id === p.id) {
+      snapshotsList.value = [];
+      message.error(parseError(err).message);
+    }
   } finally {
-    loadingSnapshots.value = false;
+    if (reqSeq === snapshotsReqSeq) {
+      loadingSnapshots.value = false;
+    }
   }
 }
 

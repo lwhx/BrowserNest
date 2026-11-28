@@ -5,6 +5,8 @@ pub mod cdp;
 pub mod db;
 pub mod error;
 pub mod ipc;
+pub mod ipc_registry;
+pub mod lease;
 pub mod logging;
 pub mod manager;
 pub mod process;

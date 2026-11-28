@@ -13,6 +13,7 @@ export type ProfileLifecycle =
   | "active"
   | "deleting"
   | "deleted"
+  | "purged"
   | "error";
 
 export interface ProfileDetail {
@@ -34,6 +35,7 @@ export interface ProfileDetail {
   cdp_port: number | null;
   cdp_url: string | null;
   ws_endpoint: string | null;
+  generation_id?: string | null;
   last_error: string | null;
 }
 
@@ -49,6 +51,7 @@ export interface OpenResult {
   cdp_port: number;
   cdp_url: string;
   ws_endpoint: string;
+  generation_id?: string | null;
 }
 
 export interface CloseResult {
@@ -154,6 +157,7 @@ export interface BraveInstallation {
 
 export interface StorageInfo {
   configured: boolean;
+  storage_online?: boolean;
   app_data_dir: string;
   data_root: string | null;
   trash_dir: string | null;
@@ -235,11 +239,17 @@ export const api = {
       themeColor: payload.themeColor || null,
       locked: payload.locked,
     }),
-  openProfile: (id: string, switchIfBusy = false, expectedRunningId?: string | null) =>
+  openProfile: (
+    id: string,
+    switchIfBusy = false,
+    expectedRunningId?: string | null,
+    expectedRunningGenerationId?: string | null
+  ) =>
     invoke<OpenResult>("open_profile", {
       id,
       switchIfBusy,
       expectedRunningId: expectedRunningId || null,
+      expectedRunningGenerationId: expectedRunningGenerationId || null,
     }),
   closeProfile: (id: string) => invoke<CloseResult>("close_profile", { id }),
   deleteProfile: (id: string, confirmed: boolean) =>
@@ -248,6 +258,8 @@ export const api = {
     invoke("resolve_error_profile", { id, action, confirmed }),
   setProfilePinned: (id: string, pinned: boolean) =>
     invoke<boolean>("set_profile_pinned", { id, pinned }),
+  setProfileLocked: (id: string, locked: boolean) =>
+    invoke<boolean>("set_profile_locked", { id, locked }),
   clearProfileCache: (id: string) => invoke<CacheCleanResult>("clear_profile_cache", { id }),
   backupProfile: (id: string) => invoke<BackupResult>("backup_profile", { id }),
   pickAndRestoreBackup: (id: string, allowLegacyWithoutManifest = false) =>

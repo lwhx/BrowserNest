@@ -371,12 +371,25 @@ pub fn update_stopped_profile_preferences(
         }
     }
 
-    // 先写入同目录临时文件再 rename 原子替换，防止中途断电截断损坏 Brave 首选项
+    // 先写入同目录临时文件并刷盘，再 rename 原子替换；失败时明确向上报错而不静默吞错
     let tmp_path = to_extended_path(&user_data_dir.join("Default").join("Preferences.tmp"));
-    if fs::write(&tmp_path, serde_json::to_string(&root)?).is_ok()
-        && fs::rename(&tmp_path, &prefs_path).is_err()
-    {
+    let serialized = serde_json::to_string(&root)?;
+    let write_res = (|| -> CoreResult<()> {
+        fs::write(&tmp_path, serialized)?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)?
+            .sync_all()?;
+        fs::rename(&tmp_path, &prefs_path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            format!("写入 Brave Preferences 失败（配置未生效）：{}", e.message),
+        ));
     }
     Ok(())
 }
@@ -390,14 +403,8 @@ pub fn sync_profile_downloads_directory(
     if !prefs_path.exists() {
         return Ok(());
     }
-    let raw = match fs::read_to_string(&prefs_path) {
-        Ok(s) => s,
-        Err(_) => return Ok(()),
-    };
-    let mut root: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return Ok(()),
-    };
+    let raw = fs::read_to_string(&prefs_path)?;
+    let mut root: Value = serde_json::from_str(&raw)?;
 
     let dl_str = downloads_dir.to_string_lossy().to_string();
     let mut changed = false;
@@ -423,10 +430,23 @@ pub fn sync_profile_downloads_directory(
     }
 
     let tmp_path = to_extended_path(&user_data_dir.join("Default").join("Preferences.dl.tmp"));
-    if fs::write(&tmp_path, serde_json::to_string(&root)?).is_ok()
-        && fs::rename(&tmp_path, &prefs_path).is_err()
-    {
+    let serialized = serde_json::to_string(&root)?;
+    let write_res = (|| -> CoreResult<()> {
+        fs::write(&tmp_path, serialized)?;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)?
+            .sync_all()?;
+        fs::rename(&tmp_path, &prefs_path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            format!("同步 Brave 默认下载目录失败：{}", e.message),
+        ));
     }
     Ok(())
 }

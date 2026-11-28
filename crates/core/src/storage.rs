@@ -127,6 +127,23 @@ impl VerifiedStorage {
     pub fn profile_trash_dir(&self, uuid: &str) -> PathBuf {
         self.trash_dir().join(uuid)
     }
+
+    /// 运行期实时复核存储根目录是否仍在线且卷身份/标识一致（Bug 01 & 12）
+    pub fn verify_online(&self) -> CoreResult<()> {
+        let _ = verify_locator(&self.app_data_dir, &self.locator)?;
+        Ok(())
+    }
+}
+
+/// 计算路径规范表示的确定性 64-bit FNV-1a 十六进制摘要（用于隔离多套便携安装实例的 Named Pipe 与互斥锁，Bug 02）
+pub fn instance_path_fingerprint(path: &Path) -> String {
+    let norm = canonical_path_for_compare(path);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in norm.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// 解析并初始化本体程序所在目录下的 `data` 目录（`<exe目录>\data`），同时验证可写性
@@ -558,8 +575,18 @@ pub fn prepare_data_root_without_saving(
     let app_data_dir = resolve_and_prepare_app_data_dir()?;
     let (root_path, vol) = validate_candidate_data_root(raw_input, allow_existing_marker)?;
 
-    // Existing application data must never be associated with an unrelated root.
-    let existing = read_storage_locator_from_file(&app_data_dir)?;
+    // 防止已有环境被误绑定到无关目录；若 storage-config.json 内容损坏，允许回退依靠数据库中的
+    // storage_installation_id 与目标目录 .browsernest-root.json 合法重建配置，打破无法修复死循环（Bug 11）。
+    let existing = match read_storage_locator_from_file(&app_data_dir) {
+        Ok(loc) => loc,
+        Err(e) => {
+            tracing::warn!(
+                "检测到 storage-config.json 损坏（{}），将依据数据库与目标根标识重新校验并重建配置。",
+                e.message
+            );
+            None
+        }
+    };
     let db_path = app_data_dir.join("browsernest.sqlite3");
     let marker_path = root_path.join(ROOT_MARKER_FILE);
     if let Some(ref old) = existing {

@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     theme_color TEXT,
     locked INTEGER NOT NULL DEFAULT 0 CHECK (locked IN (0, 1)),
     lifecycle TEXT NOT NULL DEFAULT 'creating'
-        CHECK (lifecycle IN ('creating','active','deleting','deleted','error')),
+        CHECK (lifecycle IN ('creating','active','deleting','deleted','purged','error')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     last_opened_at TEXT,
@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS profiles (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_profiles_live_name
-    ON profiles(name_key) WHERE lifecycle <> 'deleted';
+    ON profiles(name_key) WHERE lifecycle NOT IN ('deleted','purged');
 
 CREATE TABLE IF NOT EXISTS sessions (
     profile_id TEXT PRIMARY KEY REFERENCES profiles(id),
@@ -40,11 +40,13 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS pending_operations (
     operation_id TEXT PRIMARY KEY NOT NULL,
     profile_id TEXT NOT NULL REFERENCES profiles(id),
-    kind TEXT NOT NULL CHECK (kind IN ('create','delete','restore_trash')),
+    kind TEXT NOT NULL CHECK (kind IN ('create','delete','restore_trash','swap_snapshot')),
     phase TEXT NOT NULL CHECK (phase IN (
         'db_reserved','dirs_created','prefs_seeded',
         'verified_stopped','moving_to_trash','moved',
-        'moving_from_trash','moved_to_profiles','committed'
+        'moving_from_trash','moved_to_profiles',
+        'swapping_snapshot','snapshot_moved_old','snapshot_swapped',
+        'committed'
     )),
     target_path TEXT,
     created_at TEXT NOT NULL,

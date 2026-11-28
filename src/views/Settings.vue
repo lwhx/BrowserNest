@@ -51,26 +51,52 @@ const showPurgeModal = ref(false);
 const purgeTarget = ref<TrashedProfile | null>(null);
 
 async function loadAll() {
-  try {
-    const [b, s, v, err, pathSt, trash] = await Promise.all([
-      api.getBraveInstallation(),
-      api.getStorageInfo(),
-      api.getEligibleVolumes(),
-      api.getInitError(),
-      api.queryCliPathStatus(),
-      api.listTrashProfiles(),
-    ]);
-    brave.value = b;
+  // Bug 17：采用 Promise.allSettled 局部容错加载，单个子模块异常（如回收站多副本冲突）不再拖垮整个设置页
+  const results = await Promise.allSettled([
+    api.getBraveInstallation(),
+    api.getStorageInfo(),
+    api.getEligibleVolumes(),
+    api.getInitError(),
+    api.queryCliPathStatus(),
+    api.listTrashProfiles(),
+  ]);
+
+  const errors: string[] = [];
+  if (results[0].status === "fulfilled") {
+    brave.value = results[0].value;
+  } else {
+    errors.push(`Brave 检测失败：${parseError(results[0].reason).message}`);
+  }
+  if (results[1].status === "fulfilled") {
+    const s = results[1].value;
     storage.value = s;
-    volumes.value = v;
-    initError.value = err;
-    cliPathStatus.value = pathSt;
-    trashItems.value = trash;
     cdpPort.value = s.cdp_port;
     minimizeToTray.value = s.minimize_to_tray;
     autoStart.value = s.auto_start;
-  } catch (err) {
-    message.error(parseError(err).message);
+    if (s.configured && s.storage_online === false) {
+      errors.push("Brave 用户数据磁盘当前已离线或卷身份发生变化，写操作已锁定保护。");
+    }
+  } else {
+    errors.push(`存储信息读取失败：${parseError(results[1].reason).message}`);
+  }
+  if (results[2].status === "fulfilled") {
+    volumes.value = results[2].value;
+  }
+  if (results[3].status === "fulfilled") {
+    initError.value = results[3].value;
+  }
+  if (results[4].status === "fulfilled") {
+    cliPathStatus.value = results[4].value;
+  }
+  if (results[5].status === "fulfilled") {
+    trashItems.value = results[5].value;
+  } else {
+    trashItems.value = [];
+    errors.push(`回收站检查异常：${parseError(results[5].reason).message}`);
+  }
+
+  for (const msg of errors) {
+    message.warning(msg);
   }
 }
 
