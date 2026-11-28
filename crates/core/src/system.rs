@@ -61,6 +61,9 @@ fn compute_dir_size_bounded(dir: &Path, depth: usize) -> u64 {
 }
 
 /// 读取当前用户注册表 `HKCU\Environment\Path`
+///
+/// 严格区分「键/值不存在（ERROR_FILE_NOT_FOUND）或值为空」与「真实注册表读取失败」：
+/// 发生权限不足或系统错误时必须返回 `Err`，绝不返回空字符串以免后续写回时清空用户原有 PATH（Bug 09）。
 fn read_user_path_raw() -> CoreResult<String> {
     let subkey = to_wide_null("Environment");
     let val_name = to_wide_null("Path");
@@ -74,8 +77,14 @@ fn read_user_path_raw() -> CoreResult<String> {
             &mut hkey,
         )
     };
-    if res != ERROR_SUCCESS {
+    if res == ERROR_FILE_NOT_FOUND {
         return Ok(String::new());
+    }
+    if res != ERROR_SUCCESS {
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            format!("读取用户环境变量注册表键失败（错误码：{}），已中止 PATH 操作以防覆盖原有配置。", res.0),
+        ));
     }
 
     let mut reg_type = REG_VALUE_TYPE::default();
@@ -90,11 +99,20 @@ fn read_user_path_raw() -> CoreResult<String> {
             Some(&mut len),
         )
     };
-    if q1 != ERROR_SUCCESS || len == 0 {
+    if q1 == ERROR_FILE_NOT_FOUND || (q1 == ERROR_SUCCESS && len == 0) {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
         return Ok(String::new());
+    }
+    if q1 != ERROR_SUCCESS {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            format!("查询用户 PATH 注册表值长度失败（错误码：{}），已中止操作以防覆盖原有配置。", q1.0),
+        ));
     }
 
     let mut buf = vec![0u8; len as usize];
@@ -112,7 +130,10 @@ fn read_user_path_raw() -> CoreResult<String> {
         let _ = RegCloseKey(hkey);
     }
     if q2 != ERROR_SUCCESS {
-        return Ok(String::new());
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            format!("读取用户 PATH 注册表值失败（错误码：{}），已中止操作以防覆盖原有配置。", q2.0),
+        ));
     }
 
     let u16s: Vec<u16> = buf[..len as usize]

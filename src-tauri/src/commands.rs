@@ -517,8 +517,20 @@ pub fn configure_data_root(
             return Err(ErrorPayload::new(ErrorCode::ProfileBusy, "仍有 GUI 或 CLI 任务使用当前核心，请稍后重试。"));
         }
         let profiles = core.list_profiles().map_err(|e| e.to_payload())?;
-        if profiles.iter().any(|p| p.status != ProfileStatus::Stopped) {
-            return Err(ErrorPayload::new(ErrorCode::ProfileBusy, "请先确认全部环境已停止，再重新定位数据目录。"));
+        // Bug 11：仅活跃运行/启动中/后台或状态不明的环境会占用磁盘，已停机的故障（Error）环境不应阻断存储目录重定位
+        if profiles.iter().any(|p| {
+            matches!(
+                p.status,
+                ProfileStatus::Running
+                    | ProfileStatus::Starting
+                    | ProfileStatus::Background
+                    | ProfileStatus::Unknown
+            )
+        }) {
+            return Err(ErrorPayload::new(
+                ErrorCode::ProfileBusy,
+                "请先确认全部运行中或后台环境已停止，再重新定位数据目录。",
+            ));
         }
     }
     // 两阶段提交存储配置：先校验准备并初始化新 CoreManager，全部成功后再原子落盘 storage-config.json，

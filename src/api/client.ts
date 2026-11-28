@@ -77,6 +77,8 @@ export interface TrashedProfile {
   trash_dir_name: string;
   trash_path: string;
   size_bytes: number;
+  healthy?: boolean;
+  error_message?: string | null;
 }
 
 export interface RestoreResult {

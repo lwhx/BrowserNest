@@ -3,7 +3,7 @@
 use crate::error::{CoreError, CoreResult};
 use crate::process::{current_user_sid, current_windows_session_id, session_id_for_pid};
 use crate::storage::{instance_path_fingerprint, to_wide_null};
-use browsernest_protocol::{ErrorCode, IpcRequest, IpcResponse, MAX_FRAME_SIZE};
+use browsernest_protocol::{ErrorCode, IpcRequest, IpcResponse, MAX_FRAME_SIZE, PROTOCOL_VERSION};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -327,8 +327,17 @@ fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandl
     }
 }
 
-/// 客户端发送一次 Named Pipe 请求并在严格 Overlapped 超时内等待响应
+/// 客户端发送一次 Named Pipe 请求并在严格 Overlapped 超时内等待响应（严格校验 request_id 与响应协议版本，Bug 07 & 16）
 pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<IpcResponse> {
+    if !request.request_id.is_empty()
+        && (request.request_id != request.request_id.trim()
+            || request.request_id.chars().any(char::is_control))
+    {
+        return Err(CoreError::new(
+            ErrorCode::InvalidArgument,
+            "request_id 不能包含首尾空白字符或控制字符。",
+        ));
+    }
     let pipe_name = pipe_name_for_current_session()?;
     let pipe_w = to_wide_null(&pipe_name);
     let deadline = Instant::now() + timeout;
@@ -402,6 +411,17 @@ pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<
             format!("无法解析核心返回的 IPC 响应：{e}"),
         )
     })?;
+
+    // Bug 16：客户端强制核验响应协议版本，防止 CLI 与核心版本不一致导致隐式解析错误
+    if resp.version != PROTOCOL_VERSION {
+        return Err(CoreError::new(
+            ErrorCode::IncompatibleProtocol,
+            format!(
+                "核心返回了不兼容的协议版本 {}（当前 CLI 要求版本 {}），请同步升级 CLI 与主程序。",
+                resp.version, PROTOCOL_VERSION
+            ),
+        ));
+    }
 
     if resp.request_id != request.request_id && !resp.request_id.is_empty() {
         return Err(CoreError::new(

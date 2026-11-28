@@ -472,8 +472,22 @@ browsernest-cli list --json</pre>
           <div class="trash-info">
             <div class="trash-title">
               <strong>{{ item.name }}</strong>
-              <n-tag size="tiny" :bordered="false" style="margin-left: 8px">
+              <n-tag
+                v-if="item.healthy !== false"
+                size="tiny"
+                :bordered="false"
+                style="margin-left: 8px"
+              >
                 {{ formatBytes(item.size_bytes) }}
+              </n-tag>
+              <n-tag
+                v-else
+                size="tiny"
+                type="error"
+                :bordered="false"
+                style="margin-left: 8px"
+              >
+                目录冲突/异常
               </n-tag>
             </div>
             <div class="trash-meta">
@@ -482,12 +496,19 @@ browsernest-cli list --json</pre>
                 删除时间：{{ item.deleted_at.slice(0, 19).replace("T", " ") }} UTC
               </span>
             </div>
+            <div
+              v-if="item.healthy === false && item.error_message"
+              style="color: #dc2626; font-size: 12px; margin-top: 4px"
+            >
+              {{ item.error_message }}
+            </div>
           </div>
           <n-space size="small">
             <n-button
               size="small"
               type="primary"
               secondary
+              :disabled="item.healthy === false"
               :loading="busyTrashId === item.id"
               @click="handleRestoreTrash(item)"
             >
@@ -497,6 +518,7 @@ browsernest-cli list --json</pre>
               size="small"
               type="error"
               quaternary
+              :disabled="item.healthy === false"
               :loading="busyTrashId === item.id"
               @click="askPurge(item)"
             >

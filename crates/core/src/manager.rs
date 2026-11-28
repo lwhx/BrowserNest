@@ -171,7 +171,7 @@ impl CoreManager {
         self.op_lock.try_lock().is_err()
     }
 
-    /// 启动时检查并恢复未完成的新建/删除操作（崩溃一致性保障）
+    /// 启动时检查并恢复未完成的新建/删除/恢复/快照切换操作（单条环境恢复异常严格隔离，绝不阻断核心启动，Bug 02）
     fn recover_pending_operations(&self) -> CoreResult<()> {
         let pending = self.db.list_pending_operations()?;
         if pending.is_empty() {
@@ -180,135 +180,155 @@ impl CoreManager {
 
         let all_brave = enumerate_current_session_brave_processes()?;
         for op in pending {
-            let Some(profile) = self.db.get_profile(&op.profile_id)? else {
-                continue;
-            };
-            let profile_dir = self.storage.profile_dir(&profile.id);
-            let ext_profile_dir = to_extended_path(&profile_dir);
+            let single_res: CoreResult<()> = (|| {
+                let Some(profile) = self.db.get_profile(&op.profile_id)? else {
+                    let _ = self.db.delete_pending_operation(&op.operation_id);
+                    return Ok(());
+                };
+                let profile_dir = self.storage.profile_dir(&profile.id);
+                let ext_profile_dir = to_extended_path(&profile_dir);
 
-            match op.kind.as_str() {
-                "create" => {
-                    let user_data = self.storage.profile_user_data_dir(&profile.id);
-                    let downloads = self.storage.profile_downloads_dir(&profile.id);
-                    if op.phase == "prefs_seeded" && user_data.exists() && downloads.exists() {
-                        self.db.commit_create_profile(&profile.id, &op.operation_id)?;
-                    } else if !ext_profile_dir.exists() {
-                        self.db
-                            .rollback_create_profile(&profile.id, &op.operation_id)?;
-                    } else {
-                        self.db.mark_profile_error(
-                            &profile.id,
-                            Some(&op.operation_id),
-                            "上次新建环境被意外中断，已保留磁盘目录，请在列表中点击重试或人工移除。",
-                        )?;
-                    }
-                }
-                "delete" => {
-                    let trash_dir = op
-                        .target_path
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
-                    let trash_name = trash_dir
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string());
-                    let ext_trash = to_extended_path(&trash_dir);
-                    if !ext_profile_dir.exists() && ext_trash.exists() {
-                        self.db.commit_delete_profile(
-                            &profile.id,
-                            &op.operation_id,
-                            trash_name.as_deref(),
-                        )?;
-                    } else if ext_profile_dir.exists() && !ext_trash.exists() {
-                        let (matched, denied) = find_main_processes_for_profile(
-                            &all_brave,
-                            &self.storage.profile_user_data_dir(&profile.id),
-                        );
-                        if matched.is_empty() && !denied {
-                            self.db.restore_profile_active(&profile.id)?;
+                match op.kind.as_str() {
+                    "create" => {
+                        let user_data = self.storage.profile_user_data_dir(&profile.id);
+                        let downloads = self.storage.profile_downloads_dir(&profile.id);
+                        if op.phase == "prefs_seeded" && user_data.exists() && downloads.exists() {
+                            self.db.commit_create_profile(&profile.id, &op.operation_id)?;
+                        } else if !ext_profile_dir.exists() {
+                            self.db
+                                .rollback_create_profile(&profile.id, &op.operation_id)?;
                         } else {
                             self.db.mark_profile_error(
                                 &profile.id,
                                 Some(&op.operation_id),
-                                "上次删除操作中断且目录状态需人工确认。",
+                                "上次新建环境被意外中断，已保留磁盘目录，请在列表中点击重试或人工移除。",
                             )?;
                         }
-                    } else {
-                        self.db.mark_profile_error(
-                            &profile.id,
-                            Some(&op.operation_id),
-                            "上次删除操作中断，源目录与回收目录状态冲突，已停止破坏性操作。",
-                        )?;
                     }
-                }
-                "restore_trash" => {
-                    // 回收站恢复崩溃自愈：协调磁盘目录与数据库状态，严禁吞掉数据库异常（Bug 14）
-                    let trash_dir = op
-                        .target_path
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|name| {
-                            let p = PathBuf::from(name);
-                            if p.is_absolute() {
-                                p
+                    "delete" => {
+                        let trash_dir = op
+                            .target_path
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
+                        let trash_name = trash_dir
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string());
+                        let ext_trash = to_extended_path(&trash_dir);
+                        if !ext_profile_dir.exists() && ext_trash.exists() {
+                            self.db.commit_delete_profile(
+                                &profile.id,
+                                &op.operation_id,
+                                trash_name.as_deref(),
+                            )?;
+                        } else if ext_profile_dir.exists() && !ext_trash.exists() {
+                            let (matched, denied) = find_main_processes_for_profile(
+                                &all_brave,
+                                &self.storage.profile_user_data_dir(&profile.id),
+                            );
+                            if matched.is_empty() && !denied {
+                                self.db.restore_profile_active(&profile.id)?;
                             } else {
-                                self.storage.trash_dir().join(name)
+                                self.db.mark_profile_error(
+                                    &profile.id,
+                                    Some(&op.operation_id),
+                                    "上次删除操作中断且目录状态需人工确认。",
+                                )?;
                             }
-                        })
-                        .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
-                    let ext_trash = to_extended_path(&trash_dir);
-                    if ext_profile_dir.exists() && !ext_trash.exists() {
-                        let (final_name, final_key, _) = self.pick_safe_restore_name(&profile)?;
-                        let kept = self.filter_non_conflicting_accounts(&profile.id)?;
-                        self.db.restore_deleted_profile_with_accounts(
-                            &profile.id,
-                            Some(&op.operation_id),
-                            &final_name,
-                            &final_key,
-                            &kept,
-                        )?;
-                    } else if !ext_profile_dir.exists() && ext_trash.exists() {
-                        self.db.delete_pending_operation(&op.operation_id)?;
-                    } else {
-                        self.db.mark_profile_error(
-                            &profile.id,
-                            Some(&op.operation_id),
-                            "上次回收站恢复被意外中断且源/目标目录状态冲突，请人工核验。",
-                        )?;
-                    }
-                }
-                "swap_snapshot" => {
-                    // 历史快照切换崩溃自愈（Bug 03）：若在两次 rename 之间断电导致 user-data 缺失，自动移回原目录
-                    let user_data_dir = self.storage.profile_user_data_dir(&profile.id);
-                    let ext_user = to_extended_path(&user_data_dir);
-                    if ext_user.is_dir() {
-                        // 目标已就绪，清理挂起事务
-                        self.db.delete_pending_operation(&op.operation_id)?;
-                    } else if let Some(payload) = op.target_path.as_deref() {
-                        let parsed: Value = serde_json::from_str(payload).unwrap_or_default();
-                        let backup_name = parsed
-                            .get("backup_name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        if !backup_name.is_empty() && !backup_name.contains(['\\', '/', ':']) {
-                            let backup_dir = profile_dir.join(backup_name);
-                            let ext_backup = to_extended_path(&backup_dir);
-                            if ext_backup.is_dir() {
-                                check_no_reparse_points_in_ancestors(&backup_dir)?;
-                                fs::rename(&ext_backup, &ext_user)?;
-                                self.db.delete_pending_operation(&op.operation_id)?;
-                                continue;
-                            }
+                        } else {
+                            self.db.mark_profile_error(
+                                &profile.id,
+                                Some(&op.operation_id),
+                                "上次删除操作中断，源目录与回收目录状态冲突，已停止破坏性操作。",
+                            )?;
                         }
-                        self.db.mark_profile_error(
-                            &profile.id,
-                            Some(&op.operation_id),
-                            "上次历史快照切换被意外中断且无法自动找回备份目录，请人工核验环境目录。",
-                        )?;
                     }
+                    "restore_trash" => {
+                        // Bug 02：回收站恢复崩溃自愈。冲突时绝不将 deleted 环境硬改回 error（防止与新同名活动环境撞唯一索引 uq_profiles_live_name）
+                        let trash_dir = op
+                            .target_path
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|name| {
+                                let p = PathBuf::from(name);
+                                if p.is_absolute() {
+                                    p
+                                } else {
+                                    self.storage.trash_dir().join(name)
+                                }
+                            })
+                            .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
+                        let ext_trash = to_extended_path(&trash_dir);
+                        if ext_profile_dir.exists() && !ext_trash.exists() {
+                            if profile.lifecycle == ProfileLifecycle::Deleted {
+                                let (final_name, final_key, _) =
+                                    self.pick_safe_restore_name(&profile)?;
+                                let kept = self.filter_non_conflicting_accounts(&profile.id)?;
+                                self.db.restore_deleted_profile_with_accounts(
+                                    &profile.id,
+                                    Some(&op.operation_id),
+                                    &final_name,
+                                    &final_key,
+                                    &kept,
+                                )?;
+                            } else {
+                                self.db.delete_pending_operation(&op.operation_id)?;
+                            }
+                        } else if !ext_profile_dir.exists() && ext_trash.exists() {
+                            self.db.delete_pending_operation(&op.operation_id)?;
+                        } else {
+                            self.db.record_pending_operation_error(
+                                &op.operation_id,
+                                "上次回收站恢复被意外中断，活动目录与回收站目录同时存在，已保留回收站状态等待人工核验。",
+                            )?;
+                        }
+                    }
+                    "swap_snapshot" => {
+                        // 历史快照切换崩溃自愈（Bug 03）：若在两次 rename 之间断电导致 user-data 缺失，自动移回原目录
+                        let user_data_dir = self.storage.profile_user_data_dir(&profile.id);
+                        let ext_user = to_extended_path(&user_data_dir);
+                        if ext_user.is_dir() {
+                            self.db.delete_pending_operation(&op.operation_id)?;
+                        } else if let Some(payload) = op.target_path.as_deref() {
+                            let parsed: Value = serde_json::from_str(payload).unwrap_or_default();
+                            let backup_name = parsed
+                                .get("backup_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !backup_name.is_empty() && !backup_name.contains(['\\', '/', ':']) {
+                                let backup_dir = profile_dir.join(backup_name);
+                                let ext_backup = to_extended_path(&backup_dir);
+                                if ext_backup.is_dir() {
+                                    check_no_reparse_points_in_ancestors(&backup_dir)?;
+                                    fs::rename(&ext_backup, &ext_user)?;
+                                    self.db.delete_pending_operation(&op.operation_id)?;
+                                    return Ok(());
+                                }
+                            }
+                            self.db.mark_profile_error(
+                                &profile.id,
+                                Some(&op.operation_id),
+                                "上次历史快照切换被意外中断且无法自动找回备份目录，请人工核验环境目录。",
+                            )?;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                Ok(())
+            })();
+
+            if let Err(err) = single_res {
+                tracing::error!(
+                    "恢复挂起操作 {}（环境 {}，类型 {}）失败，已隔离故障以保障其余正常环境可用: {}",
+                    op.operation_id,
+                    op.profile_id,
+                    op.kind,
+                    err.message
+                );
+                let _ = self
+                    .db
+                    .record_pending_operation_error(&op.operation_id, &err.message);
             }
         }
         Ok(())
@@ -550,7 +570,7 @@ impl CoreManager {
         Ok(out)
     }
 
-    /// 脱机读取 `<exe目录>\data\browsernest.sqlite3` 中已有的账号环境（仅在数据库文件已存在时读取，绝不新建或覆盖）
+    /// 纯只读脱机读取 `<exe目录>\data\browsernest.sqlite3` 中已有的账号环境（绝不建表、不迁移、不写盘，Bug 14）
     pub fn read_offline_profiles_from_app_data(
         app_data_dir: &Path,
     ) -> CoreResult<Vec<ProfileDetail>> {
@@ -558,13 +578,11 @@ impl CoreManager {
         if !db_path.exists() || !db_path.is_file() {
             return Ok(Vec::new());
         }
-        let db = Database::open(&db_path)?;
-        let rows = db.list_live_profiles()?;
-        let mut accounts_map = db.list_all_accounts_map()?;
+        let (rows, mut accounts_map) = Database::read_offline_live_profiles(&db_path)?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let last_error = if row.lifecycle == ProfileLifecycle::Error {
-                db.get_latest_error_for_profile(&row.id)?
+                Database::read_offline_latest_error_for_profile(&db_path, &row.id)?
             } else {
                 None
             };
@@ -595,7 +613,7 @@ impl CoreManager {
         Ok(out)
     }
 
-    /// 脱机读取 `<exe目录>\data\browsernest.sqlite3` 中已有的活动记录（仅在数据库文件已存在时读取，绝不新建或覆盖）
+    /// 纯只读脱机读取 `<exe目录>\data\browsernest.sqlite3` 中已有的活动记录（绝不写盘，Bug 14）
     pub fn read_offline_activity_logs_from_app_data(
         app_data_dir: &Path,
         limit: usize,
@@ -604,8 +622,7 @@ impl CoreManager {
         if !db_path.exists() || !db_path.is_file() {
             return Ok(Vec::new());
         }
-        let db = Database::open(&db_path)?;
-        db.list_activity_logs(limit)
+        Database::read_offline_activity_logs(&db_path, limit)
     }
 
     /// 列出全部活动环境精简信息（供 CLI `list` 使用，严格受 2000 条上限保护）
@@ -613,7 +630,7 @@ impl CoreManager {
         self.list_cli_profiles_filtered(None, None, None)
     }
 
-    /// 支持按页码、每页条数与关键词过滤的活动环境列表（防止大批量多标签超出 1 MiB IPC 上限，Bug 09）
+    /// 支持按页码、每页条数与关键词过滤的活动环境列表（分页按稳定 UUID 排序防漂移，并补齐 generation_id，Bug 05 & 06）
     pub fn list_cli_profiles_filtered(
         &self,
         page: Option<usize>,
@@ -647,6 +664,14 @@ impl CoreManager {
                 }
             }
             let snap = self.inspect_profile_runtime(&row, &all_brave);
+            let generation_id = if matches!(
+                snap.status,
+                ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
+            ) {
+                self.db.get_session(&row.id)?.map(|s| s.generation_id)
+            } else {
+                None
+            };
             filtered.push(CliProfileSummary {
                 id: row.id,
                 name: row.name,
@@ -656,10 +681,13 @@ impl CoreManager {
                 notes: row.notes,
                 cdp_url: snap.cdp_url,
                 ws_endpoint: snap.ws_endpoint,
+                generation_id,
             });
         }
 
         if page.is_some() || limit.is_some() {
+            // Bug 05：分页查询采用不可变 UUID 字典序，避免翻页期间打开环境变更 last_opened_at 导致跨页重复或遗漏
+            filtered.sort_by(|a, b| a.id.cmp(&b.id));
             let page_num = page.unwrap_or(1).max(1);
             let page_size = limit.unwrap_or(100).clamp(1, 500);
             let start = (page_num - 1).saturating_mul(page_size);
@@ -703,6 +731,14 @@ impl CoreManager {
                 let accounts = self.db.list_accounts_for_profile(&row.id)?;
                 let all_brave = enumerate_current_session_brave_processes()?;
                 let snap = self.inspect_profile_runtime(row, &all_brave);
+                let generation_id = if matches!(
+                    snap.status,
+                    ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
+                ) {
+                    self.db.get_session(&row.id)?.map(|s| s.generation_id)
+                } else {
+                    None
+                };
                 Ok(CliProfileSummary {
                     id: row.id.clone(),
                     name: row.name.clone(),
@@ -712,6 +748,7 @@ impl CoreManager {
                     notes: row.notes.clone(),
                     cdp_url: snap.cdp_url,
                     ws_endpoint: snap.ws_endpoint,
+                    generation_id,
                 })
             }
             _ => Err(CoreError::new(
@@ -742,6 +779,14 @@ impl CoreManager {
         let accounts = self.db.list_accounts_for_profile(&row.id)?;
         let all_brave = enumerate_current_session_brave_processes()?;
         let snap = self.inspect_profile_runtime(&row, &all_brave);
+        let generation_id = if matches!(
+            snap.status,
+            ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
+        ) {
+            self.db.get_session(&row.id)?.map(|s| s.generation_id)
+        } else {
+            None
+        };
         Ok(CliProfileSummary {
             id: row.id,
             name: row.name,
@@ -751,6 +796,7 @@ impl CoreManager {
             notes: row.notes,
             cdp_url: snap.cdp_url,
             ws_endpoint: snap.ws_endpoint,
+            generation_id,
         })
     }
 
@@ -948,6 +994,12 @@ impl CoreManager {
         }
 
         let accounts = self.validate_and_check_accounts(raw_accounts, Some(&uuid))?;
+        let old_accounts: Vec<(String, String)> = self
+            .db
+            .list_accounts_for_profile(&uuid)?
+            .into_iter()
+            .filter_map(|lbl| validate_and_normalize_name(&lbl).ok())
+            .collect();
 
         self.db.update_profile_and_accounts(
             &uuid, &name, &name_key, notes.as_deref(), theme_color.as_deref(), locked, &accounts,
@@ -959,12 +1011,30 @@ impl CoreManager {
         })?;
         let snap = self.inspect_profile_runtime(&updated_row, &all_brave);
         if snap.status == ProfileStatus::Stopped {
-            // Bug 17：Brave Preferences 写入失败不再静默吞错
-            update_stopped_profile_preferences(
+            // Bug 12 & 17：Brave Preferences 写入失败时立即回滚数据库至旧元信息，保持 DB 与磁盘配置强一致
+            if let Err(pref_err) = update_stopped_profile_preferences(
                 &self.storage.profile_user_data_dir(&uuid),
                 &name,
                 theme_color.as_deref(),
-            )?;
+            ) {
+                let rollback_res = self.db.update_profile_and_accounts(
+                    &uuid,
+                    &existing.name,
+                    &existing.name_key,
+                    existing.notes.as_deref(),
+                    existing.theme_color.as_deref(),
+                    existing.locked,
+                    &old_accounts,
+                );
+                if let Err(rb_err) = rollback_res {
+                    tracing::error!(
+                        "更新环境 {} Preferences 失败且数据库回滚失败: {}",
+                        uuid,
+                        rb_err.message
+                    );
+                }
+                return Err(pref_err);
+            }
         }
 
         let account_labels = accounts.into_iter().map(|(l, _)| l).collect();
@@ -1263,22 +1333,62 @@ impl CoreManager {
         Ok(kept_accounts)
     }
 
-    /// 列出回收站中可恢复或可彻底清理的环境目录（不静默吞掉多副本冲突等目录定位错误，Bug 15）
+    /// 列出回收站中可恢复或可彻底清理的环境目录（单条记录目录冲突/异常独立标注，绝不拖垮整个回收站列表，Bug 03 & 04）
     pub fn list_trash_profiles(&self) -> CoreResult<Vec<TrashedProfile>> {
         let deleted_rows = self.db.list_deleted_profiles()?;
         let mut out = Vec::new();
         for row in deleted_rows {
-            if let Some((dir_name, full_path)) = self.resolve_exact_trash_dir_for_profile(&row)? {
-                let size_bytes = compute_dir_size_bytes(&full_path);
-                out.push(TrashedProfile {
-                    id: row.id,
-                    name: row.name,
-                    notes: row.notes,
-                    deleted_at: row.deleted_at,
-                    trash_dir_name: dir_name,
-                    trash_path: full_path.to_string_lossy().to_string(),
-                    size_bytes,
-                });
+            let restore_conflict_err = self
+                .db
+                .list_pending_operations_for_profile(&row.id)?
+                .into_iter()
+                .find(|op| op.kind == "restore_trash" && op.last_error.is_some())
+                .and_then(|op| op.last_error);
+
+            match self.resolve_exact_trash_dir_for_profile(&row) {
+                Ok(Some((dir_name, full_path))) => {
+                    let size_bytes = compute_dir_size_bytes(&full_path);
+                    let healthy = restore_conflict_err.is_none();
+                    out.push(TrashedProfile {
+                        id: row.id,
+                        name: row.name,
+                        notes: row.notes,
+                        deleted_at: row.deleted_at,
+                        trash_dir_name: dir_name,
+                        trash_path: full_path.to_string_lossy().to_string(),
+                        size_bytes,
+                        healthy,
+                        error_message: restore_conflict_err,
+                    });
+                }
+                Ok(None) => {
+                    if let Some(err_msg) = restore_conflict_err {
+                        out.push(TrashedProfile {
+                            id: row.id,
+                            name: row.name,
+                            notes: row.notes,
+                            deleted_at: row.deleted_at,
+                            trash_dir_name: row.trash_dir_name.unwrap_or_default(),
+                            trash_path: String::new(),
+                            size_bytes: 0,
+                            healthy: false,
+                            error_message: Some(err_msg),
+                        });
+                    }
+                }
+                Err(e) => {
+                    out.push(TrashedProfile {
+                        id: row.id,
+                        name: row.name,
+                        notes: row.notes,
+                        deleted_at: row.deleted_at,
+                        trash_dir_name: row.trash_dir_name.unwrap_or_default(),
+                        trash_path: String::new(),
+                        size_bytes: 0,
+                        healthy: false,
+                        error_message: Some(e.message),
+                    });
+                }
             }
         }
         Ok(out)
@@ -1592,13 +1702,15 @@ impl CoreManager {
         Ok(pinned)
     }
 
-    /// 清理指定已停止环境的可再生 Brave 垃圾缓存（保留全部 Cookie、登录态与扩展）
+    /// 清理指定已停止环境的可再生 Brave 垃圾缓存（保留全部 Cookie、登录态与扩展；受租约与存储在线保护，Bug 13）
     pub fn clear_profile_cache(&self, raw_uuid: &str) -> CoreResult<CacheCleanResult> {
         let _guard = self.op_lock.lock().map_err(|_| {
             CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
         })?;
+        self.ensure_storage_online()?;
 
         let uuid = validate_uuid(raw_uuid)?;
+        self.leases.ensure_profile_mutable(&self.db, &uuid, None)?;
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
         })?;
@@ -1731,8 +1843,21 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        if row.lifecycle != ProfileLifecycle::Active || row.locked {
-            return Err(CoreError::new(ErrorCode::ProfileLocked, "恢复会覆盖浏览器数据，请先确认环境为活动状态并解除保护锁。"));
+        // Bug 01：允许对已解锁的 Active 或 Error 故障环境从同 UUID 有效冷备份恢复自救
+        if row.locked {
+            return Err(CoreError::new(
+                ErrorCode::ProfileLocked,
+                "恢复会覆盖浏览器数据，请先解除该环境的防误删保护锁。",
+            ));
+        }
+        if !matches!(row.lifecycle, ProfileLifecycle::Active | ProfileLifecycle::Error) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "仅允许对活动或故障状态的环境执行冷备份恢复（当前状态：{}）。",
+                    row.lifecycle.as_str()
+                ),
+            ));
         }
         let restored_files = restore_user_data_from_zip_with_options(
             zip_path,
@@ -1740,10 +1865,12 @@ impl CoreManager {
             &uuid,
             allow_legacy_without_manifest,
         )?;
-        sync_profile_downloads_directory(
-            &user_data_dir,
-            &self.storage.profile_downloads_dir(&uuid),
-        )?;
+        let downloads_dir = self.storage.profile_downloads_dir(&uuid);
+        fs::create_dir_all(to_extended_path(&downloads_dir))?;
+        sync_profile_downloads_directory(&user_data_dir, &downloads_dir)?;
+        if row.lifecycle == ProfileLifecycle::Error {
+            self.db.restore_profile_active(&uuid)?;
+        }
         self.invalidate_size_cache(&uuid);
         let _ = self.db.record_activity(
             "gui",
@@ -2009,7 +2136,9 @@ impl CoreManager {
             }
         }
 
-        let deadline = Instant::now() + CLOSE_WAIT_TIMEOUT;
+        let started_at = Instant::now();
+        let mut cdp_close_attempted = sent == 0;
+        let deadline = started_at + CLOSE_WAIT_TIMEOUT;
         loop {
             let cur = enumerate_current_session_brave_processes()?;
             let (still_running, unknown) = self.has_any_process_using_profile(&cur, &user_data_dir);
@@ -2027,6 +2156,16 @@ impl CoreManager {
                     updated_at: now,
                 });
                 return Ok(());
+            }
+            // Bug 10：WM_CLOSE 关闭可见窗口后若仍有后台扩展/托盘进程驻留，1.5 秒后自动补发一次受控 CDP Browser.close
+            if !cdp_close_attempted
+                && started_at.elapsed() >= Duration::from_millis(1500)
+                && find_visible_top_level_windows(pid).is_empty()
+            {
+                cdp_close_attempted = true;
+                if let Some(port) = cdp_port {
+                    let _ = send_cdp_browser_close(port, pid, Duration::from_secs(3));
+                }
             }
             if Instant::now() >= deadline {
                 return Err(CoreError::new(
@@ -3452,6 +3591,119 @@ mod tests {
             Database::open(&future_db).err().unwrap().code,
             ErrorCode::IncompatibleProtocol
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_round6_recovery_isolation_error_backup_rescue_pagination_and_readonly_offline() {
+        let base = std::env::temp_dir().join(format!("bn-r6-test-{}", Uuid::new_v4()));
+        let app_data = base.join("app_data");
+        let data_root = base.join("data_root");
+        let storage = make_real_test_storage(&app_data, &data_root, "inst-r6-1");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+
+        // 1. Bug 02：删除「小红书-01」(A) → 新建同名活动环境(B) → 注入 A 的 restore_trash 源/目标同时存在冲突 → 重启核心必须成功不崩
+        let p_a = mgr
+            .create_profile("小红书-01", &["矩阵-A".into()], None, None, false)
+            .unwrap();
+        mgr.delete_profile(&p_a.id, true).unwrap();
+        let p_b = mgr
+            .create_profile("小红书-01", &["矩阵-B".into()], None, None, false)
+            .unwrap();
+
+        let trash_name_a = mgr
+            .db
+            .get_profile(&p_a.id)
+            .unwrap()
+            .unwrap()
+            .trash_dir_name
+            .unwrap();
+        let conflict_op = Uuid::new_v4().hyphenated().to_string();
+        mgr.db
+            .begin_restore_trash_profile(&p_a.id, &conflict_op, &trash_name_a)
+            .unwrap();
+        // 制造源（trash）与目标（profiles）同时存在
+        fs::create_dir_all(storage.profile_dir(&p_a.id)).unwrap();
+        drop(mgr);
+
+        // 重建核心不能因 UNIQUE constraint failed 崩溃
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let live_after_restart = mgr.list_profiles().unwrap();
+        assert!(live_after_restart.iter().any(|p| p.id == p_b.id));
+        let row_a_after = mgr.db.get_profile(&p_a.id).unwrap().unwrap();
+        assert_eq!(row_a_after.lifecycle, ProfileLifecycle::Deleted);
+        let ops_a = mgr.db.list_pending_operations_for_profile(&p_a.id).unwrap();
+        assert!(ops_a.iter().any(|op| op.last_error.is_some()));
+
+        // 2. Bug 04：回收站单条异常隔离（A 异常 + C 正常，list_trash_profiles 返回 2 条且 C 正常可用）
+        let p_c = mgr
+            .create_profile("正常回收环境", &[], None, None, false)
+            .unwrap();
+        mgr.delete_profile(&p_c.id, true).unwrap();
+        let trash_items = mgr.list_trash_profiles().unwrap();
+        let item_a = trash_items.iter().find(|t| t.id == p_a.id).unwrap();
+        let item_c = trash_items.iter().find(|t| t.id == p_c.id).unwrap();
+        assert!(!item_a.healthy);
+        assert!(item_a.error_message.is_some());
+        assert!(item_c.healthy);
+        assert!(item_c.error_message.is_none());
+
+        // 3. Bug 01：故障环境允许同 UUID 有效冷备份自救并自动恢复为 Active
+        let backup_b = mgr.backup_profile(&p_b.id).unwrap();
+        mgr.db
+            .mark_profile_error(&p_b.id, None, "模拟 Preferences 损坏故障")
+            .unwrap();
+        let ud_b = storage.profile_user_data_dir(&p_b.id);
+        fs::remove_dir_all(&ud_b).unwrap();
+        let rescued = mgr
+            .restore_profile_from_backup(&p_b.id, Path::new(&backup_b.backup_path))
+            .unwrap();
+        assert!(rescued.restored_files >= 1);
+        assert_eq!(
+            mgr.db.get_profile(&p_b.id).unwrap().unwrap().lifecycle,
+            ProfileLifecycle::Active
+        );
+        assert!(ud_b.join("Default").join("Preferences").is_file());
+
+        // 4. Bug 13：租约保护期内清理缓存被拦截为 ProfileBusy
+        let lease = mgr.acquire_lease((&p_b.id, false), "agent-r6", Some(60)).unwrap();
+        assert_eq!(
+            mgr.clear_profile_cache(&p_b.id).unwrap_err().code,
+            ErrorCode::ProfileBusy
+        );
+        mgr.release_lease(&lease.lease_id).unwrap();
+
+        // 5. Bug 05 & 06：稳定 UUID 分页不受翻页期间 touch_last_opened 影响，且含 generation_id 字段
+        let p_d = mgr.create_profile("分页-D", &[], None, None, false).unwrap();
+        let p_e = mgr.create_profile("分页-E", &[], None, None, false).unwrap();
+        let page1 = mgr.list_cli_profiles_filtered(Some(1), Some(2), None).unwrap();
+        // 翻页期间变更某条记录的 last_opened_at
+        mgr.db.touch_last_opened(&p_e.id).unwrap();
+        let page2 = mgr.list_cli_profiles_filtered(Some(2), Some(2), None).unwrap();
+        let mut ids: Vec<String> = page1.iter().chain(page2.iter()).map(|x| x.id.clone()).collect();
+        let total = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "分页结果不应因 last_opened_at 变化出现重复");
+        assert!(ids.contains(&p_b.id) && ids.contains(&p_d.id) && ids.contains(&p_e.id));
+        assert!(page1.iter().all(|x| x.generation_id.is_none()));
+
+        // 6. Bug 14：脱机纯只读查询绝不改写数据库文件（只读文件属性下仍可读取）
+        drop(mgr);
+        let db_file = app_data.join("browsernest.sqlite3");
+        let mut perms = fs::metadata(&db_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&db_file, perms).unwrap();
+        let offline_profiles = CoreManager::read_offline_profiles_from_app_data(&app_data).unwrap();
+        assert!(offline_profiles.len() >= 3);
+        let _offline_logs =
+            CoreManager::read_offline_activity_logs_from_app_data(&app_data, 10).unwrap();
+        // 恢复写权限便于清理临时目录
+        let mut perms = fs::metadata(&db_file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&db_file, perms).unwrap();
 
         let _ = fs::remove_dir_all(&base);
     }

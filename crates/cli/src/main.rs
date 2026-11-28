@@ -134,6 +134,9 @@ enum LeaseCommands {
         /// 租约有效期（秒，默认 120，范围 5..600）
         #[arg(long)]
         ttl_secs: Option<u64>,
+        /// 可选：调用方自定义幂等 request_id（相同 ID 重试直接重放结果）
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value_t = true)]
         json: bool,
     },
@@ -143,6 +146,9 @@ enum LeaseCommands {
         lease_id: String,
         #[arg(long)]
         ttl_secs: Option<u64>,
+        /// 可选：调用方自定义幂等 request_id
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value_t = true)]
         json: bool,
     },
@@ -150,6 +156,9 @@ enum LeaseCommands {
     Release {
         #[arg(long)]
         lease_id: String,
+        /// 可选：调用方自定义幂等 request_id
+        #[arg(long)]
+        request_id: Option<String>,
         #[arg(long, default_value_t = true)]
         json: bool,
     },
@@ -270,6 +279,7 @@ fn main() -> ExitCode {
                 name,
                 owner,
                 ttl_secs,
+                request_id,
                 ..
             } => {
                 let mut p = json!({ "owner": owner });
@@ -278,10 +288,10 @@ fn main() -> ExitCode {
                 }
                 if let Some(id_val) = id {
                     p["id"] = json!(id_val);
-                    ("lease.acquire", p, None)
+                    ("lease.acquire", p, request_id)
                 } else if let Some(name_val) = name {
                     p["name"] = json!(name_val);
-                    ("lease.acquire", p, None)
+                    ("lease.acquire", p, request_id)
                 } else {
                     let payload = ErrorPayload::new(
                         ErrorCode::InvalidArgument,
@@ -292,17 +302,22 @@ fn main() -> ExitCode {
                 }
             }
             LeaseCommands::Heartbeat {
-                lease_id, ttl_secs, ..
+                lease_id,
+                ttl_secs,
+                request_id,
+                ..
             } => {
                 let mut p = json!({ "lease_id": lease_id });
                 if let Some(ttl) = ttl_secs {
                     p["ttl_secs"] = json!(ttl);
                 }
-                ("lease.heartbeat", p, None)
+                ("lease.heartbeat", p, request_id)
             }
-            LeaseCommands::Release { lease_id, .. } => {
-                ("lease.release", json!({ "lease_id": lease_id }), None)
-            }
+            LeaseCommands::Release {
+                lease_id,
+                request_id,
+                ..
+            } => ("lease.release", json!({ "lease_id": lease_id }), request_id),
             LeaseCommands::Status { .. } => ("lease.status", json!({}), None),
         },
         Commands::RequestStatus { request_id, .. } => {
@@ -310,11 +325,17 @@ fn main() -> ExitCode {
         }
     };
 
+    let request_id = match resolve_request_id(custom_req_id) {
+        Ok(id) => id,
+        Err(payload) => {
+            print_json(&payload);
+            return ExitCode::from(payload.code.exit_code() as u8);
+        }
+    };
+
     let req = IpcRequest {
         version: PROTOCOL_VERSION,
-        request_id: custom_req_id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string()),
+        request_id,
         method: method.to_string(),
         params,
     };
@@ -405,11 +426,189 @@ fn extract_response(resp: browsernest_protocol::IpcResponse) -> Result<Value, Er
     })
 }
 
+/// 校验调用方传入的 `--request-id`：禁止空串、首尾空白或控制字符（Bug 07 & 08）
+fn resolve_request_id(custom: Option<String>) -> Result<String, ErrorPayload> {
+    match custom {
+        None => Ok(Uuid::new_v4().hyphenated().to_string()),
+        Some(raw) => {
+            if raw.is_empty()
+                || raw != raw.trim()
+                || raw.chars().any(|c| c.is_control())
+                || raw.len() > 128
+            {
+                return Err(ErrorPayload::new(
+                    ErrorCode::InvalidArgument,
+                    "request_id 无效：不能为空、不能包含首尾空白或控制字符，且长度不能超过 128。",
+                ));
+            }
+            Ok(raw)
+        }
+    }
+}
+
 fn print_json<T: serde::Serialize>(val: &T) {
     match serde_json::to_string_pretty(val) {
         Ok(s) => println!("{s}"),
         Err(_) => println!(
             r#"{{"ok":false,"code":"INTERNAL_ERROR","message":"JSON 序列化失败"}}"#
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_parse_list_pagination_and_search() {
+        let cli = Cli::try_parse_from([
+            "browsernest-cli",
+            "list",
+            "--page",
+            "2",
+            "--limit",
+            "50",
+            "--search",
+            "小红书",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::List {
+                page,
+                limit,
+                search,
+                ..
+            } => {
+                assert_eq!(page, Some(2));
+                assert_eq!(limit, Some(50));
+                assert_eq!(search.as_deref(), Some("小红书"));
+            }
+            _ => panic!("expected List command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_parse_lease_commands_with_request_id() {
+        let acq = Cli::try_parse_from([
+            "browsernest-cli",
+            "lease",
+            "acquire",
+            "--name",
+            "抖音-01",
+            "--owner",
+            "agent-x",
+            "--ttl-secs",
+            "90",
+            "--request-id",
+            "req-acq-001",
+        ])
+        .unwrap();
+        match acq.command {
+            Commands::Lease {
+                action:
+                    LeaseCommands::Acquire {
+                        name,
+                        owner,
+                        ttl_secs,
+                        request_id,
+                        ..
+                    },
+            } => {
+                assert_eq!(name.as_deref(), Some("抖音-01"));
+                assert_eq!(owner, "agent-x");
+                assert_eq!(ttl_secs, Some(90));
+                assert_eq!(request_id.as_deref(), Some("req-acq-001"));
+            }
+            _ => panic!("expected Lease Acquire"),
+        }
+
+        let hb = Cli::try_parse_from([
+            "browsernest-cli",
+            "lease",
+            "heartbeat",
+            "--lease-id",
+            "l-1",
+            "--request-id",
+            "req-hb-001",
+        ])
+        .unwrap();
+        match hb.command {
+            Commands::Lease {
+                action:
+                    LeaseCommands::Heartbeat {
+                        lease_id,
+                        request_id,
+                        ..
+                    },
+            } => {
+                assert_eq!(lease_id, "l-1");
+                assert_eq!(request_id.as_deref(), Some("req-hb-001"));
+            }
+            _ => panic!("expected Lease Heartbeat"),
+        }
+
+        let rel = Cli::try_parse_from([
+            "browsernest-cli",
+            "lease",
+            "release",
+            "--lease-id",
+            "l-1",
+            "--request-id",
+            "req-rel-001",
+        ])
+        .unwrap();
+        match rel.command {
+            Commands::Lease {
+                action:
+                    LeaseCommands::Release {
+                        lease_id,
+                        request_id,
+                        ..
+                    },
+            } => {
+                assert_eq!(lease_id, "l-1");
+                assert_eq!(request_id.as_deref(), Some("req-rel-001"));
+            }
+            _ => panic!("expected Lease Release"),
+        }
+    }
+
+    #[test]
+    fn test_cli_open_id_and_name_conflict() {
+        let res = Cli::try_parse_from([
+            "browsernest-cli",
+            "open",
+            "--id",
+            "00000000-0000-4000-8000-000000000000",
+            "--name",
+            "抖音-01",
+        ]);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_resolve_request_id_rejects_whitespace_and_control_chars() {
+        assert_eq!(
+            resolve_request_id(Some("req-ok-123".into())).unwrap(),
+            "req-ok-123"
+        );
+        assert_eq!(
+            resolve_request_id(Some(" req-padded ".into()))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            resolve_request_id(Some("req\nbad".into()))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            resolve_request_id(Some(String::new())).unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+        let generated = resolve_request_id(None).unwrap();
+        assert!(Uuid::parse_str(&generated).is_ok());
     }
 }

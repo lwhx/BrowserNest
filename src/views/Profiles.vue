@@ -777,6 +777,20 @@ onUnmounted(() => {
             </n-button>
             <n-button
               size="small"
+              type="primary"
+              secondary
+              :disabled="p.locked"
+              :loading="busyId === p.id"
+              @click="
+                restoreBackupTarget = p;
+                allowLegacyBackup = false;
+                showRestoreBackupModal = true;
+              "
+            >
+              从备份恢复
+            </n-button>
+            <n-button
+              size="small"
               type="error"
               secondary
               :loading="busyId === p.id"

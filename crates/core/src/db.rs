@@ -260,6 +260,172 @@ impl Database {
         Ok(db)
     }
 
+    /// 纯只读模式打开已有数据库查看活动/未删除环境（不建表、不执行 schema 升级、绝不写盘，Bug 14）
+    #[allow(clippy::type_complexity)]
+    pub fn read_offline_live_profiles(
+        db_path: &Path,
+    ) -> CoreResult<(Vec<ProfileRow>, std::collections::HashMap<String, Vec<String>>)> {
+        if !db_path.is_file() {
+            return Ok((Vec::new(), std::collections::HashMap::new()));
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+        let user_version: i64 =
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if user_version > CURRENT_DB_SCHEMA_VERSION {
+            return Err(CoreError::new(
+                ErrorCode::IncompatibleProtocol,
+                format!(
+                    "数据库结构版本过高（v{user_version} > 当前最高支持 v{CURRENT_DB_SCHEMA_VERSION}），请升级 BrowserNest。"
+                ),
+            ));
+        }
+
+        // 检查 profiles 表是否存在以及有哪些列，兼容历史旧库纯只读查询
+        let cols: std::collections::HashSet<String> = conn
+            .prepare("PRAGMA table_info(profiles)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        if cols.is_empty() {
+            return Ok((Vec::new(), std::collections::HashMap::new()));
+        }
+        let notes_expr = if cols.contains("notes") { "notes" } else { "NULL" };
+        let pinned_expr = if cols.contains("pinned") { "pinned" } else { "0" };
+        let trash_expr = if cols.contains("trash_dir_name") {
+            "trash_dir_name"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT id, name, name_key, {notes_expr}, default_url, theme_color, locked, {pinned_expr}, lifecycle,
+                    created_at, updated_at, last_opened_at, deleted_at, {trash_expr}
+             FROM profiles
+             WHERE lifecycle NOT IN ('deleted','purged')
+             ORDER BY {pinned_expr} DESC, COALESCE(last_opened_at, created_at) DESC, created_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_profile_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut accounts_map: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        let has_accounts_tbl: bool = conn
+            .query_row(
+                "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='profile_accounts'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if has_accounts_tbl {
+            let mut astmt = conn.prepare(
+                "SELECT profile_id, label FROM profile_accounts ORDER BY rowid ASC",
+            )?;
+            let iter = astmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for item in iter {
+                let (pid, lbl) = item?;
+                accounts_map.entry(pid).or_default().push(lbl);
+            }
+        }
+        Ok((rows, accounts_map))
+    }
+
+    /// 纯只读模式查询脱机数据库中的最新错误详情（不写盘，Bug 14）
+    pub fn read_offline_latest_error_for_profile(
+        db_path: &Path,
+        profile_id: &str,
+    ) -> CoreResult<Option<String>> {
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+        let msg = conn
+            .query_row(
+                "SELECT last_error FROM pending_operations
+                 WHERE profile_id = ?1 AND last_error IS NOT NULL
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![profile_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(msg)
+    }
+
+    /// 纯只读模式读取脱机数据库中的活动记录（不写盘，Bug 14）
+    pub fn read_offline_activity_logs(
+        db_path: &Path,
+        limit: usize,
+    ) -> CoreResult<Vec<ActivityLogEntry>> {
+        if !db_path.is_file() {
+            return Ok(Vec::new());
+        }
+        let conn = Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 3000;");
+        let has_tbl: bool = conn
+            .query_row(
+                "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='activity_logs'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if !has_tbl {
+            return Ok(Vec::new());
+        }
+        let cap = limit.clamp(1, 200) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, source, action, profile_id, profile_name, success, detail, created_at
+             FROM activity_logs
+             ORDER BY id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![cap], |r| {
+                let ok_i: i64 = r.get(5)?;
+                Ok(ActivityLogEntry {
+                    id: r.get(0)?,
+                    source: r.get(1)?,
+                    action: r.get(2)?,
+                    profile_id: r.get(3)?,
+                    profile_name: r.get(4)?,
+                    success: ok_i != 0,
+                    detail: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 仅记录 pending_operations 的错误信息，不改变 profiles.lifecycle（防止 deleted→error 撞唯一索引，Bug 02）
+    pub fn record_pending_operation_error(
+        &self,
+        operation_id: &str,
+        err_msg: &str,
+    ) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.connect()?;
+        conn.execute(
+            "UPDATE pending_operations SET last_error = ?1, updated_at = ?2 WHERE operation_id = ?3",
+            params![err_msg, now, operation_id],
+        )?;
+        Ok(())
+    }
+
     /// 打开一个已配置外键、WAL 与内存临时存储的新连接
     pub fn connect(&self) -> CoreResult<Connection> {
         let conn = Connection::open(&self.db_path)?;

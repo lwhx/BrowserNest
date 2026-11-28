@@ -108,6 +108,9 @@ pub struct CliProfileSummary {
     pub cdp_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ws_endpoint: Option<String>,
+    /// 当前活跃会话的唯一运行代次（供 AI 通过 list/resolve/status 校验浏览器是否重启，Bug 06）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<String>,
 }
 
 /// GUI 使用的完整环境详情
@@ -137,7 +140,7 @@ pub struct ProfileDetail {
     pub last_error: Option<String>,
 }
 
-/// 回收站中的已删除环境项
+/// 回收站中的已删除环境项（含独立健康状态，单条异常不再拖垮整个回收站列表，Bug 04）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrashedProfile {
     pub id: String,
@@ -147,6 +150,10 @@ pub struct TrashedProfile {
     pub trash_dir_name: String,
     pub trash_path: String,
     pub size_bytes: u64,
+    #[serde(default = "default_true")]
+    pub healthy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 /// 回收站恢复结果

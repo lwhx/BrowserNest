@@ -43,15 +43,81 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    Copy-Item -Force $GuiExe (Join-Path $OutDir "browsernest.exe")
-    Copy-Item -Force $CliExe (Join-Path $OutDir "browsernest-cli.exe")
+    $resolvedOutDir = (Resolve-Path $OutDir).Path.TrimEnd('\')
+
+    # Bug 15：部署前检查目标目录中无运行中主程序/CLI，避免覆盖失败留下混合版本
+    $running = Get-Process -Name "browsernest", "browsernest-cli" -ErrorAction SilentlyContinue | Where-Object {
+        try {
+            $p = $_.Path
+            $p -and $p.StartsWith($resolvedOutDir + '\', [System.StringComparison]::OrdinalIgnoreCase)
+        } catch {
+            $false
+        }
+    }
+    if ($running) {
+        throw "检测到目标目录 $resolvedOutDir 中仍有运行中的 browsernest/browsernest-cli 进程，请先退出后再升级，避免产生混合版本。"
+    }
+
+    # 两阶段暂存与失败自动回滚替换（绝不触碰目标目录中的 data\）
+    $stageDir = Join-Path $resolvedOutDir ".upgrade-staging-$([guid]::NewGuid().ToString('N'))"
+    $backupDir = Join-Path $resolvedOutDir ".upgrade-backup-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+    $dstGui = Join-Path $resolvedOutDir "browsernest.exe"
+    $dstCli = Join-Path $resolvedOutDir "browsernest-cli.exe"
+    $movedOldGui = $false
+    $movedOldCli = $false
+
+    try {
+        $stgGui = Join-Path $stageDir "browsernest.exe"
+        $stgCli = Join-Path $stageDir "browsernest-cli.exe"
+        Copy-Item -Force $GuiExe $stgGui
+        Copy-Item -Force $CliExe $stgCli
+
+        # 校验暂存文件 SHA-256 与构建源一致
+        if ((Get-FileHash $GuiExe -Algorithm SHA256).Hash -ne (Get-FileHash $stgGui -Algorithm SHA256).Hash) {
+            throw "暂存校验失败：browsernest.exe 哈希不一致"
+        }
+        if ((Get-FileHash $CliExe -Algorithm SHA256).Hash -ne (Get-FileHash $stgCli -Algorithm SHA256).Hash) {
+            throw "暂存校验失败：browsernest-cli.exe 哈希不一致"
+        }
+
+        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+        if (Test-Path $dstGui) {
+            Move-Item -Force $dstGui (Join-Path $backupDir "browsernest.exe")
+            $movedOldGui = $true
+        }
+        if (Test-Path $dstCli) {
+            Move-Item -Force $dstCli (Join-Path $backupDir "browsernest-cli.exe")
+            $movedOldCli = $true
+        }
+
+        Move-Item -Force $stgGui $dstGui
+        Move-Item -Force $stgCli $dstCli
+
+        # 全部替换成功后清理暂存与回滚备份
+        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
+    } catch {
+        Write-Warning "升级替换过程中发生错误，正在自动回滚至原版本：$($_.Exception.Message)"
+        if (Test-Path $dstGui) { Remove-Item -Force $dstGui -ErrorAction SilentlyContinue }
+        if (Test-Path $dstCli) { Remove-Item -Force $dstCli -ErrorAction SilentlyContinue }
+        if ($movedOldGui -and (Test-Path (Join-Path $backupDir "browsernest.exe"))) {
+            Move-Item -Force (Join-Path $backupDir "browsernest.exe") $dstGui
+        }
+        if ($movedOldCli -and (Test-Path (Join-Path $backupDir "browsernest-cli.exe"))) {
+            Move-Item -Force (Join-Path $backupDir "browsernest-cli.exe") $dstCli
+        }
+        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
+        throw
+    }
 
     # 输出 SHA-256 校验值清单
     $hashes = @(
-        Get-FileHash (Join-Path $OutDir "browsernest.exe") -Algorithm SHA256
-        Get-FileHash (Join-Path $OutDir "browsernest-cli.exe") -Algorithm SHA256
+        Get-FileHash $dstGui -Algorithm SHA256
+        Get-FileHash $dstCli -Algorithm SHA256
     ) | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
-    Set-Content -Path (Join-Path $OutDir "SHA256SUMS.txt") -Value $hashes -Encoding UTF8
+    Set-Content -Path (Join-Path $resolvedOutDir "SHA256SUMS.txt") -Value $hashes -Encoding UTF8
 
     if ($AddToPath) {
         $resolvedOut = (Resolve-Path $OutDir).Path.TrimEnd('\')

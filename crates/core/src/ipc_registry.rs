@@ -88,17 +88,23 @@ impl IpcRequestRegistry {
         }
     }
 
-    /// 执行前原子占位或重放判定
+    /// 执行前原子占位或重放判定（严格拒绝含首尾空白的非法 request_id，防止客户端与服务端匹配不一致，Bug 07）
     pub fn begin_or_replay(
         &self,
         request_id: &str,
         method: &str,
         params: &Value,
     ) -> BeginDecision {
-        let id = request_id.trim();
-        if id.is_empty() {
+        if request_id.is_empty() {
             return BeginDecision::Proceed;
         }
+        if request_id != request_id.trim() || request_id.chars().any(char::is_control) {
+            return BeginDecision::Reject(ErrorPayload::new(
+                ErrorCode::InvalidArgument,
+                "request_id 不能包含首尾空白字符或控制字符。",
+            ));
+        }
+        let id = request_id;
         let fp = Self::compute_fingerprint(method, params);
         let Ok(mut guard) = self.inner.lock() else {
             return BeginDecision::Proceed;
@@ -278,5 +284,15 @@ mod tests {
             reg.begin_or_replay("req-1", "profile.open", &p1_reordered),
             BeginDecision::Replay(_)
         ));
+
+        // 5. Bug 07：含首尾空白或控制字符的 request_id 必须拒绝（InvalidArgument），禁止 trim 后静默归一碰撞
+        match reg.begin_or_replay(" req-1 ", "profile.open", &p1) {
+            BeginDecision::Reject(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
+            _ => panic!("expected InvalidArgument for padded request_id"),
+        }
+        match reg.begin_or_replay("req\tbad", "profile.open", &p1) {
+            BeginDecision::Reject(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
+            _ => panic!("expected InvalidArgument for control char request_id"),
+        }
     }
 }
