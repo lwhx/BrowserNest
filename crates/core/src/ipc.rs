@@ -309,8 +309,14 @@ fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandl
     match serde_json::to_vec(&resp) {
         Ok(bytes) => {
             if bytes.len() > MAX_FRAME_SIZE {
+                // 超长 request_id 可能导致错误响应自身超过 1 MiB，此处按 128 字节上限安全截断/清空
+                let safe_req_id = if resp.request_id.len() <= 128 {
+                    resp.request_id
+                } else {
+                    String::new()
+                };
                 let err_resp = IpcResponse::err(
-                    resp.request_id,
+                    safe_req_id,
                     CoreError::new(
                         ErrorCode::ResponseTooLarge,
                         "响应体积超过 1 MiB 协议上限。",
@@ -333,12 +339,13 @@ fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandl
 /// 客户端发送一次 Named Pipe 请求并在严格 Overlapped 超时内等待响应（严格校验 request_id 与响应协议版本，Bug 07 & 16）
 pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<IpcResponse> {
     if !request.request_id.is_empty()
-        && (request.request_id != request.request_id.trim()
+        && (request.request_id.len() > 128
+            || request.request_id != request.request_id.trim()
             || request.request_id.chars().any(char::is_control))
     {
         return Err(CoreError::new(
             ErrorCode::InvalidArgument,
-            "request_id 不能包含首尾空白字符或控制字符。",
+            "request_id 无效：长度不能超过 128 字节，且不能包含首尾空白字符或控制字符。",
         ));
     }
     let pipe_name = pipe_name_for_current_session()?;

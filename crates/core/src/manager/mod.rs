@@ -8,7 +8,7 @@ use crate::cdp::{
     build_cdp_url, find_available_cdp_port, find_available_cdp_port_avoiding,
     probe_verified_cdp_version, send_cdp_browser_close,
 };
-use crate::db::{Database, ProfileRow, SessionRow};
+use crate::db::{Database, ProfilePageQuery, ProfileRow, ProfileSortOrder, SessionRow};
 use crate::error::{CoreError, CoreResult};
 use crate::ipc_registry::{BeginDecision, IpcRequestRegistry};
 use crate::lease::TaskLeaseManager;
@@ -29,16 +29,17 @@ use crate::system::{
     swap_rollback_snapshot_with_journal,
 };
 use crate::validation::{
-    validate_and_normalize_name, validate_cdp_port, validate_optional_notes,
-    validate_optional_theme_color, validate_uuid,
+    validate_and_normalize_name, validate_cdp_port, validate_ipc_request_id,
+    validate_optional_notes, validate_optional_search_query, validate_optional_theme_color,
+    validate_uuid,
 };
 use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
-    CliProfileSummary, CloseResult, DeleteResult, DiskSizeStatus, ErrorCode, ErrorProfileAction,
-    IpcRequest, IpcResponse, LeaseInfo, LeasePublicInfo, OpenAction, OpenResult, ProfileDetail,
-    ProfileLifecycle, ProfileStatus, PurgeResult, RestoreResult, RollbackSnapshot,
-    SnapshotPurgeResult, StorageInfo, TrashedProfile, CDP_LOOPBACK_HOST, MAX_LIST_PROFILES,
-    PROTOCOL_VERSION,
+    CliProfilePage, CliProfileSummary, CloseResult, DeleteResult, DiskSizeStatus, ErrorCode,
+    ErrorProfileAction, IpcRequest, IpcResponse, LeaseInfo, LeasePublicInfo, OpenAction,
+    OpenResult, ProfileDetail, ProfileLifecycle, ProfileStatus, PurgeResult, RestoreResult,
+    RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile, CDP_LOOPBACK_HOST,
+    MAX_FRAME_SIZE, MAX_LIST_PROFILES, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -58,6 +59,51 @@ pub use runtime_monitor::{
 
 /// 浏览器启动及 CDP 就绪等待上限（20 秒）
 const LAUNCH_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 零分配流式 JSON 字节计数写入器：超过 `max_bytes` 立即中断序列化，避免分配近 1 MiB 临时缓冲区
+struct BoundedByteCounter {
+    written: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.max_bytes {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "json payload exceeded max byte limit",
+            ));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 流式核验 JSON 序列化体积是否不超过 `max_bytes`（零堆内存复制）
+fn check_json_byte_limit<T: serde::Serialize>(val: &T, max_bytes: usize) -> CoreResult<()> {
+    let mut counter = BoundedByteCounter {
+        written: 0,
+        max_bytes,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut counter, val) {
+        Ok(()) => Ok(()),
+        Err(_) if counter.exceeded => Err(CoreError::new(
+            ErrorCode::ResponseTooLarge,
+            format!(
+                "列表响应体积超过 {max_bytes} 字节（1 MiB 协议帧安全上限），请调小 --limit（如 --limit 50）或配合 --search / --cursor 分页查询。"
+            ),
+        )),
+        Err(e) => Err(CoreError::from(e)),
+    }
+}
 
 /// 优雅关闭等待进程退出上限（10 秒）
 const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -668,8 +714,13 @@ impl CoreManager {
         force_runtime_refresh: bool,
         refresh_sizes: bool,
     ) -> CoreResult<Vec<ProfileDetail>> {
-        let rows = self.db.list_live_profiles()?;
-        let mut accounts_map = self.db.list_all_accounts_map()?;
+        let (rows, mut accounts_map) = self.db.list_live_profiles_with_accounts()?;
+        let error_ids: Vec<String> = rows
+            .iter()
+            .filter(|r| r.lifecycle == ProfileLifecycle::Error)
+            .map(|r| r.id.clone())
+            .collect();
+        let mut latest_errors = self.db.list_latest_errors_for_profiles(&error_ids)?;
         let rt_table = if force_runtime_refresh {
             self.runtime_monitor.refresh_now()
         } else {
@@ -687,7 +738,7 @@ impl CoreManager {
                 .to_string();
             let snap = rt_table.get_or_default(&row.id, row.lifecycle, ud_str);
             let last_error = if row.lifecycle == ProfileLifecycle::Error {
-                self.db.get_latest_error_for_profile(&row.id)?
+                latest_errors.remove(&row.id)
             } else {
                 snap.last_error
             };
@@ -821,51 +872,131 @@ impl CoreManager {
         Database::read_offline_activity_logs(&db_path, limit)
     }
 
-    /// 列出全部活动环境精简信息（供 CLI `list` 使用，严格受 2000 条上限保护）
+    /// 列出全部活动环境精简信息（供 CLI `list` 使用，严格受 2000 条与 1 MiB 协议帧上限保护）
     pub fn list_cli_profiles(&self) -> CoreResult<Vec<CliProfileSummary>> {
         self.list_cli_profiles_filtered(None, None, None)
     }
 
-    /// 支持按页码、每页条数与关键词过滤的活动环境列表（统一复用 RuntimeMonitor 共享快照，零重复进程枚举）
+    /// 支持按页码、每页条数与关键词过滤的活动环境列表（向后兼容旧签名，底层全量下推至 SQLite 索引与分页）
     pub fn list_cli_profiles_filtered(
         &self,
         page: Option<usize>,
         limit: Option<usize>,
         search: Option<&str>,
     ) -> CoreResult<Vec<CliProfileSummary>> {
-        let rows = self.db.list_active_profiles()?;
-        if page.is_none() && limit.is_none() && search.is_none() && rows.len() > MAX_LIST_PROFILES {
+        self.list_cli_profiles_page(page, limit, None, search, false)
+            .map(|p| p.items)
+    }
+
+    /// 统一 CLI / IPC SQL 下推分页查询：
+    /// - 全部筛选、Unicode NFKC 搜索、排序与 `LIMIT/OFFSET` 或游标 `id > cursor` 在 SQLite 单次只读快照内执行；
+    /// - 仅按当前页 UUID 集合批量加载账号标签，绝不扫描全表数万行标签；
+    /// - 脱离 DB 锁后 O(1) 读取 `RuntimeMonitor` 共享快照组装状态与 CDP；
+    /// - 对真实序列化 JSON 字节大小执行 1 MiB 单帧安全保护（预留 32 KiB 封包余量），超限明确返回 `ResponseTooLarge`。
+    pub fn list_cli_profiles_page(
+        &self,
+        page: Option<usize>,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        search: Option<&str>,
+        with_meta: bool,
+    ) -> CoreResult<CliProfilePage> {
+        if page == Some(0) {
             return Err(CoreError::new(
-                ErrorCode::ResponseTooLarge,
-                format!("活动环境数量超过单次列表上限（{MAX_LIST_PROFILES}），请使用 --page 和 --limit 分页查询。"),
+                ErrorCode::InvalidArgument,
+                "页码 `--page` 必须从 1 开始。",
             ));
         }
-        let mut accounts_map = self.db.list_all_accounts_map()?;
-        let rt_table = self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE);
-        let q = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        if limit == Some(0) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                "每页数量 `--limit` 必须大于 0（建议 1..=500）。",
+            ));
+        }
+        let valid_cursor = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw_cur) => Some(validate_uuid(raw_cur)?),
+            None => None,
+        };
+        if valid_cursor.is_some() && page.is_some() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                "不能同时指定 `--cursor` 与 `--page`，请选择其中一种分页方式。",
+            ));
+        }
 
-        let mut filtered: Vec<CliProfileSummary> = Vec::with_capacity(rows.len());
-        for row in rows {
-            let accounts = accounts_map.remove(&row.id).unwrap_or_default();
-            if let Some(ref kw) = q {
-                let matched = row.name.to_lowercase().contains(kw)
-                    || row.id.to_lowercase().contains(kw)
-                    || row
-                        .notes
-                        .as_deref()
-                        .is_some_and(|n| n.to_lowercase().contains(kw))
-                    || accounts.iter().any(|a| a.to_lowercase().contains(kw));
-                if !matched {
-                    continue;
-                }
+        let trimmed_search = validate_optional_search_query(search)?;
+        let is_paginated = page.is_some() || limit.is_some() || valid_cursor.is_some();
+
+        // 无分页无搜索时，先用索引快速计数，超 2000 条直接拒载而绝不把全表拉入内存
+        if !is_paginated && trimmed_search.is_none() {
+            let total_active = self.db.count_active_profiles()?;
+            if total_active > MAX_LIST_PROFILES {
+                return Err(CoreError::new(
+                    ErrorCode::ResponseTooLarge,
+                    format!(
+                        "活动环境数量（{total_active}）超过单次列表上限（{MAX_LIST_PROFILES}），请使用 --page 和 --limit（或 --cursor）分页查询。"
+                    ),
+                ));
             }
+        }
+
+        let query = if is_paginated {
+            let page_size = limit.unwrap_or(100).clamp(1, 500);
+            ProfilePageQuery {
+                page: if valid_cursor.is_some() {
+                    None
+                } else {
+                    Some(page.unwrap_or(1))
+                },
+                limit: Some(page_size),
+                cursor: valid_cursor,
+                search: trimmed_search,
+                lifecycle: Some(ProfileLifecycle::Active),
+                pinned: None,
+                locked: None,
+                sort: ProfileSortOrder::UuidAsc,
+                include_total: with_meta,
+            }
+        } else {
+            // 无分页（全量或纯搜索）：仍通过 LIMIT MAX_LIST_PROFILES + 1 防止结果集失控
+            ProfilePageQuery {
+                page: None,
+                limit: Some(MAX_LIST_PROFILES),
+                cursor: None,
+                search: trimmed_search,
+                lifecycle: Some(ProfileLifecycle::Active),
+                pinned: None,
+                locked: None,
+                sort: ProfileSortOrder::PinnedRecentDesc,
+                include_total: with_meta,
+            }
+        };
+
+        let mut page_res = self.db.query_profiles_page(&query)?;
+        if !is_paginated && page_res.has_more {
+            return Err(CoreError::new(
+                ErrorCode::ResponseTooLarge,
+                format!(
+                    "匹配的活动环境数量超过单次列表上限（{MAX_LIST_PROFILES}），请使用 --page 和 --limit（或 --cursor）分页查询。"
+                ),
+            ));
+        }
+
+        // 脱离 DB 锁后 O(1) 读取 RuntimeMonitor 共享快照，无锁嵌套且零额外进程枚举
+        let rt_table = self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE);
+        let mut items: Vec<CliProfileSummary> = Vec::with_capacity(page_res.items.len());
+        for row in page_res.items {
+            let accounts = page_res
+                .accounts_by_profile
+                .remove(&row.id)
+                .unwrap_or_default();
             let ud_str = self
                 .storage
                 .profile_user_data_dir(&row.id)
                 .to_string_lossy()
                 .to_string();
             let snap = rt_table.get_or_default(&row.id, row.lifecycle, ud_str);
-            filtered.push(CliProfileSummary {
+            items.push(CliProfileSummary {
                 id: row.id,
                 name: row.name,
                 status: snap.status,
@@ -878,20 +1009,130 @@ impl CoreManager {
             });
         }
 
-        if page.is_some() || limit.is_some() {
-            // Bug 05：分页查询采用不可变 UUID 字典序，避免翻页期间打开环境变更 last_opened_at 导致跨页重复或遗漏
-            filtered.sort_by(|a, b| a.id.cmp(&b.id));
-            let page_num = page.unwrap_or(1).max(1);
-            let page_size = limit.unwrap_or(100).clamp(1, 500);
-            let start = (page_num - 1).saturating_mul(page_size);
-            if start >= filtered.len() {
-                return Ok(Vec::new());
-            }
-            let end = (start + page_size).min(filtered.len());
-            return Ok(filtered[start..end].to_vec());
+        let result = CliProfilePage {
+            items,
+            total: page_res.total,
+            has_more: page_res.has_more,
+            next_cursor: page_res.next_cursor,
+        };
+
+        // 零分配流式测算真实 JSON 序列化字节体积（预留 32 KiB 给外层 IpcResponse 封包，超限即刻中止序列化）
+        const MAX_IPC_LIST_PAYLOAD_BYTES: usize = MAX_FRAME_SIZE - 32 * 1024;
+        if with_meta {
+            check_json_byte_limit(&result, MAX_IPC_LIST_PAYLOAD_BYTES)?;
+        } else {
+            check_json_byte_limit(&result.items, MAX_IPC_LIST_PAYLOAD_BYTES)?;
         }
 
-        Ok(filtered)
+        Ok(result)
+    }
+
+    /// 面向 GUI 的统一 SQL 分页查询入口（直接复用 `query_profiles_page` + `RuntimeMonitor` + `DiskUsageService`）
+    #[allow(clippy::type_complexity)]
+    pub fn list_profiles_page(
+        &self,
+        query: &ProfilePageQuery,
+        force_runtime_refresh: bool,
+        refresh_sizes: bool,
+    ) -> CoreResult<(Vec<ProfileDetail>, Option<usize>, bool, Option<String>)> {
+        let mut page_res = self.db.query_profiles_page(query)?;
+        let error_ids: Vec<String> = page_res
+            .items
+            .iter()
+            .filter(|r| r.lifecycle == ProfileLifecycle::Error)
+            .map(|r| r.id.clone())
+            .collect();
+        let mut latest_errors = self.db.list_latest_errors_for_profiles(&error_ids)?;
+        let rt_table = if force_runtime_refresh {
+            self.runtime_monitor.refresh_now()
+        } else {
+            self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE)
+        };
+        let mut out = Vec::with_capacity(page_res.items.len());
+        let mut high_priority_ids: Vec<String> = Vec::new();
+        let mut normal_priority_ids: Vec<String> = Vec::new();
+
+        for (idx, row) in page_res.items.into_iter().enumerate() {
+            let ud_str = self
+                .storage
+                .profile_user_data_dir(&row.id)
+                .to_string_lossy()
+                .to_string();
+            let snap = rt_table.get_or_default(&row.id, row.lifecycle, ud_str);
+            let last_error = if row.lifecycle == ProfileLifecycle::Error {
+                latest_errors.remove(&row.id)
+            } else {
+                snap.last_error
+            };
+            let downloads_dir = self
+                .storage
+                .profile_downloads_dir(&row.id)
+                .to_string_lossy()
+                .to_string();
+            let size_snap = self.disk_usage.get_snapshot(&row.id);
+            let is_high = idx < 24
+                || matches!(
+                    snap.status,
+                    ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
+                );
+            if refresh_sizes
+                || matches!(
+                    size_snap.scan_status,
+                    DiskSizeStatus::Pending | DiskSizeStatus::Stale | DiskSizeStatus::Error
+                )
+            {
+                if is_high {
+                    high_priority_ids.push(row.id.clone());
+                } else {
+                    normal_priority_ids.push(row.id.clone());
+                }
+            }
+            let accounts = page_res
+                .accounts_by_profile
+                .remove(&row.id)
+                .unwrap_or_default();
+
+            out.push(ProfileDetail {
+                id: row.id,
+                name: row.name,
+                accounts,
+                notes: row.notes,
+                default_url: row.default_url,
+                theme_color: row.theme_color,
+                locked: row.locked,
+                pinned: row.pinned,
+                size_bytes: size_snap.size_bytes,
+                size_status: size_snap.scan_status,
+                size_calculated_at: size_snap.calculated_at,
+                size_revision: size_snap.revision,
+                size_storage_identity: Some(size_snap.storage_identity),
+                size_error: size_snap.last_error,
+                lifecycle: row.lifecycle,
+                status: snap.status,
+                runtime_revision: snap.revision,
+                runtime_storage_identity: Some(rt_table.runtime_identity.clone()),
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+                last_opened_at: row.last_opened_at,
+                downloads_dir,
+                cdp_port: snap.cdp_port,
+                cdp_url: snap.cdp_url,
+                ws_endpoint: snap.ws_endpoint,
+                generation_id: snap.generation_id,
+                last_error,
+            });
+        }
+
+        if refresh_sizes {
+            let _ = self.disk_usage.request_rescan(&high_priority_ids, true);
+            let _ = self.disk_usage.request_rescan(&normal_priority_ids, false);
+        } else if !high_priority_ids.is_empty() || !normal_priority_ids.is_empty() {
+            let _ = self
+                .disk_usage
+                .schedule_missing_or_stale(&high_priority_ids, &normal_priority_ids);
+        }
+
+        Ok((out, page_res.total, page_res.has_more, page_res.next_cursor))
     }
 
     /// 按完整规范化名称或绑定的账号标签（如 `抖音-01`、`小红书-01`）精确反查唯一活动浏览器环境

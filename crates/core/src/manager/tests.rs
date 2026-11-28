@@ -810,6 +810,8 @@
             vec![b'B'; 8 * 1024],
         )
         .unwrap();
+        // 写入测试文件后主动使缓存失效进入待统计，避免 create_profile 触发的首扫早于写入完成导致缓存已 Ready
+        mgr_sec.invalidate_size_cache(&p2.id);
         // 连续多次调用普通 list_profiles_with_options(false) 绝不能因 revision 覆写吞掉排队中的扫描任务
         for _ in 0..8 {
             let _ = mgr_sec.list_profiles_with_options(false).unwrap();
@@ -1346,6 +1348,388 @@
         );
         mon_no_ctime.shutdown();
         mon_cdp.shutdown();
+
+        mgr.shutdown_background_services();
+        drop(mgr);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_task3_sql_pagination_2000_profiles_50_accounts_cursor_and_1mib_guard() {
+        use std::collections::HashSet;
+
+        let base = std::env::temp_dir().join(format!("browsernest-t3-sql-{}", Uuid::new_v4()));
+        let app_data = base.join("app_data");
+        let browser_root = base.join("browser_root");
+        let storage = make_real_test_storage(&app_data, &browser_root, "inst-t3-sql");
+        let mgr = CoreManager::new(storage.clone()).expect("init core");
+
+        // 1. 事务批量写入 2000 个活动环境（其中环境 0 绑定满 50 个账号标签，部分环境带长备注用于 1 MiB 压力边界）
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut special_50_id = String::new();
+        {
+            let mut conn = mgr.db.connect().expect("db conn");
+            let tx = conn.transaction().expect("tx");
+            let mut ins_p = tx
+                .prepare(
+                    "INSERT INTO profiles (
+                        id, name, name_key, notes, search_notes_key, default_url, theme_color,
+                        locked, pinned, lifecycle, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, '#E11D48', ?6, ?7, 'active', ?8, ?8)",
+                )
+                .unwrap();
+            let mut ins_a = tx
+                .prepare(
+                    "INSERT INTO profile_accounts (profile_id, label, label_key, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .unwrap();
+
+            for i in 0..2000usize {
+                let id = format!("00000000-0000-4000-8000-{i:012}");
+                let name = if i % 10 == 0 {
+                    format!("小红书矩阵-{i:04}")
+                } else {
+                    format!("通用环境-{i:04}")
+                };
+                let name_key = crate::validation::normalize_search_text(&name);
+                let notes = if i < 420 {
+                    // 为前 420 条配置长备注 + 35 个长标签（合计序列化后 > 1.2 MiB）以实测 1 MiB 单帧拦截边界
+                    format!("大载荷环境-{i:04}-{}", "超长备注内容测压".repeat(32))
+                } else {
+                    format!("常规备注-{i:04}")
+                };
+                let search_notes_key = crate::validation::normalize_search_text(&notes);
+                let locked = if i % 5 == 0 { 1 } else { 0 };
+                let pinned = if i < 3 { 1 } else { 0 };
+                ins_p
+                    .execute(rusqlite::params![
+                        id,
+                        name,
+                        name_key,
+                        notes,
+                        search_notes_key,
+                        locked,
+                        pinned,
+                        now
+                    ])
+                    .unwrap();
+
+                if i == 0 {
+                    special_50_id = id.clone();
+                    for k in 0..50usize {
+                        let lbl = format!("满载标签-A-{k:02}");
+                        let key = crate::validation::normalize_search_text(&lbl);
+                        ins_a
+                            .execute(rusqlite::params![id, lbl, key, now])
+                            .unwrap();
+                    }
+                } else if i < 420 {
+                    for k in 0..35usize {
+                        let lbl = format!("小红书长账号标签-{i:04}-子号编号-{k:02}-专属识别码");
+                        let key = crate::validation::normalize_search_text(&lbl);
+                        ins_a
+                            .execute(rusqlite::params![id, lbl, key, now])
+                            .unwrap();
+                    }
+                } else {
+                    let lbl = format!("抖音账号-{i:04}");
+                    let key = crate::validation::normalize_search_text(&lbl);
+                    ins_a
+                        .execute(rusqlite::params![id, lbl, key, now])
+                        .unwrap();
+                }
+            }
+            drop(ins_a);
+            drop(ins_p);
+            tx.commit().unwrap();
+        }
+        assert_eq!(mgr.db.count_active_profiles().unwrap(), 2000);
+
+        // 2. 验证 2000 环境分页完整遍历（page=1..=10, limit=200）：零重复、零遗漏，且中途修改 last_opened_at 不漂移
+        let mut seen_pages: HashSet<String> = HashSet::with_capacity(2000);
+        let mut ordered_by_page: Vec<String> = Vec::with_capacity(2000);
+        for pg in 1..=10usize {
+            let items = mgr
+                .list_cli_profiles_filtered(Some(pg), Some(200), None)
+                .expect("page query");
+            assert_eq!(items.len(), 200);
+            if pg == 3 {
+                // 翻页途中修改某条记录的 last_opened_at，UUID 字典序分页必须保持严格稳定
+                mgr.db.touch_last_opened(&items[0].id).unwrap();
+            }
+            for item in items {
+                assert!(seen_pages.insert(item.id.clone()), "分页不得重复返回 {}", item.id);
+                ordered_by_page.push(item.id);
+            }
+        }
+        assert_eq!(seen_pages.len(), 2000);
+        // 超出总页数返回空
+        assert!(mgr
+            .list_cli_profiles_filtered(Some(11), Some(200), None)
+            .unwrap()
+            .is_empty());
+
+        // 3. 验证游标 cursor 翻页与 page/limit 翻页顺序和全集 100% 一致，且 with_meta 元数据准确
+        let mut cursor: Option<String> = None;
+        let mut ordered_by_cursor: Vec<String> = Vec::with_capacity(2000);
+        let mut cursor_rounds = 0usize;
+        loop {
+            let page = mgr
+                .list_cli_profiles_page(None, Some(250), cursor.as_deref(), None, true)
+                .expect("cursor page");
+            assert_eq!(page.total, Some(2000));
+            for item in &page.items {
+                ordered_by_cursor.push(item.id.clone());
+            }
+            cursor_rounds += 1;
+            if !page.has_more {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            assert!(page.next_cursor.is_some());
+            cursor = page.next_cursor;
+        }
+        assert_eq!(cursor_rounds, 8);
+        assert_eq!(ordered_by_cursor, ordered_by_page);
+
+        // 4. 参数边界与冲突校验：cursor 与任意 page（含 page=1）互斥、page=0/limit=0/非法 cursor/超长 search 均报 InvalidArgument；超大 page 返空页
+        for bad_page in [1usize, 2usize] {
+            let conflict_err = mgr
+                .list_cli_profiles_page(
+                    Some(bad_page),
+                    Some(50),
+                    Some("00000000-0000-4000-8000-000000000010"),
+                    None,
+                    false,
+                )
+                .unwrap_err();
+            assert_eq!(conflict_err.code, ErrorCode::InvalidArgument);
+        }
+        assert_eq!(
+            mgr.list_cli_profiles_page(Some(0), Some(50), None, None, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            mgr.list_cli_profiles_page(Some(1), Some(0), None, None, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            mgr.list_cli_profiles_page(None, Some(50), Some("not-a-uuid"), None, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidUuid
+        );
+        assert_eq!(
+            mgr.list_cli_profiles_page(Some(1), Some(20), None, Some(&"%".repeat(30_000)), false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        // 超大 page（usize::MAX）必须安全返回空页而非溢出回绕返首页
+        let huge_pg = mgr
+            .list_cli_profiles_page(Some(usize::MAX), Some(100), None, None, true)
+            .expect("huge page returns empty");
+        assert!(huge_pg.items.is_empty());
+        assert!(!huge_pg.has_more);
+        assert_eq!(huge_pg.total, Some(2000));
+        // 游标指向末条或不存在的大 UUID 时返回空页且 has_more == false
+        let end_cur = mgr
+            .list_cli_profiles_page(
+                None,
+                Some(50),
+                Some("00000000-0000-4000-8000-000000001999"),
+                None,
+                false,
+            )
+            .unwrap();
+        assert!(end_cur.items.is_empty());
+        assert!(!end_cur.has_more);
+
+        // 5. 验证单环境 50 个账号标签完整按页加载，且精确 resolve_profile 命中第 50 个标签绝不串号
+        let first_page = mgr
+            .list_cli_profiles_filtered(Some(1), Some(10), None)
+            .unwrap();
+        assert_eq!(first_page[0].id, special_50_id);
+        assert_eq!(first_page[0].accounts.len(), 50);
+        let resolved = mgr.resolve_profile("满载标签-A-49").expect("resolve 50th label");
+        assert_eq!(resolved.id, special_50_id);
+        assert_eq!(resolved.matched_by.as_deref(), Some("account"));
+
+        // 6. 验证 IPC profile.list 向后兼容、严格参数类型校验与超长 request_id 1 MiB 防护
+        let ipc_arr = mgr.dispatch_ipc_request(
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                request_id: "t3-ipc-arr".into(),
+                method: "profile.list".into(),
+                params: json!({ "page": 1, "limit": 5, "search": "小红书矩阵" }),
+            },
+            || false,
+        );
+        assert!(ipc_arr.error.is_none());
+        let arr_val = ipc_arr.result.unwrap();
+        assert!(arr_val.is_array(), "默认 profile.list 必须保持纯 JSON 数组格式以兼容旧 CLI/AI");
+        assert_eq!(arr_val.as_array().unwrap().len(), 5);
+
+        let ipc_meta = mgr.dispatch_ipc_request(
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                request_id: "t3-ipc-meta".into(),
+                method: "profile.list".into(),
+                params: json!({ "limit": 5, "search": "小红书矩阵", "with_meta": true }),
+            },
+            || false,
+        );
+        assert!(ipc_meta.error.is_none());
+        let meta_val = ipc_meta.result.unwrap();
+        assert_eq!(meta_val["total"].as_u64(), Some(200));
+        assert_eq!(meta_val["has_more"].as_bool(), Some(true));
+        assert!(meta_val["next_cursor"].as_str().is_some());
+
+        // 非法参数类型绝不静默降级为默认值
+        for bad_params in [
+            json!({ "limit": -1 }),
+            json!({ "page": "2" }),
+            json!({ "with_meta": "true" }),
+            json!({ "cursor": 123 }),
+            json!({ "search": ["bad"] }),
+        ] {
+            let bad_resp = mgr.dispatch_ipc_request(
+                IpcRequest {
+                    version: PROTOCOL_VERSION,
+                    request_id: "t3-bad-type".into(),
+                    method: "profile.list".into(),
+                    params: bad_params,
+                },
+                || false,
+            );
+            assert_eq!(
+                bad_resp.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::InvalidArgument)
+            );
+        }
+
+        // 超长 40 KiB request_id 必须被服务端直接拒绝且返回错误帧严格 < MAX_FRAME_SIZE（不回显超长 ID）
+        let huge_req_resp = mgr.dispatch_ipc_request(
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                request_id: "r".repeat(40 * 1024),
+                method: "profile.list".into(),
+                params: json!({ "limit": 1 }),
+            },
+            || false,
+        );
+        assert_eq!(
+            huge_req_resp.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::InvalidArgument)
+        );
+        assert!(huge_req_resp.request_id.is_empty());
+        assert!(
+            serde_json::to_vec(&huge_req_resp).unwrap().len() < browsernest_protocol::MAX_FRAME_SIZE
+        );
+
+        // 7. 验证 1 MiB 真实序列化字节上限保护：全量与分页大页（limit=500，含 420 条大载荷）均报 ResponseTooLarge，调小 limit=50 完整 IpcResponse < 1 MiB
+        assert_eq!(
+            mgr.list_cli_profiles().unwrap_err().code,
+            ErrorCode::ResponseTooLarge
+        );
+        assert_eq!(
+            mgr.list_cli_profiles_filtered(Some(1), Some(500), None)
+                .unwrap_err()
+                .code,
+            ErrorCode::ResponseTooLarge
+        );
+        let safe_page_resp = mgr.dispatch_ipc_request(
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                request_id: "t3-safe-50".into(),
+                method: "profile.list".into(),
+                params: json!({ "page": 1, "limit": 50 }),
+            },
+            || false,
+        );
+        assert!(safe_page_resp.error.is_none());
+        let safe_frame_bytes = serde_json::to_vec(&safe_page_resp).unwrap().len();
+        assert!(
+            safe_frame_bytes < browsernest_protocol::MAX_FRAME_SIZE,
+            "调小 limit=50 后整包 IpcResponse（{safe_frame_bytes} B）必须小于 1 MiB"
+        );
+
+        // 8. 验证 CoreManager::list_profiles_page 与 create_profile/update_profile 备注变更同步 search_notes_key
+        let (gui_items, gui_total, gui_has_more, gui_cursor) = mgr
+            .list_profiles_page(
+                &crate::db::ProfilePageQuery {
+                    page: Some(1),
+                    limit: Some(10),
+                    cursor: None,
+                    search: None,
+                    lifecycle: None,
+                    pinned: None,
+                    locked: None,
+                    sort: crate::db::ProfileSortOrder::PinnedRecentDesc,
+                    include_total: true,
+                },
+                false,
+                false,
+            )
+            .expect("list_profiles_page");
+        assert_eq!(gui_items.len(), 10);
+        assert_eq!(gui_total, Some(2000));
+        assert!(gui_has_more);
+        assert!(gui_cursor.is_none());
+
+        let created = mgr
+            .create_profile(
+                "备注同步环境",
+                &[],
+                Some("初始备注-ALPHA"),
+                None,
+                false,
+            )
+            .expect("create profile");
+        assert_eq!(
+            mgr.list_cli_profiles_filtered(Some(1), Some(20), Some("初始备注-alpha"))
+                .unwrap()
+                .len(),
+            1
+        );
+        mgr.update_profile(
+            &created.id,
+            "备注同步环境",
+            &[],
+            Some("新全角备注－ＢＥＴＡ"),
+            None,
+            false,
+        )
+        .expect("update notes");
+        assert!(mgr
+            .list_cli_profiles_filtered(Some(1), Some(20), Some("初始备注-alpha"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            mgr.list_cli_profiles_filtered(Some(1), Some(20), Some("新全角备注-beta"))
+                .unwrap()
+                .len(),
+            1
+        );
+        mgr.update_profile(&created.id, "备注同步环境", &[], None, None, false)
+            .expect("clear notes");
+        assert!(mgr
+            .list_cli_profiles_filtered(Some(1), Some(20), Some("新全角备注-beta"))
+            .unwrap()
+            .is_empty());
+
+        // 9. 验证 2001 环境下 get_active_profile 与 run_doctor 正常返回，且无分页全量查询直接命中 count_active_profiles > 2000 快速拒载
+        let active_val = mgr.get_active_profile().expect("active on 2001 profiles");
+        assert_eq!(active_val["ok"].as_bool(), Some(true));
+        let doctor_val = mgr.run_doctor().expect("doctor on 2001 profiles");
+        assert_eq!(doctor_val["ok"].as_bool(), Some(true));
+        let over_2000_err = mgr.list_cli_profiles().unwrap_err();
+        assert_eq!(over_2000_err.code, ErrorCode::ResponseTooLarge);
 
         mgr.shutdown_background_services();
         drop(mgr);

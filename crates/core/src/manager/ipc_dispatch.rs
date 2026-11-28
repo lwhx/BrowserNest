@@ -8,6 +8,10 @@ impl CoreManager {
     where
         F: Fn() -> bool,
     {
+        if let Err(e) = validate_ipc_request_id(&req.request_id) {
+            return IpcResponse::err(String::new(), e.to_payload());
+        }
+
         if req.version != PROTOCOL_VERSION {
             return IpcResponse::err(
                 req.request_id,
@@ -56,21 +60,20 @@ impl CoreManager {
         }
 
         let res: CoreResult<Value> = match req.method.as_str() {
-            "profile.list" => {
-                let page = req
-                    .params
-                    .get("page")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as usize);
-                let limit = req
-                    .params
-                    .get("limit")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as usize);
-                let search = req.params.get("search").and_then(|v| v.as_str());
-                self.list_cli_profiles_filtered(page, limit, search)
-                    .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
-            }
+            "profile.list" => (|| -> CoreResult<Value> {
+                let page = parse_optional_usize_param(&req.params, "page")?;
+                let limit = parse_optional_usize_param(&req.params, "limit")?;
+                let cursor = parse_optional_str_param(&req.params, "cursor")?;
+                let search = parse_optional_str_param(&req.params, "search")?;
+                let with_meta = parse_optional_bool_param(&req.params, "with_meta")?.unwrap_or(false);
+                if with_meta {
+                    let res = self.list_cli_profiles_page(page, limit, cursor, search, true)?;
+                    serde_json::to_value(res).map_err(CoreError::from)
+                } else {
+                    let res = self.list_cli_profiles_page(page, limit, cursor, search, false)?;
+                    serde_json::to_value(res.items).map_err(CoreError::from)
+                }
+            })(),
 
             "profile.resolve" => {
                 let name = req
@@ -270,4 +273,61 @@ impl CoreManager {
             updated_at: now,
         })
     }
+}
+
+/// 严格解析可选非负整数参数（拒绝负数、浮点数、字符串等非法类型，防静默降级或 32 位截断）
+fn parse_optional_usize_param(params: &Value, key: &str) -> CoreResult<Option<usize>> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val.as_u64().ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{key}` 必须为非负整数。"),
+        )
+    })?;
+    let parsed = usize::try_from(raw).map_err(|_| {
+        CoreError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{key}` 超出允许的整数范围。"),
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+/// 严格解析可选字符串参数（拒绝数字、对象、数组等非法类型）
+fn parse_optional_str_param<'a>(params: &'a Value, key: &str) -> CoreResult<Option<&'a str>> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val.as_str().ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{key}` 必须为字符串。"),
+        )
+    })?;
+    Ok(Some(s))
+}
+
+/// 严格解析可选布尔参数（拒绝字符串 `"true"`、数字等非法类型）
+fn parse_optional_bool_param(params: &Value, key: &str) -> CoreResult<Option<bool>> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let b = val.as_bool().ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::InvalidArgument,
+            format!("参数 `{key}` 必须为布尔值。"),
+        )
+    })?;
+    Ok(Some(b))
 }

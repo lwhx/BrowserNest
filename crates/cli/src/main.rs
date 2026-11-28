@@ -29,17 +29,23 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// 列出全部活动环境及其真实运行状态（支持 --page / --limit / --search 分页过滤，防超 1 MiB 协议上限）
+    /// 列出全部活动环境及其真实运行状态（支持 --page / --limit / --cursor / --search 分页过滤，防超 1 MiB 协议上限）
     List {
-        /// 可选页码（从 1 开始，配合 --limit 使用）
-        #[arg(long)]
+        /// 可选页码（从 1 开始，配合 --limit 使用；不可与 --cursor 同时使用）
+        #[arg(long, conflicts_with = "cursor")]
         page: Option<usize>,
         /// 可选每页条数上限（1..=500）
         #[arg(long)]
         limit: Option<usize>,
+        /// 可选游标（上一页末尾环境 UUID，实现无 OFFSET 稳定高速翻页；不可与 --page 同时使用）
+        #[arg(long, conflicts_with = "page")]
+        cursor: Option<String>,
         /// 可选按环境名称、账号标签、备注或 UUID 子串过滤
         #[arg(long)]
         search: Option<String>,
+        /// 可选：返回包含 items / total / has_more / next_cursor 的分页元数据对象（默认返回数组以兼容旧脚本）
+        #[arg(long, default_value_t = false)]
+        with_meta: bool,
         /// 显式输出 JSON（默认即为 JSON）
         #[arg(long, default_value_t = true)]
         json: bool,
@@ -201,7 +207,9 @@ fn main() -> ExitCode {
         Commands::List {
             page,
             limit,
+            cursor,
             search,
+            with_meta,
             ..
         } => {
             let mut p = json!({});
@@ -211,8 +219,14 @@ fn main() -> ExitCode {
             if let Some(lim) = limit {
                 p["limit"] = json!(lim);
             }
+            if let Some(cur) = cursor.filter(|s| !s.trim().is_empty()) {
+                p["cursor"] = json!(cur);
+            }
             if let Some(q) = search.filter(|s| !s.trim().is_empty()) {
                 p["search"] = json!(q);
+            }
+            if with_meta {
+                p["with_meta"] = json!(true);
             }
             ("profile.list", p, None)
         }
@@ -488,15 +502,59 @@ mod tests {
             Commands::List {
                 page,
                 limit,
+                cursor,
                 search,
+                with_meta,
                 ..
             } => {
                 assert_eq!(page, Some(2));
                 assert_eq!(limit, Some(50));
+                assert_eq!(cursor, None);
                 assert_eq!(search.as_deref(), Some("小红书"));
+                assert!(!with_meta);
             }
             _ => panic!("expected List command"),
         }
+
+        let cli_cursor = Cli::try_parse_from([
+            "browsernest-cli",
+            "list",
+            "--cursor",
+            "00000000-0000-4000-8000-000000000001",
+            "--limit",
+            "20",
+            "--with-meta",
+        ])
+        .unwrap();
+        match cli_cursor.command {
+            Commands::List {
+                page,
+                limit,
+                cursor,
+                with_meta,
+                ..
+            } => {
+                assert_eq!(page, None);
+                assert_eq!(limit, Some(20));
+                assert_eq!(
+                    cursor.as_deref(),
+                    Some("00000000-0000-4000-8000-000000000001")
+                );
+                assert!(with_meta);
+            }
+            _ => panic!("expected List command with cursor"),
+        }
+
+        // 验证 --page 与 --cursor 互斥（无论 --page 1 还是 --page 2 均被 clap 拦截）
+        let conflict = Cli::try_parse_from([
+            "browsernest-cli",
+            "list",
+            "--page",
+            "1",
+            "--cursor",
+            "00000000-0000-4000-8000-000000000001",
+        ]);
+        assert!(conflict.is_err());
     }
 
     #[test]

@@ -113,6 +113,17 @@ pub struct CliProfileSummary {
     pub generation_id: Option<String>,
 }
 
+/// CLI 分页元数据包装响应（仅当显式传 `with_meta: true` 时返回；默认 `profile.list` 保持数组格式向后兼容）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliProfilePage {
+    pub items: Vec<CliProfileSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
 /// 环境磁盘体积后台统计状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
