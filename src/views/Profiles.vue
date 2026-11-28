@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   NAlert,
   NButton,
@@ -26,6 +27,8 @@ import {
   type ProfileStatus,
   type RollbackSnapshot,
 } from "../api/client";
+import ProfileSnapshotsModal from "../components/ProfileSnapshotsModal.vue";
+import ProfileSwitchModal from "../components/ProfileSwitchModal.vue";
 
 const message = useMessage();
 
@@ -82,16 +85,28 @@ const activeRunningProfile = computed(
   () => profiles.value.find((p) => p.status === "running" || p.status === "background") || null
 );
 
+const statusFilter = ref<"all" | "running" | "error" | "locked">("all");
+
 const filteredProfiles = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  if (!q) return profiles.value;
-  return profiles.value.filter(
-    (p) =>
+  return profiles.value.filter((p) => {
+    if (statusFilter.value === "running" && p.status !== "running" && p.status !== "background") {
+      return false;
+    }
+    if (statusFilter.value === "error" && p.lifecycle !== "error") {
+      return false;
+    }
+    if (statusFilter.value === "locked" && !p.locked) {
+      return false;
+    }
+    if (!q) return true;
+    return (
       p.name.toLowerCase().includes(q) ||
       p.id.toLowerCase().includes(q) ||
       (p.notes || "").toLowerCase().includes(q) ||
       (p.accounts || []).some((a) => a.toLowerCase().includes(q))
-  );
+    );
+  });
 });
 
 let pollTimer: number | null = null;
@@ -602,15 +617,25 @@ async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") 
   }
 }
 
-onMounted(() => {
-  fetchProfiles();
-  pollTimer = window.setInterval(() => fetchProfiles(true), 4000);
+let unlistenProfilesChanged: UnlistenFn | null = null;
+
+onMounted(async () => {
+  await fetchProfiles();
+  // 核心事件实时推送 + 15 秒低频兜底轮询，显著降低空闲 CPU/I/O
+  pollTimer = window.setInterval(() => fetchProfiles(true), 15000);
   document.addEventListener("visibilitychange", handleVisibilityChange);
+  unlistenProfilesChanged = await listen("profiles-changed", () => {
+    fetchProfiles(true, true);
+  });
 });
 
 onUnmounted(() => {
   if (pollTimer !== null) clearInterval(pollTimer);
   document.removeEventListener("visibilitychange", handleVisibilityChange);
+  if (unlistenProfilesChanged) {
+    unlistenProfilesChanged();
+    unlistenProfilesChanged = null;
+  }
 });
 </script>
 
@@ -657,12 +682,48 @@ onUnmounted(() => {
 
     <!-- 工具栏 -->
     <div class="toolbar">
-      <n-input
-        v-model:value="searchQuery"
-        placeholder="按环境名、绑定账号（如抖音-01）、备注或 UUID 搜索..."
-        clearable
-        style="max-width: 390px"
-      />
+      <div style="display: flex; align-items: center; gap: 10px; flex: 1; flex-wrap: wrap">
+        <n-input
+          v-model:value="searchQuery"
+          placeholder="按环境名、绑定账号（如抖音-01）、备注或 UUID 搜索..."
+          clearable
+          style="max-width: 340px"
+        />
+        <n-space size="small">
+          <n-button
+            size="small"
+            :type="statusFilter === 'all' ? 'primary' : 'default'"
+            :secondary="statusFilter !== 'all'"
+            @click="statusFilter = 'all'"
+          >
+            全部 ({{ profiles.length }})
+          </n-button>
+          <n-button
+            size="small"
+            :type="statusFilter === 'running' ? 'success' : 'default'"
+            :secondary="statusFilter !== 'running'"
+            @click="statusFilter = 'running'"
+          >
+            运行中
+          </n-button>
+          <n-button
+            size="small"
+            :type="statusFilter === 'locked' ? 'info' : 'default'"
+            :secondary="statusFilter !== 'locked'"
+            @click="statusFilter = 'locked'"
+          >
+            已锁定
+          </n-button>
+          <n-button
+            size="small"
+            :type="statusFilter === 'error' ? 'error' : 'default'"
+            :secondary="statusFilter !== 'error'"
+            @click="statusFilter = 'error'"
+          >
+            故障
+          </n-button>
+        </n-space>
+      </div>
       <n-space>
         <n-button secondary :loading="loading" @click="fetchProfiles(false)">
           刷新状态
@@ -935,70 +996,16 @@ onUnmounted(() => {
       </template>
     </n-modal>
 
-    <!-- 恢复前保底快照管理弹窗 -->
-    <n-modal
+    <!-- 恢复前保底快照管理弹窗（独立子组件） -->
+    <ProfileSnapshotsModal
       v-model:show="showSnapshotsModal"
-      preset="card"
-      :title="`恢复前保底快照管理 — ${snapshotsTarget?.name || ''}`"
-      :mask-closable="!busySnapshotName"
-      :close-on-esc="!busySnapshotName"
-      :closable="!busySnapshotName"
-      style="width: 560px"
-    >
-      <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
-        每次从 ZIP 恢复时，原有 <code>user-data</code> 会自动留存为保底快照。确认新数据正常后可在此清理释放磁盘空间，或一键回退至历史快照。
-      </n-alert>
-      <div v-if="loadingSnapshots" style="padding: 16px; text-align: center; color: #64748b">
-        正在扫描历史快照...
-      </div>
-      <n-empty
-        v-else-if="snapshotsList.length === 0"
-        description="当前环境没有遗留的恢复前保底快照"
-      />
-      <div v-else style="display: flex; flex-direction: column; gap: 10px">
-        <div
-          v-for="snap in snapshotsList"
-          :key="snap.snapshot_name"
-          style="display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #e2e8f0; border-radius: 8px; background: #f8fafc"
-        >
-          <div style="min-width: 0">
-            <div style="font-size: 12px; font-weight: 600; word-break: break-all">
-              {{ snap.snapshot_name }}
-            </div>
-            <div style="font-size: 12px; color: #64748b; margin-top: 2px">
-              体积：{{ formatBytes(snap.size_bytes) }} · 时间：{{ snap.created_at || "未知" }}
-            </div>
-          </div>
-          <n-space size="small" style="flex-shrink: 0">
-            <n-button
-              size="tiny"
-              type="warning"
-              secondary
-              :disabled="snapshotsTarget?.status !== 'stopped' || snapshotsTarget?.locked || Boolean(busySnapshotName)"
-              :loading="busySnapshotName === snap.snapshot_name"
-              @click="handleRestoreSnapshot(snap)"
-            >
-              回退
-            </n-button>
-            <n-button
-              size="tiny"
-              type="error"
-              secondary
-              :disabled="snapshotsTarget?.status !== 'stopped' || snapshotsTarget?.locked || Boolean(busySnapshotName)"
-              :loading="busySnapshotName === snap.snapshot_name"
-              @click="handlePurgeSnapshot(snap)"
-            >
-              彻底清理
-            </n-button>
-          </n-space>
-        </div>
-      </div>
-      <template #footer>
-        <n-space justify="end">
-          <n-button :disabled="Boolean(busySnapshotName)" @click="showSnapshotsModal = false">关闭</n-button>
-        </n-space>
-      </template>
-    </n-modal>
+      :target="snapshotsTarget"
+      :snapshots="snapshotsList"
+      :loading="loadingSnapshots"
+      :busy-snapshot-name="busySnapshotName"
+      @restore="handleRestoreSnapshot"
+      @purge="handlePurgeSnapshot"
+    />
 
     <!-- 删除二次确认弹窗 -->
     <n-modal
@@ -1030,31 +1037,14 @@ onUnmounted(() => {
       </template>
     </n-modal>
 
-    <!-- 单开切号引导弹窗 -->
-    <n-modal
+    <!-- 单开切号引导弹窗（独立子组件） -->
+    <ProfileSwitchModal
       v-model:show="showSwitchModal"
-      preset="card"
-      title="单开模式切号确认"
-      :mask-closable="!switching"
-      :close-on-esc="!switching"
-      :closable="!switching"
-      style="width: 460px"
-    >
-      <p style="margin: 0 0 10px">
-        当前正在运行 <strong>{{ blockingProfile?.name }}</strong>。为防止串号与本地 CDP 端口冲突，同一时间只允许运行一个受管账号。
-      </p>
-      <p style="margin: 0; color: #475569; font-size: 13px">
-        点击下方按钮将先向「{{ blockingProfile?.name }}」发送优雅关闭信号（WM_CLOSE），退出后自动打开「{{ switchTarget?.name }}」。
-      </p>
-      <template #footer>
-        <n-space justify="end">
-          <n-button :disabled="switching" @click="showSwitchModal = false">取消</n-button>
-          <n-button type="primary" :loading="switching" @click="handleConfirmSwitch">
-            优雅关闭旧账号并切换
-          </n-button>
-        </n-space>
-      </template>
-    </n-modal>
+      :switching="switching"
+      :blocking-profile="blockingProfile"
+      :switch-target="switchTarget"
+      @confirm="handleConfirmSwitch"
+    />
   </div>
 </template>
 

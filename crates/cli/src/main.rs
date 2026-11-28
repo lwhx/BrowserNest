@@ -118,6 +118,16 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         json: bool,
     },
+    /// 一键查询单开模式下当前正在运行的唯一受管环境及 CDP 地址
+    Active {
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
+    /// 一键健康诊断：输出存储在线状态、Brave 路径、活动环境、租约与可用 CDP 端口
+    Doctor {
+        #[arg(long, default_value_t = true)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -323,6 +333,8 @@ fn main() -> ExitCode {
         Commands::RequestStatus { request_id, .. } => {
             ("request.status", json!({ "request_id": request_id }), None)
         }
+        Commands::Active { .. } => ("profile.active", json!({}), None),
+        Commands::Doctor { .. } => ("system.doctor", json!({}), None),
     };
 
     let request_id = match resolve_request_id(custom_req_id) {
@@ -610,5 +622,13 @@ mod tests {
         );
         let generated = resolve_request_id(None).unwrap();
         assert!(Uuid::parse_str(&generated).is_ok());
+    }
+
+    #[test]
+    fn test_cli_parse_active_and_doctor() {
+        let act = Cli::try_parse_from(["browsernest-cli", "active"]).unwrap();
+        assert!(matches!(act.command, Commands::Active { .. }));
+        let doc = Cli::try_parse_from(["browsernest-cli", "doctor"]).unwrap();
+        assert!(matches!(doc.command, Commands::Doctor { .. }));
     }
 }

@@ -891,6 +891,71 @@ pub fn build_backup_filename(profile_name: &str) -> String {
     format!("{safe}-{ts}-{}.zip", Uuid::new_v4())
 }
 
+/// 按环境 UUID 自动滚动清理超出保留上限的旧冷备份（仅清理含匹配 `profile_id` 清单的 ZIP，绝不误删其他环境或无清单手工文件）
+pub fn prune_old_backups_for_profile(
+    backups_dir: &Path,
+    profile_id: &str,
+    keep_latest: usize,
+) -> usize {
+    if keep_latest == 0 || !backups_dir.is_dir() {
+        return 0;
+    }
+    if check_no_reparse_points_in_ancestors(backups_dir).is_err() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(to_extended_path(backups_dir)) else {
+        return 0;
+    };
+    let mut owned: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_zip = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if !is_zip {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(to_extended_path(&path)) else {
+            continue;
+        };
+        if !meta.is_file() || (meta.file_attributes() & 0x400) != 0 {
+            continue;
+        }
+        let Ok(file) = fs::File::open(to_extended_path(&path)) else {
+            continue;
+        };
+        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+            continue;
+        };
+        let Ok(manifest_entry) = archive.by_name(BACKUP_MANIFEST) else {
+            continue;
+        };
+        if manifest_entry.size() > 16384 {
+            continue;
+        }
+        let Ok(manifest) = serde_json::from_reader::<_, BackupManifest>(manifest_entry.take(16384))
+        else {
+            continue;
+        };
+        if manifest.profile_id == profile_id {
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            owned.push((mtime, path));
+        }
+    }
+    if owned.len() <= keep_latest {
+        return 0;
+    }
+    owned.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut removed = 0usize;
+    for (_, old_path) in owned.into_iter().skip(keep_latest) {
+        if fs::remove_file(to_extended_path(&old_path)).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Recover a restore interrupted between the two directory renames. Never
 /// guess between multiple candidates or delete an existing snapshot.
 pub fn recover_interrupted_restore(user_data_dir: &Path) -> CoreResult<()> {

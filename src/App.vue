@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { defineAsyncComponent, onMounted, onUnmounted, ref } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
+  createDiscreteApi,
   NAlert,
   NButton,
   NConfigProvider,
@@ -12,13 +14,17 @@ import {
   dateZhCN,
 } from "naive-ui";
 import Profiles from "./views/Profiles.vue";
-import Activity from "./views/Activity.vue";
-import Settings from "./views/Settings.vue";
 import { api } from "./api/client";
+
+// 非首屏标签页按需异步加载，缩小首屏渲染包体积
+const Activity = defineAsyncComponent(() => import("./views/Activity.vue"));
+const Settings = defineAsyncComponent(() => import("./views/Settings.vue"));
+const { message: discreteMessage } = createDiscreteApi(["message"]);
 
 const activeTab = ref<"profiles" | "activity" | "settings">("profiles");
 const storageConfigured = ref(true);
 const hasOfflineProfiles = ref(false);
+let unlistenCloseBlocked: UnlistenFn | null = null;
 
 async function refreshStorageFlag() {
   try {
@@ -50,7 +56,19 @@ function handleConfigured() {
   activeTab.value = "profiles";
 }
 
-onMounted(refreshStorageFlag);
+onMounted(async () => {
+  await refreshStorageFlag();
+  unlistenCloseBlocked = await listen("close-blocked-busy", () => {
+    discreteMessage.warning("正在执行备份、恢复或删除等关键磁盘任务，请等待完成后再关闭窗口。");
+  });
+});
+
+onUnmounted(() => {
+  if (unlistenCloseBlocked) {
+    unlistenCloseBlocked();
+    unlistenCloseBlocked = null;
+  }
+});
 </script>
 
 <template>

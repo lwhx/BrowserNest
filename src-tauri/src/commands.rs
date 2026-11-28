@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 pub struct AppState {
     pub core: Arc<RwLock<Option<Arc<CoreManager>>>>,
@@ -424,21 +424,26 @@ pub fn set_brave_installation(
 }
 
 #[tauri::command]
-pub fn pick_brave_executable(state: State<'_, AppState>) -> CmdResult<Option<BraveInstallation>> {
+pub async fn pick_brave_executable(
+    state: State<'_, AppState>,
+) -> CmdResult<Option<BraveInstallation>> {
     let core = state.require_core()?;
-    let picked = rfd::FileDialog::new()
-        .set_title("选择官方 Brave 浏览器可执行文件（brave.exe）")
-        .add_filter("Brave 可执行文件", &["exe"])
-        .pick_file();
+    run_blocking(move || {
+        let picked = rfd::FileDialog::new()
+            .set_title("选择官方 Brave 浏览器可执行文件（brave.exe）")
+            .add_filter("Brave 可执行文件", &["exe"])
+            .pick_file();
 
-    let Some(file) = picked else {
-        return Ok(None);
-    };
-    let path_str = file.to_string_lossy().to_string();
-    let inst = core
-        .set_brave_installation(&path_str)
-        .map_err(|e| e.to_payload())?;
-    Ok(Some(inst))
+        let Some(file) = picked else {
+            return Ok(None);
+        };
+        let path_str = file.to_string_lossy().to_string();
+        let inst = core
+            .set_brave_installation(&path_str)
+            .map_err(|e| e.to_payload())?;
+        Ok(Some(inst))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -484,82 +489,90 @@ pub fn get_init_error(state: State<'_, AppState>) -> CmdResult<Option<String>> {
 }
 
 #[tauri::command]
-pub fn configure_data_root(
+pub async fn configure_data_root(
     app: AppHandle,
     state: State<'_, AppState>,
     path: Option<String>,
 ) -> CmdResult<Option<StorageInfo>> {
-    let chosen_path = match path {
-        Some(p) if !p.trim().is_empty() => p.trim().to_string(),
-        _ => {
-            let volumes = list_eligible_volumes();
-            let mut picker = rfd::FileDialog::new()
-                .set_title("选择非 C 盘 Brave 用户数据目录（请勿选择 C 盘或磁盘根目录）");
-            if let Some(first) = volumes.first() {
-                let start = PathBuf::from(&first.drive_root);
-                if start.exists() {
-                    picker = picker.set_directory(start);
+    let core_slot = Arc::clone(&state.core);
+    let wv2_slot = Arc::clone(&state.webview2_dir);
+    let init_err_slot = Arc::clone(&state.init_error);
+    let minimize_slot = Arc::clone(&state.minimize_to_tray);
+    let pipe_started = Arc::clone(&state.pipe_started);
+    let app_handle = app.clone();
+
+    run_blocking(move || {
+        let chosen_path = match path {
+            Some(p) if !p.trim().is_empty() => p.trim().to_string(),
+            _ => {
+                let volumes = list_eligible_volumes();
+                let mut picker = rfd::FileDialog::new()
+                    .set_title("选择非 C 盘 Brave 用户数据目录（请勿选择 C 盘或磁盘根目录）");
+                if let Some(first) = volumes.first() {
+                    let start = PathBuf::from(&first.drive_root);
+                    if start.exists() {
+                        picker = picker.set_directory(start);
+                    }
                 }
+                let Some(folder) = picker.pick_folder() else {
+                    return Ok(None);
+                };
+                folder.to_string_lossy().to_string()
             }
-            let Some(folder) = picker.pick_folder() else {
-                return Ok(None);
-            };
-            folder.to_string_lossy().to_string()
+        };
+
+        let mut core_guard = core_slot
+            .write()
+            .map_err(|_| ErrorPayload::new(ErrorCode::InternalError, "核心状态锁异常。"))?;
+        if let Some(core) = core_guard.as_ref() {
+            if Arc::strong_count(core) != 1 {
+                return Err(ErrorPayload::new(
+                    ErrorCode::ProfileBusy,
+                    "仍有 GUI 或 CLI 任务使用当前核心，请稍后重试。",
+                ));
+            }
+            let profiles = core.list_profiles().map_err(|e| e.to_payload())?;
+            // Bug 11：仅活跃运行/启动中/后台或状态不明的环境会占用磁盘，已停机的故障（Error）环境不应阻断存储目录重定位
+            if profiles.iter().any(|p| {
+                matches!(
+                    p.status,
+                    ProfileStatus::Running
+                        | ProfileStatus::Starting
+                        | ProfileStatus::Background
+                        | ProfileStatus::Unknown
+                )
+            }) {
+                return Err(ErrorPayload::new(
+                    ErrorCode::ProfileBusy,
+                    "请先确认全部运行中或后台环境已停止，再重新定位数据目录。",
+                ));
+            }
         }
-    };
+        let verified =
+            prepare_data_root_without_saving(&chosen_path, true).map_err(|e| e.to_payload())?;
+        let verified_for_commit = verified.clone();
+        let new_wv2 = verified.webview2_dir();
+        let new_core = Arc::new(CoreManager::new(verified).map_err(|e| e.to_payload())?);
+        let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
+        // 先校验并组装完 info 后再原子落盘 storage-config.json，落盘后无任何可失败步骤，杜绝磁盘与内存核心分裂
+        commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
+        minimize_slot.store(info.minimize_to_tray, Ordering::SeqCst);
 
-    // Hold the application-level write gate. Every GUI/CLI operation must
-    // obtain a core reference through this slot; existing references prevent
-    // reconfiguration until their work has completed.
-    let mut core_guard = state.core.write().map_err(|_| ErrorPayload::new(ErrorCode::InternalError, "核心状态锁异常。"))?;
-    if let Some(core) = core_guard.as_ref() {
-        if Arc::strong_count(core) != 1 {
-            return Err(ErrorPayload::new(ErrorCode::ProfileBusy, "仍有 GUI 或 CLI 任务使用当前核心，请稍后重试。"));
+        *core_guard = Some(new_core);
+        drop(core_guard);
+        if let Ok(mut wv) = wv2_slot.write() {
+            *wv = new_wv2;
         }
-        let profiles = core.list_profiles().map_err(|e| e.to_payload())?;
-        // Bug 11：仅活跃运行/启动中/后台或状态不明的环境会占用磁盘，已停机的故障（Error）环境不应阻断存储目录重定位
-        if profiles.iter().any(|p| {
-            matches!(
-                p.status,
-                ProfileStatus::Running
-                    | ProfileStatus::Starting
-                    | ProfileStatus::Background
-                    | ProfileStatus::Unknown
-            )
-        }) {
-            return Err(ErrorPayload::new(
-                ErrorCode::ProfileBusy,
-                "请先确认全部运行中或后台环境已停止，再重新定位数据目录。",
-            ));
+        if let Ok(mut err_w) = init_err_slot.write() {
+            *err_w = None;
         }
-    }
-    // 两阶段提交存储配置：先校验准备并初始化新 CoreManager，全部成功后再原子落盘 storage-config.json，
-    // 防止新核心启动失败却已覆盖磁盘配置导致内存与磁盘分裂；
-    // 日志目录已固定在 `<exe目录>\data\logs`，不重复调用 init_file_logging 避免替换并停掉原日志线程（Bug 15）。
-    let verified =
-        prepare_data_root_without_saving(&chosen_path, true).map_err(|e| e.to_payload())?;
-    let verified_for_commit = verified.clone();
-    let new_wv2 = verified.webview2_dir();
-    let new_core = Arc::new(CoreManager::new(verified).map_err(|e| e.to_payload())?);
-    let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
-    // 先校验并组装完 info 后再原子落盘 storage-config.json，落盘后无任何可失败步骤，杜绝磁盘与内存核心分裂
-    commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
-    state
-        .minimize_to_tray
-        .store(info.minimize_to_tray, Ordering::SeqCst);
 
-    *core_guard = Some(new_core);
-    drop(core_guard);
-    if let Ok(mut wv) = state.webview2_dir.write() {
-        *wv = new_wv2;
-    }
-    if let Ok(mut err_w) = state.init_error.write() {
-        *err_w = None;
-    }
+        ensure_pipe_server_started(&app_handle, &core_slot, &pipe_started, &wv2_slot);
+        let _ = app_handle.emit("profiles-changed", ());
 
-    ensure_pipe_server_started(&app, &state.core, &state.pipe_started, &state.webview2_dir);
-
-    Ok(Some(info))
+        Ok(Some(info))
+    })
+    .await
 }
 
 /// 保证 Named Pipe 服务端只启动一次，并始终分发到当前最新的 CoreManager
@@ -584,9 +597,11 @@ pub fn ensure_pipe_server_started(
         let maybe_core = core_ref.read().ok().and_then(|g| g.clone());
         match maybe_core {
             Some(core) => {
+                let method = req.method.clone();
                 let ah = app_handle.clone();
+                let ah_emit = app_handle.clone();
                 let wv = wv2_ref.clone();
-                core.dispatch_ipc_request(req, move || {
+                let resp = core.dispatch_ipc_request(req, move || {
                     // 始终切回 Tauri 主线程（Win32 COM STA）执行建窗与前置，防止后台线程建窗异常
                     let ah_ui = ah.clone();
                     let dir = wv.read().ok().map(|d| d.clone());
@@ -594,7 +609,17 @@ pub fn ensure_pipe_server_started(
                         crate::open_main_window(&ah_ui, dir.as_deref());
                     })
                     .is_ok()
-                })
+                });
+                // AI / CLI 触发状态变更后实时通知桌面前端刷新，无需等待定时轮询
+                if resp.error.is_none()
+                    && matches!(
+                        method.as_str(),
+                        "profile.open" | "profile.close" | "lease.acquire" | "lease.release"
+                    )
+                {
+                    let _ = ah_emit.emit("profiles-changed", ());
+                }
+                resp
             }
             None => {
                 if req.method == "ui.activate" {

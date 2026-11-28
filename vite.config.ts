@@ -17,5 +17,20 @@ export default defineConfig({
     target: "es2021",
     minify: "esbuild",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/naive-ui")) {
+            return "naive-ui";
+          }
+          if (id.includes("node_modules/vue") || id.includes("node_modules/@vue")) {
+            return "vue-vendor";
+          }
+          if (id.includes("node_modules/@tauri-apps")) {
+            return "tauri-api";
+          }
+        },
+      },
+    },
   },
 });

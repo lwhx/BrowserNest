@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use uuid::Uuid;
 
 fn main() {
@@ -169,8 +169,9 @@ fn main() {
                             .and_then(|g| g.clone())
                             .is_some_and(|c| c.is_busy_with_critical_op());
                         if busy {
-                            // 关键磁盘任务（备份/恢复/删除/切号）执行期间拦截窗口直接关闭，防止数据损坏
+                            // 关键磁盘任务（备份/恢复/删除/切号）执行期间拦截窗口直接关闭，并通知前端弹出提示
                             api.prevent_close();
+                            let _ = window.emit("close-blocked-busy", ());
                             tracing::warn!(
                                 "检测到关键磁盘任务正在执行，已拦截主窗口关闭退出请求，请等待任务完成。"
                             );

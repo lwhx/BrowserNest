@@ -5,7 +5,8 @@ use browsernest_protocol::{
     ActivityLogEntry, ErrorCode, ProfileLifecycle, ProfileStatus, DEFAULT_CDP_PORT,
 };
 use rusqlite::{params, Connection, OptionalExtension};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
 /// 初始化迁移脚本（编译期嵌入）
 const INIT_SQL: &str = include_str!("../../../migrations/0001_init.sql");
@@ -60,18 +61,21 @@ pub struct PendingOperationRow {
 /// 当前核心支持的最高 SQLite Schema 版本（拒绝降级打开更高版本的数据库以防损坏，Bug 13）
 pub const CURRENT_DB_SCHEMA_VERSION: i64 = 7;
 
-/// SQLite 仓储封装（短事务操作，每次按需打开）
+/// SQLite 仓储封装（复用单一已初始化 PRAGMA 的持久化长连接，避免高频开关文件句柄与重复解析 schema）
 pub struct Database {
-    db_path: PathBuf,
+    conn: Mutex<Connection>,
 }
 
 impl Database {
     /// 打开并初始化数据库（支持无损顺序升级，拒绝打开高于当前支持版本的数据库）
     pub fn open(db_path: &Path) -> CoreResult<Self> {
-        let db = Self {
-            db_path: db_path.to_path_buf(),
-        };
-        let conn = db.connect()?;
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;",
+        )?;
         let user_version: i64 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if user_version > CURRENT_DB_SCHEMA_VERSION {
@@ -257,7 +261,9 @@ impl Database {
                  PRAGMA foreign_keys = ON;",
             )?;
         }
-        Ok(db)
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     /// 纯只读模式打开已有数据库查看活动/未删除环境（不建表、不执行 schema 升级、绝不写盘，Bug 14）
@@ -426,16 +432,11 @@ impl Database {
         Ok(())
     }
 
-    /// 打开一个已配置外键、WAL 与内存临时存储的新连接
-    pub fn connect(&self) -> CoreResult<Connection> {
-        let conn = Connection::open(&self.db_path)?;
-        conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
-             PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
-             PRAGMA temp_store = MEMORY;",
-        )?;
-        Ok(conn)
+    /// 获取已配置外键、WAL 与内存临时存储的持久化长连接锁守卫
+    pub fn connect(&self) -> CoreResult<MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| {
+            CoreError::new(ErrorCode::InternalError, "SQLite 数据库连接锁状态异常。")
+        })
     }
 
     /// 列出所有未删除且未永久清除的环境（置顶优先，其次按最近打开与创建时间排序）
