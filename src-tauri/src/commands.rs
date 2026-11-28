@@ -418,27 +418,6 @@ pub fn configure_data_root(
     state: State<'_, AppState>,
     path: Option<String>,
 ) -> CmdResult<Option<StorageInfo>> {
-    {
-        let guard = state
-            .core
-            .read()
-            .map_err(|_| ErrorPayload::new(ErrorCode::InternalError, "核心状态锁异常。"))?;
-        if let Some(core) = guard.as_ref() {
-            let profiles = core.list_profiles().map_err(|e| e.to_payload())?;
-            if profiles.iter().any(|p| {
-                matches!(
-                    p.status,
-                    ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
-                )
-            }) {
-                return Err(ErrorPayload::new(
-                    ErrorCode::ProfileBusy,
-                    "请先关闭正在运行的受管 Brave 窗口，再更改 Brave 用户数据目录。",
-                ));
-            }
-        }
-    }
-
     let chosen_path = match path {
         Some(p) if !p.trim().is_empty() => p.trim().to_string(),
         _ => {
@@ -458,6 +437,19 @@ pub fn configure_data_root(
         }
     };
 
+    // Hold the application-level write gate. Every GUI/CLI operation must
+    // obtain a core reference through this slot; existing references prevent
+    // reconfiguration until their work has completed.
+    let mut core_guard = state.core.write().map_err(|_| ErrorPayload::new(ErrorCode::InternalError, "核心状态锁异常。"))?;
+    if let Some(core) = core_guard.as_ref() {
+        if Arc::strong_count(core) != 1 {
+            return Err(ErrorPayload::new(ErrorCode::ProfileBusy, "仍有 GUI 或 CLI 任务使用当前核心，请稍后重试。"));
+        }
+        let profiles = core.list_profiles().map_err(|e| e.to_payload())?;
+        if profiles.iter().any(|p| p.status != ProfileStatus::Stopped) {
+            return Err(ErrorPayload::new(ErrorCode::ProfileBusy, "请先确认全部环境已停止，再重新定位数据目录。"));
+        }
+    }
     let verified =
         initialize_or_attach_data_root(&chosen_path, true).map_err(|e| e.to_payload())?;
     if let Some(guard) = init_file_logging(&verified.logs_dir()) {
@@ -472,13 +464,8 @@ pub fn configure_data_root(
         .minimize_to_tray
         .store(info.minimize_to_tray, Ordering::SeqCst);
 
-    {
-        let mut w = state
-            .core
-            .write()
-            .map_err(|_| ErrorPayload::new(ErrorCode::InternalError, "核心状态锁异常。"))?;
-        *w = Some(new_core);
-    }
+    *core_guard = Some(new_core);
+    drop(core_guard);
     if let Ok(mut wv) = state.webview2_dir.write() {
         *wv = new_wv2;
     }

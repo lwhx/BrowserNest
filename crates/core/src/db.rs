@@ -542,6 +542,41 @@ impl Database {
         Ok(())
     }
 
+    /// Update profile metadata and account labels in one transaction.
+    pub fn update_profile_and_accounts(&self, id: &str, name: &str, name_key: &str, notes: Option<&str>, theme_color: Option<&str>, locked: bool, accounts: &[(String, String)]) -> CoreResult<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let changed = tx.execute("UPDATE profiles SET name=?1, name_key=?2, notes=?3, theme_color=?4, locked=?5, updated_at=?6 WHERE id=?7 AND lifecycle <> 'deleted'", params![name, name_key, notes, theme_color, if locked {1} else {0}, now, id])?;
+        if changed != 1 {
+            return Err(CoreError::new(ErrorCode::ProfileNotFound, "环境不存在或已删除。"));
+        }
+        Self::replace_accounts_in_transaction(&tx, id, accounts, &now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn restore_deleted_profile_with_accounts(&self, id: &str, name: &str, name_key: &str, accounts: &[(String, String)]) -> CoreResult<()> {
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().to_rfc3339();
+        let changed = tx.execute("UPDATE profiles SET name=?1, name_key=?2, lifecycle='active', deleted_at=NULL, updated_at=?3 WHERE id=?4 AND lifecycle='deleted'", params![name, name_key, now, id])?;
+        if changed != 1 {
+            return Err(CoreError::new(ErrorCode::ProfileNotFound, "回收站记录不存在。"));
+        }
+        Self::replace_accounts_in_transaction(&tx, id, accounts, &now)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn replace_accounts_in_transaction(tx: &rusqlite::Transaction<'_>, id: &str, accounts: &[(String, String)], now: &str) -> CoreResult<()> {
+        tx.execute("DELETE FROM profile_accounts WHERE profile_id=?1", params![id])?;
+        for (label, key) in accounts {
+            tx.execute("INSERT INTO profile_accounts(profile_id,label,label_key,created_at) VALUES (?1,?2,?3,?4)", params![id, label, key, now])?;
+        }
+        Ok(())
+    }
+
     /// 更新环境元数据（名称、备注、主题色、锁定状态）
     pub fn update_profile_meta(
         &self,

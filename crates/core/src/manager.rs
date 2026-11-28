@@ -74,6 +74,19 @@ impl CoreManager {
     /// 基于已核验的数据根目录创建核心管理器，并自动执行未决操作恢复
     pub fn new(storage: VerifiedStorage) -> CoreResult<Self> {
         let db = Database::open(&storage.db_path())?;
+        if let Some(bound) = db.get_setting("storage_installation_id")? {
+            if bound != storage.locator.installation_id {
+                return Err(CoreError::new(ErrorCode::StorageIdMismatch, "数据库与 Brave 数据根身份不一致。"));
+            }
+        } else {
+            for row in db.list_active_profiles()? {
+                let prefs = storage.profile_user_data_dir(&row.id).join("Default").join("Preferences");
+                if !prefs.is_file() {
+                    return Err(CoreError::new(ErrorCode::StorageIdMismatch, format!("数据根缺少环境 {}，拒绝绑定。", row.name)));
+                }
+            }
+            db.set_setting("storage_installation_id", &storage.locator.installation_id)?;
+        }
         let mgr = Self {
             storage,
             db,
@@ -691,15 +704,9 @@ impl CoreManager {
 
         let accounts = self.validate_and_check_accounts(raw_accounts, Some(&uuid))?;
 
-        self.db.update_profile_meta(
-            &uuid,
-            &name,
-            &name_key,
-            notes.as_deref(),
-            theme_color.as_deref(),
-            locked,
+        self.db.update_profile_and_accounts(
+            &uuid, &name, &name_key, notes.as_deref(), theme_color.as_deref(), locked, &accounts,
         )?;
-        self.db.replace_profile_accounts(&uuid, &accounts)?;
 
         let all_brave = enumerate_current_session_brave_processes()?;
         let updated_row = self.db.get_profile(&uuid)?.unwrap();
@@ -948,6 +955,9 @@ impl CoreManager {
             }
         }
 
+        if self.db.find_identifier_conflict(&final_key, Some(&uuid))?.is_some() {
+            return Err(CoreError::new(ErrorCode::InvalidName, "找不到可用的恢复名称，原回收站数据未移动。"));
+        }
         // 过滤掉恢复期间已被其他活动环境占用的旧账号标签，防串号
         let old_labels = self.db.list_accounts_for_profile(&uuid)?;
         let mut kept_accounts = Vec::new();
@@ -964,9 +974,12 @@ impl CoreManager {
             to_extended_path(&trash_path),
             to_extended_path(&target_profile_dir),
         )?;
-        self.db
-            .restore_deleted_profile(&uuid, &final_name, &final_key)?;
-        self.db.replace_profile_accounts(&uuid, &kept_accounts)?;
+        if let Err(err) = self.db.restore_deleted_profile_with_accounts(&uuid, &final_name, &final_key, &kept_accounts) {
+            if let Err(rollback) = fs::rename(to_extended_path(&target_profile_dir), to_extended_path(&trash_path)) {
+                return Err(CoreError::new(ErrorCode::StorageError, format!("恢复数据库失败，且目录回滚失败：{rollback}；请保留目录 {} 并人工恢复。原错误：{}", target_profile_dir.display(), err.message)));
+            }
+            return Err(err);
+        }
         self.invalidate_size_cache(&uuid);
 
         Ok(RestoreResult {

@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, FILETIME, HANDLE, HLOCAL,
+    CloseHandle, LocalFree, BOOL, FILETIME, HANDLE, HLOCAL,
     HWND, LPARAM, RECT, WPARAM,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;

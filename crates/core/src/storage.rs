@@ -541,6 +541,40 @@ pub fn initialize_or_attach_data_root(
     let app_data_dir = resolve_and_prepare_app_data_dir()?;
     let (root_path, vol) = validate_candidate_data_root(raw_input, allow_existing_marker)?;
 
+    // Existing application data must never be associated with an unrelated root.
+    let existing = read_storage_locator_from_file(&app_data_dir)?;
+    let db_path = app_data_dir.join("browsernest.sqlite3");
+    let marker_path = root_path.join(ROOT_MARKER_FILE);
+    if let Some(ref old) = existing {
+        let marker: RootMarker = serde_json::from_str(&fs::read_to_string(&marker_path).map_err(|_| {
+            CoreError::new(ErrorCode::StorageIdMismatch, "已有环境只能重新定位到保留原身份标识的完整数据目录。")
+        })?)?;
+        if marker.installation_id != old.installation_id {
+            return Err(CoreError::new(ErrorCode::StorageIdMismatch, "目标数据根身份与原目录不同，已拒绝重新绑定。"));
+        }
+    }
+    if db_path.is_file() {
+        let db = crate::db::Database::open(&db_path)?;
+        let rows = db.list_live_profiles()?;
+        if !rows.is_empty() && !marker_path.is_file() {
+            return Err(CoreError::new(ErrorCode::StorageIdMismatch, "已有数据库不能绑定空白数据目录。"));
+        }
+        if let Some(bound) = db.get_setting("storage_installation_id")? {
+            let marker: RootMarker = serde_json::from_str(&fs::read_to_string(&marker_path)?)?;
+            if bound != marker.installation_id {
+                return Err(CoreError::new(ErrorCode::StorageIdMismatch, "数据库与目标数据根身份不一致。"));
+            }
+        }
+        for row in rows {
+            if row.lifecycle == browsernest_protocol::ProfileLifecycle::Active {
+                let prefs = root_path.join("profiles").join(&row.id).join("user-data").join("Default").join("Preferences");
+                check_no_reparse_points_in_ancestors(&prefs)?;
+                if !prefs.is_file() {
+                    return Err(CoreError::new(ErrorCode::StorageIdMismatch, format!("目标数据目录缺少环境 {}，拒绝重新定位。", row.name)));
+                }
+            }
+        }
+    }
     fs::create_dir_all(&root_path)?;
     for sub in ["profiles", "trash", "backups"] {
         fs::create_dir_all(root_path.join(sub))?;
@@ -610,19 +644,27 @@ pub fn migrate_legacy_db_if_missing(app_data_dir: &Path, legacy_root: &Path) -> 
         return Ok(false);
     }
 
-    let tmp_db = app_data_dir.join("browsernest.sqlite3.migrate.tmp");
-    fs::copy(&legacy_db, &tmp_db)?;
-    fs::rename(&tmp_db, &target_db)?;
-
-    // 若旧库附带未合并的 WAL/SHM 日志一并复制，保证未 checkpoint 的最新记录不丢失
-    for suffix in ["-wal", "-shm"] {
-        let src_sidecar = legacy_root.join(format!("browsernest.sqlite3{suffix}"));
-        let dst_sidecar = app_data_dir.join(format!("browsernest.sqlite3{suffix}"));
-        if src_sidecar.exists() && src_sidecar.is_file() && !dst_sidecar.exists() {
-            let _ = fs::copy(&src_sidecar, &dst_sidecar);
+    // SQLite VACUUM INTO produces a consistent standalone snapshot including
+    // committed WAL content, rather than copying database and WAL separately.
+    let tmp_db = app_data_dir.join(format!(".db-migration-{}.sqlite3", Uuid::new_v4()));
+    let result = (|| -> CoreResult<()> {
+        let conn = rusqlite::Connection::open_with_flags(&legacy_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute("VACUUM INTO ?1", rusqlite::params![tmp_db.to_string_lossy().as_ref()])?;
+        let check = rusqlite::Connection::open_with_flags(&tmp_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let integrity: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            return Err(CoreError::new(ErrorCode::StorageError, "旧数据库迁移完整性检查失败。"));
         }
+        drop(check);
+        fs::File::open(&tmp_db)?.sync_all()?;
+        fs::rename(&tmp_db, &target_db)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_db);
     }
-
+    result?;
     Ok(true)
 }
 
@@ -821,15 +863,17 @@ mod tests {
         fs::create_dir_all(&app_data).unwrap();
         fs::create_dir_all(&legacy_root).unwrap();
 
-        fs::write(legacy_root.join("browsernest.sqlite3"), b"LEGACY_CONTENT").unwrap();
+        let legacy = rusqlite::Connection::open(legacy_root.join("browsernest.sqlite3")).unwrap();
+        legacy.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES ('LEGACY_CONTENT');").unwrap();
 
-        // 1. 目标 data\browsernest.sqlite3 不存在时：自动迁入旧库，原文件保留
+        // 1. Consistent migration includes committed WAL data.
         let migrated = migrate_legacy_db_if_missing(&app_data, &legacy_root).unwrap();
         assert!(migrated);
-        assert_eq!(
-            fs::read(app_data.join("browsernest.sqlite3")).unwrap(),
-            b"LEGACY_CONTENT"
-        );
+        let copied = rusqlite::Connection::open(app_data.join("browsernest.sqlite3")).unwrap();
+        let value: String = copied.query_row("SELECT value FROM sample", [], |r| r.get(0)).unwrap();
+        assert_eq!(value, "LEGACY_CONTENT");
+        drop(copied);
+        drop(legacy);
         assert!(legacy_root.join("browsernest.sqlite3").exists());
 
         // 2. 目标 data\browsernest.sqlite3 已存在时：绝不覆盖现有 data 内容
