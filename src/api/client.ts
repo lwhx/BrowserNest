@@ -72,6 +72,19 @@ export interface ProfileDetail {
   last_error: string | null;
 }
 
+export interface ProfileDetailPage {
+  items: ProfileDetail[];
+  total: number;
+  page: number;
+  page_size: number;
+  has_more: boolean;
+  total_all: number;
+  error_count: number;
+  locked_count: number;
+  running_count: number;
+  active_running?: ProfileDetail | null;
+}
+
 export interface OpenResult {
   ok: boolean;
   id: string;
@@ -254,6 +267,22 @@ export function formatProfileSize(p: Pick<ProfileDetail, "size_bytes" | "size_st
 export const api = {
   listProfiles: (refreshSizes = false, forceRuntimeRefresh = false) =>
     invoke<ProfileDetail[]>("list_profiles", { refreshSizes, forceRuntimeRefresh }),
+  listProfilesPage: (params: {
+    page?: number;
+    pageSize?: number;
+    search?: string | null;
+    filter?: "all" | "running" | "error" | "locked";
+    refreshSizes?: boolean;
+    forceRuntimeRefresh?: boolean;
+  }) =>
+    invoke<ProfileDetailPage>("list_profiles_page", {
+      page: params.page ?? 1,
+      pageSize: params.pageSize ?? 24,
+      search: params.search?.trim() ? params.search.trim() : null,
+      filter: params.filter ?? "all",
+      refreshSizes: params.refreshSizes ?? false,
+      forceRuntimeRefresh: params.forceRuntimeRefresh ?? false,
+    }),
   rescanProfileSizes: (ids?: string[]) =>
     invoke<number>("rescan_profile_sizes", { ids: ids && ids.length > 0 ? ids : null }),
   createProfile: (payload: {

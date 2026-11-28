@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   NAlert,
@@ -13,6 +13,7 @@ import {
   NFormItem,
   NInput,
   NModal,
+  NPagination,
   NSpace,
   NSwitch,
   NTag,
@@ -84,35 +85,20 @@ const quickTags = [
 
 const colorSwatches = ["#E11D48", "#059669", "#2563EB", "#EA580C", "#7C3AED", "#0891B2", "#334155"];
 
-const activeRunningProfile = computed(
-  () => profiles.value.find((p) => p.status === "running" || p.status === "background") || null
-);
-
+// 后端 SQL 统一搜索、筛选与分页状态（支持千级环境流畅渲染）
+const currentPage = ref(1);
+const pageSize = ref(24);
+const totalMatched = ref(0);
+const totalAll = ref(0);
+const errorCount = ref(0);
+const lockedCount = ref(0);
+const runningCount = ref(0);
+const activeRunningProfile = ref<ProfileDetail | null>(null);
 const statusFilter = ref<"all" | "running" | "error" | "locked">("all");
-
-const filteredProfiles = computed(() => {
-  const q = searchQuery.value.trim().toLowerCase();
-  return profiles.value.filter((p) => {
-    if (statusFilter.value === "running" && p.status !== "running" && p.status !== "background") {
-      return false;
-    }
-    if (statusFilter.value === "error" && p.lifecycle !== "error") {
-      return false;
-    }
-    if (statusFilter.value === "locked" && !p.locked) {
-      return false;
-    }
-    if (!q) return true;
-    return (
-      p.name.toLowerCase().includes(q) ||
-      p.id.toLowerCase().includes(q) ||
-      (p.notes || "").toLowerCase().includes(q) ||
-      (p.accounts || []).some((a) => a.toLowerCase().includes(q))
-    );
-  });
-});
+const filteredProfiles = computed(() => profiles.value);
 
 let pollTimer: number | null = null;
+let searchDebounceTimer: number | null = null;
 let pollInFlight = false;
 let fetchSeq = 0;
 let manualLoadingCount = 0;
@@ -253,7 +239,12 @@ function mergeRuntimeFields(
  * - 手动点击「刷新运行状态」（`silent = false`）时触发后端 Single-Flight 实时运行态刷新；静默轮询直接复用 RuntimeMonitor 共享快照；
  * - 写回时对磁盘体积与运行态均执行 revision 单调合并，防止延迟响应覆盖更新的增量事件。
  */
-async function fetchProfiles(silent = false, forceAfterAction = false) {
+async function fetchProfiles(
+  silent = false,
+  forceAfterAction = false,
+  forceRuntimeRefresh = false,
+  showError = !silent
+) {
   if (silent && !forceAfterAction && (document.hidden || pollInFlight || busyId.value !== null)) {
     return;
   }
@@ -264,19 +255,42 @@ async function fetchProfiles(silent = false, forceAfterAction = false) {
     loading.value = true;
   }
   try {
-    // 列表查询彻底与磁盘体积统计解耦；手动点「刷新运行状态」触发 Single-Flight 合并刷新
-    const list = await api.listProfiles(false, !silent);
+    // 由后端 SQLite 统一执行 NFKC 搜索、状态筛选与分页，并复用 RuntimeMonitor 快照与异步 DiskUsageService
+    const pageData = await api.listProfilesPage({
+      page: currentPage.value,
+      pageSize: pageSize.value,
+      search: searchQuery.value,
+      filter: statusFilter.value,
+      refreshSizes: false,
+      forceRuntimeRefresh,
+    });
     if (seq === fetchSeq) {
       const existingById = new Map(profiles.value.map((p) => [p.id, p]));
-      profiles.value = list.map((item) => {
+      profiles.value = pageData.items.map((item) => {
         const prev = existingById.get(item.id);
         const mergedSize = mergeSizeFields(prev, item);
         const mergedRt = mergeRuntimeFields(prev, item);
         return { ...item, ...mergedSize, ...mergedRt };
       });
+      currentPage.value = pageData.page;
+      totalMatched.value = pageData.total;
+      totalAll.value = pageData.total_all;
+      errorCount.value = pageData.error_count;
+      lockedCount.value = pageData.locked_count;
+      runningCount.value = pageData.running_count;
+      if (pageData.active_running) {
+        const prevAct =
+          activeRunningProfile.value?.id === pageData.active_running.id
+            ? activeRunningProfile.value
+            : existingById.get(pageData.active_running.id);
+        const mergedActRt = mergeRuntimeFields(prevAct, pageData.active_running);
+        activeRunningProfile.value = { ...pageData.active_running, ...mergedActRt };
+      } else {
+        activeRunningProfile.value = null;
+      }
     }
   } catch (err) {
-    if (!silent && seq === fetchSeq) {
+    if (showError && seq === fetchSeq) {
       message.error(parseError(err).message);
     }
   } finally {
@@ -290,6 +304,43 @@ async function fetchProfiles(silent = false, forceAfterAction = false) {
       }
     }
   }
+}
+
+function clearPendingSearchDebounce() {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+}
+
+watch(searchQuery, () => {
+  clearPendingSearchDebounce();
+  searchDebounceTimer = window.setTimeout(() => {
+    searchDebounceTimer = null;
+    currentPage.value = 1;
+    fetchProfiles(true, true, false, true);
+  }, 220);
+});
+
+function selectStatusFilter(next: "all" | "running" | "error" | "locked") {
+  if (statusFilter.value === next) return;
+  clearPendingSearchDebounce();
+  statusFilter.value = next;
+  currentPage.value = 1;
+  fetchProfiles(true, true, false, true);
+}
+
+function handlePageChange(page: number) {
+  clearPendingSearchDebounce();
+  currentPage.value = page;
+  fetchProfiles(true, true, false, true);
+}
+
+function handlePageSizeChange(size: number) {
+  clearPendingSearchDebounce();
+  pageSize.value = size;
+  currentPage.value = 1;
+  fetchProfiles(true, true, false, true);
 }
 
 function handleVisibilityChange() {
@@ -411,7 +462,7 @@ function openEditDialog(p: ProfileDetail) {
 }
 
 function applyMatrixTemplate() {
-  const idx = String(profiles.value.length + 1).padStart(2, "0");
+  const idx = String(Math.max(totalAll.value, profiles.value.length) + 1).padStart(2, "0");
   if (!formName.value.trim()) {
     formName.value = `矩阵-${idx}`;
   }
@@ -758,10 +809,15 @@ async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") 
 const rescanningSizes = ref(false);
 
 async function handleRescanSizes() {
+  const hasFilter = searchQuery.value.trim().length > 0 || statusFilter.value !== "all";
+  const visibleIds = filteredProfiles.value.map((p) => p.id);
+  if (hasFilter && visibleIds.length === 0) {
+    message.info("当前搜索或筛选条件下没有可统计的环境");
+    return;
+  }
   rescanningSizes.value = true;
   try {
-    const visibleIds = filteredProfiles.value.map((p) => p.id);
-    const count = await api.rescanProfileSizes(visibleIds.length > 0 ? visibleIds : undefined);
+    const count = await api.rescanProfileSizes(hasFilter ? visibleIds : undefined);
     message.info(
       count > 0 ? `已在后台排程统计 ${count} 个环境的磁盘体积` : "当前所有环境体积已在后台统计中"
     );
@@ -820,31 +876,53 @@ onMounted(async () => {
 
   const u3 = await listen<ProfileRuntimeChangedEvent>("profile-runtime-changed", (event) => {
     const ev = event.payload;
+    const isNowActive = ev.status === "running" || ev.status === "background";
     const idx = profiles.value.findIndex((item) => item.id === ev.profile_id);
-    if (idx === -1) return;
-    const current = profiles.value[idx];
-    // 严格丢弃来自旧核心实例的运行态事件，并校验 revision 单调防乱序覆盖
-    if (
-      ev.storage_identity &&
-      current.runtime_storage_identity &&
-      ev.storage_identity !== current.runtime_storage_identity
-    ) {
-      return;
+    if (idx !== -1) {
+      const current = profiles.value[idx];
+      // 严格丢弃来自旧核心实例的运行态事件，并校验 revision 单调防乱序覆盖
+      if (
+        ev.storage_identity &&
+        current.runtime_storage_identity &&
+        ev.storage_identity !== current.runtime_storage_identity
+      ) {
+        return;
+      }
+      if (ev.revision < (current.runtime_revision ?? 0)) {
+        return;
+      }
+      const wasActive = current.status === "running" || current.status === "background";
+      const updated: ProfileDetail = {
+        ...current,
+        status: ev.status,
+        cdp_port: ev.cdp_port ?? null,
+        cdp_url: ev.cdp_url ?? null,
+        ws_endpoint: ev.ws_endpoint ?? null,
+        generation_id: ev.generation_id ?? null,
+        runtime_revision: ev.revision,
+        runtime_storage_identity: ev.storage_identity ?? current.runtime_storage_identity ?? null,
+        last_error: current.lifecycle === "error" ? current.last_error : (ev.last_error ?? null),
+      };
+      profiles.value[idx] = updated;
+      if (activeRunningProfile.value?.id === ev.profile_id) {
+        activeRunningProfile.value = isNowActive ? updated : null;
+      } else if (isNowActive) {
+        activeRunningProfile.value = updated;
+      }
+      if (wasActive !== isNowActive) {
+        fetchProfiles(true, true, false);
+      }
+    } else if (isNowActive || activeRunningProfile.value?.id === ev.profile_id) {
+      // 跨页活跃事件先校验核心实例身份，过滤旧核心尾帧后再静默同步顶部横幅与计数
+      const knownIdentity =
+        activeRunningProfile.value?.runtime_storage_identity ||
+        profiles.value[0]?.runtime_storage_identity ||
+        "";
+      if (ev.storage_identity && knownIdentity && ev.storage_identity !== knownIdentity) {
+        return;
+      }
+      fetchProfiles(true, true, false);
     }
-    if (ev.revision < (current.runtime_revision ?? 0)) {
-      return;
-    }
-    profiles.value[idx] = {
-      ...current,
-      status: ev.status,
-      cdp_port: ev.cdp_port ?? null,
-      cdp_url: ev.cdp_url ?? null,
-      ws_endpoint: ev.ws_endpoint ?? null,
-      generation_id: ev.generation_id ?? null,
-      runtime_revision: ev.revision,
-      runtime_storage_identity: ev.storage_identity ?? current.runtime_storage_identity ?? null,
-      last_error: current.lifecycle === "error" ? current.last_error : (ev.last_error ?? null),
-    };
   });
   if (isUnmounted) {
     u3();
@@ -855,7 +933,7 @@ onMounted(async () => {
   document.addEventListener("visibilitychange", handleVisibilityChange);
   // 统一由 RuntimeMonitor 增量推送状态变更，此处仅保留 30 秒低频兜底轮询
   pollTimer = window.setInterval(() => fetchProfiles(true), 30000);
-  await fetchProfiles();
+  await fetchProfiles(false, false, false);
 });
 
 onUnmounted(() => {
@@ -863,6 +941,10 @@ onUnmounted(() => {
   if (pollTimer !== null) {
     clearInterval(pollTimer);
     pollTimer = null;
+  }
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
   }
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (unlistenProfilesChanged) {
@@ -927,6 +1009,7 @@ onUnmounted(() => {
         <n-input
           v-model:value="searchQuery"
           placeholder="按环境名、绑定账号（如抖音-01）、备注或 UUID 搜索..."
+          :maxlength="300"
           clearable
           style="max-width: 340px"
         />
@@ -935,38 +1018,38 @@ onUnmounted(() => {
             size="small"
             :type="statusFilter === 'all' ? 'primary' : 'default'"
             :secondary="statusFilter !== 'all'"
-            @click="statusFilter = 'all'"
+            @click="selectStatusFilter('all')"
           >
-            全部 ({{ profiles.length }})
+            全部 ({{ totalAll }})
           </n-button>
           <n-button
             size="small"
             :type="statusFilter === 'running' ? 'success' : 'default'"
             :secondary="statusFilter !== 'running'"
-            @click="statusFilter = 'running'"
+            @click="selectStatusFilter('running')"
           >
-            运行中
+            运行中{{ runningCount > 0 ? ` (${runningCount})` : "" }}
           </n-button>
           <n-button
             size="small"
             :type="statusFilter === 'locked' ? 'info' : 'default'"
             :secondary="statusFilter !== 'locked'"
-            @click="statusFilter = 'locked'"
+            @click="selectStatusFilter('locked')"
           >
-            已锁定
+            已锁定{{ lockedCount > 0 ? ` (${lockedCount})` : "" }}
           </n-button>
           <n-button
             size="small"
             :type="statusFilter === 'error' ? 'error' : 'default'"
             :secondary="statusFilter !== 'error'"
-            @click="statusFilter = 'error'"
+            @click="selectStatusFilter('error')"
           >
-            故障
+            故障{{ errorCount > 0 ? ` (${errorCount})` : "" }}
           </n-button>
         </n-space>
       </div>
       <n-space>
-        <n-button secondary :loading="loading" @click="fetchProfiles(false)">
+        <n-button secondary :loading="loading" @click="fetchProfiles(false, true, true)">
           刷新运行状态
         </n-button>
         <n-button secondary :loading="rescanningSizes" @click="handleRescanSizes">
@@ -980,7 +1063,13 @@ onUnmounted(() => {
 
     <!-- 环境卡片列表 -->
     <div v-if="filteredProfiles.length === 0" class="empty-wrap">
-      <n-empty description="还没有创建账号环境，点击右上角新建第一个独立 Brave 账号" />
+      <n-empty
+        :description="
+          totalAll > 0
+            ? '当前搜索或筛选条件下没有匹配的账号环境'
+            : '还没有创建账号环境，点击右上角新建第一个独立 Brave 账号'
+        "
+      />
     </div>
 
     <div v-else class="card-grid">
@@ -1136,6 +1225,22 @@ onUnmounted(() => {
           </n-space>
         </div>
       </n-card>
+    </div>
+
+    <!-- 分页条（后端 SQL 分页，千级环境按页按需渲染） -->
+    <div v-if="totalMatched > pageSize || currentPage > 1" class="pagination-bar">
+      <span class="pagination-summary">
+        共 {{ totalMatched }} 个匹配环境（第 {{ currentPage }} 页，每页 {{ pageSize }} 条）
+      </span>
+      <n-pagination
+        :page="currentPage"
+        :page-size="pageSize"
+        :item-count="totalMatched"
+        :page-sizes="[12, 24, 48, 96]"
+        show-size-picker
+        @update:page="handlePageChange"
+        @update:page-size="handlePageSizeChange"
+      />
     </div>
 
     <!-- 新建 / 编辑环境弹窗 -->
@@ -1490,6 +1595,22 @@ onUnmounted(() => {
 .switch-tip {
   margin-left: 10px;
   font-size: 12px;
+  color: #64748b;
+}
+
+.pagination-bar {
+  margin-top: 18px;
+  padding-top: 12px;
+  border-top: 1px solid #e2e8f0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.pagination-summary {
+  font-size: 13px;
   color: #64748b;
 }
 </style>

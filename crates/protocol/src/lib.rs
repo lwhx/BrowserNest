@@ -216,6 +216,29 @@ pub struct ProfileDetail {
     pub last_error: Option<String>,
 }
 
+/// GUI 分页环境列表响应（后端 SQLite 统一执行搜索/筛选/分页，附带全局统计与单开活跃环境）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileDetailPage {
+    pub items: Vec<ProfileDetail>,
+    /// 当前搜索与筛选条件下的总匹配条数
+    pub total: usize,
+    /// 实际返回的页码（从 1 开始；末页删空时自动校正）
+    pub page: usize,
+    pub page_size: usize,
+    pub has_more: bool,
+    /// 全部未删除环境总数
+    pub total_all: usize,
+    /// 故障环境总数
+    pub error_count: usize,
+    /// 已锁定环境总数
+    pub locked_count: usize,
+    /// 运行中/后台环境总数
+    pub running_count: usize,
+    /// 当前全局运行中/后台的活跃环境（跨页保持顶部单开横幅与切号提示准确）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_running: Option<ProfileDetail>,
+}
+
 /// 回收站中的已删除环境项（含独立健康状态，单条异常不再拖垮整个回收站列表，Bug 04）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrashedProfile {

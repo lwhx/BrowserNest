@@ -1670,6 +1670,7 @@
                     lifecycle: None,
                     pinned: None,
                     locked: None,
+                    ids_filter: None,
                     sort: crate::db::ProfileSortOrder::PinnedRecentDesc,
                     include_total: true,
                 },
@@ -1730,6 +1731,235 @@
         assert_eq!(doctor_val["ok"].as_bool(), Some(true));
         let over_2000_err = mgr.list_cli_profiles().unwrap_err();
         assert_eq!(over_2000_err.code, ErrorCode::ResponseTooLarge);
+
+        mgr.shutdown_background_services();
+        drop(mgr);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_gui_sql_pagination_and_disk_usage_hardening() {
+        use crate::manager::disk_usage::DiskUsageService;
+        use crate::manager::runtime_monitor::RuntimeMonitor;
+        use crate::process::BraveProcessInfo;
+        use std::thread;
+        use std::time::Duration;
+
+        let base = std::env::temp_dir().join(format!("browsernest-gui-page-{}", Uuid::new_v4()));
+        let app_data = base.join("app_data");
+        let browser_root = base.join("browser_root");
+        let storage = make_real_test_storage(&app_data, &browser_root, "inst-gui-p");
+        let mut mgr = CoreManager::new(storage.clone()).expect("init core");
+
+        // 1. 创建 5 个覆盖全部筛选维度的环境（普通、锁定、故障、全角备注、模拟运行中）
+        let p1 = mgr
+            .create_profile("主号-01", &["小红书-G1".into()], Some("全角ＡＢＣ备注"), None, false)
+            .unwrap();
+        let p2 = mgr
+            .create_profile("锁定号-02", &["抖音-G2".into()], Some("VIP账号"), None, true)
+            .unwrap();
+        let p3 = mgr
+            .create_profile("故障号-03", &["视频号-G3".into()], None, None, false)
+            .unwrap();
+        let p4 = mgr
+            .create_profile("普通号-04", &["快手-G4".into()], None, None, false)
+            .unwrap();
+        let p5 = mgr
+            .create_profile("运行号-05", &["小红书-G5".into()], None, None, false)
+            .unwrap();
+        mgr.db
+            .mark_profile_error(&p3.id, None, "模拟磁盘缺失故障")
+            .unwrap();
+
+        // 注入运行态监控使 p5 处于 Running，验证翻页时全局 active_running 始终保留且 running 筛选命中 p5
+        let ud_p5 = storage
+            .profile_user_data_dir(&p5.id)
+            .to_string_lossy()
+            .to_string();
+        let ud_p5_c = ud_p5.clone();
+        let mon = Arc::new(RuntimeMonitor::with_providers(
+            storage.clone(),
+            Arc::clone(&mgr.db),
+            "inst-gui-p".into(),
+            Arc::new(move || {
+                Ok(vec![BraveProcessInfo {
+                    pid: 7105,
+                    creation_filetime: Some(888),
+                    exe_path: Some("C:\\brave.exe".into()),
+                    session_id: 1,
+                    command_line: None,
+                    user_data_dir: Some(ud_p5_c.clone()),
+                    cdp_port: Some(19222),
+                    is_child_type: false,
+                    access_denied: false,
+                }])
+            }),
+            Arc::new(|_| true),
+            Arc::new(|port, pid| Some(format!("ws://127.0.0.1:{port}/devtools/browser/p-{pid}"))),
+        ));
+        let _ = mon.refresh_now();
+        mgr.replace_runtime_monitor_for_test(mon);
+
+        // 2. 分页遍历（page_size = 2）与末页越界自动校正
+        let pg1 = mgr
+            .list_profiles_gui_page(1, 2, None, Some("all"), false, false)
+            .unwrap();
+        assert_eq!(pg1.items.len(), 2);
+        assert_eq!(pg1.total, 5);
+        assert_eq!(pg1.total_all, 5);
+        assert_eq!(pg1.error_count, 1);
+        assert_eq!(pg1.locked_count, 1);
+        assert_eq!(pg1.running_count, 1);
+        assert!(pg1.has_more);
+        assert_eq!(
+            pg1.active_running.as_ref().map(|p| p.id.as_str()),
+            Some(p5.id.as_str())
+        );
+
+        let pg_overflow = mgr
+            .list_profiles_gui_page(99, 2, None, Some("all"), false, false)
+            .unwrap();
+        assert_eq!(pg_overflow.page, 3, "超出末页应自动校正回第 3 页");
+        assert_eq!(pg_overflow.items.len(), 1);
+        assert_eq!(
+            pg_overflow.active_running.as_ref().map(|p| p.id.as_str()),
+            Some(p5.id.as_str()),
+            "跨页后全局 active_running 必须保持可见"
+        );
+
+        // 3. 四种筛选模式 + NFKC 搜索组合
+        let only_locked = mgr
+            .list_profiles_gui_page(1, 24, None, Some("locked"), false, false)
+            .unwrap();
+        assert_eq!(only_locked.total, 1);
+        assert_eq!(only_locked.items[0].id, p2.id);
+
+        let only_err = mgr
+            .list_profiles_gui_page(1, 24, None, Some("error"), false, false)
+            .unwrap();
+        assert_eq!(only_err.total, 1);
+        assert_eq!(only_err.items[0].id, p3.id);
+
+        let only_run = mgr
+            .list_profiles_gui_page(1, 24, None, Some("running"), false, false)
+            .unwrap();
+        assert_eq!(only_run.total, 1);
+        assert_eq!(only_run.items[0].id, p5.id);
+
+        let search_nfkc = mgr
+            .list_profiles_gui_page(1, 24, Some("abc备注"), Some("all"), false, false)
+            .unwrap();
+        assert_eq!(search_nfkc.total, 1);
+        assert_eq!(search_nfkc.items[0].id, p1.id);
+
+        // total == 0 且传入 page > 1 必须归回第 1 页，杜绝渲染“共 0 个（第 2 页）”
+        let empty_pg2 = mgr
+            .list_profiles_gui_page(3, 24, Some("绝对不存在的词XYZ"), Some("all"), false, false)
+            .unwrap();
+        assert_eq!(empty_pg2.total, 0);
+        assert_eq!(empty_pg2.page, 1);
+        assert!(empty_pg2.items.is_empty());
+
+        assert_eq!(
+            mgr.list_profiles_gui_page(1, 24, None, Some("invalid_filter"), false, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 4. 纯只读脱机分页接口验证（含 total == 0 页码校正与未知 filter 拒绝）
+        let offline_pg = CoreManager::read_offline_profiles_page_from_app_data(
+            &app_data,
+            1,
+            2,
+            Some("小红书"),
+            Some("all"),
+        )
+        .unwrap();
+        assert_eq!(offline_pg.total_all, 5);
+        assert_eq!(offline_pg.total, 2);
+        assert_eq!(offline_pg.items.len(), 2);
+
+        let offline_empty_pg2 = CoreManager::read_offline_profiles_page_from_app_data(
+            &app_data,
+            4,
+            2,
+            Some("不存在关键字"),
+            Some("all"),
+        )
+        .unwrap();
+        assert_eq!(offline_empty_pg2.total, 0);
+        assert_eq!(offline_empty_pg2.page, 1);
+
+        assert_eq!(
+            CoreManager::read_offline_profiles_page_from_app_data(
+                &app_data,
+                1,
+                2,
+                None,
+                Some("bad_filter")
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InvalidArgument
+        );
+
+        // 验证陈旧运行快照下，若 p5 在 DB 转为 Error，active_running 与 running_count 必须自动剔除它
+        mgr.db
+            .mark_profile_error(&p5.id, None, "模拟运行中环境进入故障")
+            .unwrap();
+        let after_p5_err = mgr
+            .list_profiles_gui_page(1, 2, None, Some("all"), false, false)
+            .unwrap();
+        assert!(
+            after_p5_err.active_running.is_none(),
+            "已进入故障态的环境不得继续作为全局 active_running 展示在顶部横幅"
+        );
+        assert_eq!(after_p5_err.running_count, 0);
+
+        // 5. DiskUsageService 加固专项验证：批量快照 TTL 超期转 Stale、同目录重建实例 ID 隔离、并发双线程 shutdown
+        let svc_a = Arc::new(DiskUsageService::new(
+            storage.clone(),
+            Some(Duration::from_millis(60)),
+        ));
+        let svc_b = DiskUsageService::new(storage.clone(), Some(Duration::from_secs(60)));
+        assert_ne!(
+            svc_a.get_snapshot(&p1.id).storage_identity,
+            svc_b.get_snapshot(&p1.id).storage_identity,
+            "同目录新建的不同 DiskUsageService 实例必须拥有独立事件实例标识"
+        );
+        svc_b.shutdown();
+
+        let _ = svc_a.schedule_missing_or_stale(&[p1.id.clone(), p4.id.clone()], &[]);
+        // 再次调用应由预过滤直接返回 0（不重复入队）
+        let dup_sched = svc_a.schedule_missing_or_stale(std::slice::from_ref(&p1.id), &[]);
+        assert_eq!(dup_sched, 0);
+
+        // 等待扫描完成进入 Ready
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let batch = svc_a.get_snapshots_batch(&[p1.id.clone(), p4.id.clone()]);
+            if batch[&p1.id].scan_status == DiskSizeStatus::Ready
+                && batch[&p4.id].scan_status == DiskSizeStatus::Ready
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待批量快照进入 Ready 超时");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // 等待 60ms TTL 超期后批量查询必须将 Ready 转为 Stale 同时保留有效 size_bytes
+        thread::sleep(Duration::from_millis(80));
+        let stale_batch = svc_a.get_snapshots_batch(&[p1.id.clone(), p4.id.clone()]);
+        assert_eq!(stale_batch[&p1.id].scan_status, DiskSizeStatus::Stale);
+        assert!(stale_batch[&p1.id].size_bytes > 0);
+
+        // 并发双线程同时调用 shutdown() 均需安全等待工作线程退出且无死锁
+        let s1 = Arc::clone(&svc_a);
+        let s2 = Arc::clone(&svc_a);
+        let h1 = thread::spawn(move || s1.shutdown());
+        let h2 = thread::spawn(move || s2.shutdown());
+        h1.join().unwrap();
+        h2.join().unwrap();
 
         mgr.shutdown_background_services();
         drop(mgr);

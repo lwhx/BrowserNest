@@ -37,9 +37,9 @@ use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
     CliProfilePage, CliProfileSummary, CloseResult, DeleteResult, DiskSizeStatus, ErrorCode,
     ErrorProfileAction, IpcRequest, IpcResponse, LeaseInfo, LeasePublicInfo, OpenAction,
-    OpenResult, ProfileDetail, ProfileLifecycle, ProfileStatus, PurgeResult, RestoreResult,
-    RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile, CDP_LOOPBACK_HOST,
-    MAX_FRAME_SIZE, MAX_LIST_PROFILES, PROTOCOL_VERSION,
+    OpenResult, ProfileDetail, ProfileDetailPage, ProfileLifecycle, ProfileStatus, PurgeResult,
+    RestoreResult, RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile,
+    CDP_LOOPBACK_HOST, MAX_FRAME_SIZE, MAX_LIST_PROFILES, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -958,6 +958,7 @@ impl CoreManager {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+                ids_filter: None,
                 sort: ProfileSortOrder::UuidAsc,
                 include_total: with_meta,
             }
@@ -971,6 +972,7 @@ impl CoreManager {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+                ids_filter: None,
                 sort: ProfileSortOrder::PinnedRecentDesc,
                 include_total: with_meta,
             }
@@ -1141,6 +1143,316 @@ impl CoreManager {
         }
 
         Ok((out, page_res.total, page_res.has_more, page_res.next_cursor))
+    }
+
+    /// 面向桌面端 GUI 的完整 SQL 搜索/筛选/分页查询：
+    /// - 仅向 SQLite 拉取当前页记录与当前页账号标签，避免 1000+ 环境一次性渲染全量卡片；
+    /// - 同一次调用内附带全局统计（`total_all` / `error_count` / `locked_count` / `running_count`）与跨页全局活跃环境 `active_running`；
+    /// - 若因删除末尾项导致当前页为空且总匹配数 > 0，自动校正回最后一页。
+    pub fn list_profiles_gui_page(
+        &self,
+        page: usize,
+        page_size: usize,
+        search: Option<&str>,
+        filter: Option<&str>,
+        force_runtime_refresh: bool,
+        refresh_sizes: bool,
+    ) -> CoreResult<ProfileDetailPage> {
+        let eff_page = page.max(1);
+        let eff_size = page_size.clamp(1, 200);
+        let validated_search = validate_optional_search_query(search)?;
+        let filter_key = filter.map(str::trim).unwrap_or("all");
+
+        let (total_all, error_count, locked_count) = self.db.count_live_profile_stats()?;
+        let rt_table = if force_runtime_refresh {
+            self.runtime_monitor.refresh_now()
+        } else {
+            self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE)
+        };
+
+        // 提取全局运行中/后台环境（单开模式下通常为 0 或 1 个）
+        let running_ids: Vec<String> = rt_table
+            .active_profile_ids
+            .iter()
+            .filter(|id| {
+                rt_table
+                    .by_profile
+                    .get(*id)
+                    .is_some_and(|s| matches!(s.status, ProfileStatus::Running | ProfileStatus::Background))
+            })
+            .cloned()
+            .collect();
+
+        let (lifecycle_filter, locked_filter, ids_filter) = match filter_key {
+            "" | "all" => (None, None, None),
+            "error" => (Some(ProfileLifecycle::Error), None, None),
+            "locked" => (None, Some(true), None),
+            "running" => (Some(ProfileLifecycle::Active), None, Some(running_ids.clone())),
+            other => {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("不支持的筛选条件：{other}"),
+                ));
+            }
+        };
+
+        let mut query = ProfilePageQuery {
+            page: Some(eff_page),
+            limit: Some(eff_size),
+            cursor: None,
+            search: validated_search,
+            lifecycle: lifecycle_filter,
+            pinned: None,
+            locked: locked_filter,
+            ids_filter,
+            sort: ProfileSortOrder::PinnedRecentDesc,
+            include_total: true,
+        };
+
+        let mut page_res = self.db.query_profiles_page(&query)?;
+        let mut total = page_res.total.unwrap_or(page_res.items.len());
+        let mut actual_page = if total == 0 { 1 } else { eff_page };
+        if total > 0 && actual_page > 1 && page_res.items.is_empty() {
+            actual_page = total.div_ceil(eff_size).max(1);
+            query.page = Some(actual_page);
+            page_res = self.db.query_profiles_page(&query)?;
+            total = page_res.total.unwrap_or(page_res.items.len());
+            if total == 0 {
+                actual_page = 1;
+            }
+        }
+
+        let items = self.assemble_gui_details(
+            page_res.items,
+            page_res.accounts_by_profile,
+            &rt_table,
+            refresh_sizes,
+        )?;
+
+        // 遍历 running_ids 过滤掉在快照有效期内已删除/进入故障的陈旧条目，保证顶部活跃横幅与运行计数真实一致
+        let mut active_running: Option<ProfileDetail> = None;
+        let mut valid_running_count = 0usize;
+        for run_id in &running_ids {
+            if let Some(found) = items.iter().find(|p| &p.id == run_id) {
+                if found.lifecycle == ProfileLifecycle::Active
+                    && matches!(found.status, ProfileStatus::Running | ProfileStatus::Background)
+                {
+                    valid_running_count += 1;
+                    if active_running.is_none() {
+                        active_running = Some(found.clone());
+                    }
+                }
+            } else if let Some(row) = self.db.get_profile(run_id)? {
+                if row.lifecycle != ProfileLifecycle::Active {
+                    continue;
+                }
+                let mut acc_map = std::collections::HashMap::new();
+                acc_map.insert(row.id.clone(), self.db.list_accounts_for_profile(&row.id)?);
+                if let Some(detail) = self
+                    .assemble_gui_details(vec![row], acc_map, &rt_table, false)?
+                    .into_iter()
+                    .next()
+                {
+                    if matches!(detail.status, ProfileStatus::Running | ProfileStatus::Background) {
+                        valid_running_count += 1;
+                        if active_running.is_none() {
+                            active_running = Some(detail);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(ProfileDetailPage {
+            items,
+            total,
+            page: actual_page,
+            page_size: eff_size,
+            has_more: page_res.has_more,
+            total_all,
+            error_count,
+            locked_count,
+            running_count: valid_running_count,
+            active_running,
+        })
+    }
+
+    fn assemble_gui_details(
+        &self,
+        rows: Vec<ProfileRow>,
+        mut accounts_map: std::collections::HashMap<String, Vec<String>>,
+        rt_table: &RuntimeSnapshotTable,
+        refresh_sizes: bool,
+    ) -> CoreResult<Vec<ProfileDetail>> {
+        let row_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let error_ids: Vec<String> = rows
+            .iter()
+            .filter(|r| r.lifecycle == ProfileLifecycle::Error)
+            .map(|r| r.id.clone())
+            .collect();
+        let mut latest_errors = self.db.list_latest_errors_for_profiles(&error_ids)?;
+        let mut size_snaps = self.disk_usage.get_snapshots_batch(&row_ids);
+        let mut out = Vec::with_capacity(rows.len());
+        let mut high_priority_ids: Vec<String> = Vec::new();
+        let mut normal_priority_ids: Vec<String> = Vec::new();
+
+        for (idx, row) in rows.into_iter().enumerate() {
+            let ud_str = self
+                .storage
+                .profile_user_data_dir(&row.id)
+                .to_string_lossy()
+                .to_string();
+            let snap = rt_table.get_or_default(&row.id, row.lifecycle, ud_str);
+            let last_error = if row.lifecycle == ProfileLifecycle::Error {
+                latest_errors.remove(&row.id)
+            } else {
+                snap.last_error
+            };
+            let downloads_dir = self
+                .storage
+                .profile_downloads_dir(&row.id)
+                .to_string_lossy()
+                .to_string();
+            let size_snap = size_snaps
+                .remove(&row.id)
+                .unwrap_or_else(|| self.disk_usage.get_snapshot(&row.id));
+            let is_high = idx < 24
+                || matches!(
+                    snap.status,
+                    ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
+                );
+            if refresh_sizes
+                || matches!(
+                    size_snap.scan_status,
+                    DiskSizeStatus::Pending | DiskSizeStatus::Stale | DiskSizeStatus::Error
+                )
+            {
+                if is_high {
+                    high_priority_ids.push(row.id.clone());
+                } else {
+                    normal_priority_ids.push(row.id.clone());
+                }
+            }
+            let accounts = accounts_map.remove(&row.id).unwrap_or_default();
+
+            out.push(ProfileDetail {
+                id: row.id,
+                name: row.name,
+                accounts,
+                notes: row.notes,
+                default_url: row.default_url,
+                theme_color: row.theme_color,
+                locked: row.locked,
+                pinned: row.pinned,
+                size_bytes: size_snap.size_bytes,
+                size_status: size_snap.scan_status,
+                size_calculated_at: size_snap.calculated_at,
+                size_revision: size_snap.revision,
+                size_storage_identity: Some(size_snap.storage_identity),
+                size_error: size_snap.last_error,
+                lifecycle: row.lifecycle,
+                status: snap.status,
+                runtime_revision: snap.revision,
+                runtime_storage_identity: Some(rt_table.runtime_identity.clone()),
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+                last_opened_at: row.last_opened_at,
+                downloads_dir,
+                cdp_port: snap.cdp_port,
+                cdp_url: snap.cdp_url,
+                ws_endpoint: snap.ws_endpoint,
+                generation_id: snap.generation_id,
+                last_error,
+            });
+        }
+
+        if refresh_sizes {
+            let _ = self.disk_usage.request_rescan(&high_priority_ids, true);
+            let _ = self.disk_usage.request_rescan(&normal_priority_ids, false);
+        } else if !high_priority_ids.is_empty() || !normal_priority_ids.is_empty() {
+            let _ = self
+                .disk_usage
+                .schedule_missing_or_stale(&high_priority_ids, &normal_priority_ids);
+        }
+
+        Ok(out)
+    }
+
+    /// 纯只读脱机分页读取（未绑定存储根时供 GUI 分页只读预览，绝不建表/迁移/写盘）
+    pub fn read_offline_profiles_page_from_app_data(
+        app_data_dir: &Path,
+        page: usize,
+        page_size: usize,
+        search: Option<&str>,
+        filter: Option<&str>,
+    ) -> CoreResult<ProfileDetailPage> {
+        let all = Self::read_offline_profiles_from_app_data(app_data_dir)?;
+        let total_all = all.len();
+        let error_count = all
+            .iter()
+            .filter(|p| p.lifecycle == ProfileLifecycle::Error)
+            .count();
+        let locked_count = all.iter().filter(|p| p.locked).count();
+        let eff_size = page_size.clamp(1, 200);
+        let q = validate_optional_search_query(search)?
+            .map(|s| crate::validation::normalize_search_text(&s));
+        let filter_key = filter.map(str::trim).unwrap_or("all");
+        if !matches!(filter_key, "" | "all" | "error" | "locked" | "running") {
+            return Err(CoreError::new(
+                ErrorCode::InvalidArgument,
+                format!("不支持的筛选条件：{filter_key}"),
+            ));
+        }
+
+        let filtered: Vec<ProfileDetail> = all
+            .into_iter()
+            .filter(|p| match filter_key {
+                "error" => p.lifecycle == ProfileLifecycle::Error,
+                "locked" => p.locked,
+                "running" => false,
+                _ => true,
+            })
+            .filter(|p| {
+                let Some(ref kw) = q else {
+                    return true;
+                };
+                crate::validation::normalize_search_text(&p.name).contains(kw)
+                    || p.id.to_lowercase().contains(kw)
+                    || p.notes
+                        .as_deref()
+                        .is_some_and(|n| crate::validation::normalize_search_text(n).contains(kw))
+                    || p.accounts
+                        .iter()
+                        .any(|a| crate::validation::normalize_search_text(a).contains(kw))
+            })
+            .collect();
+
+        let total = filtered.len();
+        let mut actual_page = if total == 0 { 1 } else { page.max(1) };
+        let mut start = (actual_page - 1).saturating_mul(eff_size);
+        if total > 0 && actual_page > 1 && start >= total {
+            actual_page = total.div_ceil(eff_size).max(1);
+            start = (actual_page - 1).saturating_mul(eff_size);
+        }
+        let end = start.saturating_add(eff_size).min(total);
+        let items = if start < total {
+            filtered[start..end].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        Ok(ProfileDetailPage {
+            items,
+            total,
+            page: actual_page,
+            page_size: eff_size,
+            has_more: end < total,
+            total_all,
+            error_count,
+            locked_count,
+            running_count: 0,
+            active_running: None,
+        })
     }
 
     /// 按完整规范化名称或绑定的账号标签（如 `抖音-01`、`小红书-01`）精确反查唯一活动浏览器环境

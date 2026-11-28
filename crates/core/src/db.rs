@@ -90,6 +90,8 @@ pub struct ProfilePageQuery {
     pub lifecycle: Option<ProfileLifecycle>,
     pub pinned: Option<bool>,
     pub locked: Option<bool>,
+    /// 可选 UUID 白名单过滤（如 GUI 筛选「运行中」时直接传入 RuntimeMonitor 中的活跃 UUID 集合）
+    pub ids_filter: Option<Vec<String>>,
     pub sort: ProfileSortOrder,
     /// 是否额外计算命中总数 `total`（不需要分页元数据时关闭以减少一次计数扫描）
     pub include_total: bool,
@@ -594,6 +596,25 @@ impl Database {
         Ok(cnt.max(0) as usize)
     }
 
+    /// 一次性统计全部未删除环境的 `(total_all, error_count, locked_count)`（供 GUI 分页工具栏计数徽章展示）
+    pub fn count_live_profile_stats(&self) -> CoreResult<(usize, usize, usize)> {
+        let conn = self.connect()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT COUNT(1),
+                    COALESCE(SUM(CASE WHEN lifecycle = 'error' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN locked = 1 THEN 1 ELSE 0 END), 0)
+             FROM profiles
+             WHERE lifecycle NOT IN ('deleted','purged')",
+        )?;
+        let (all, err, locked): (i64, i64, i64) =
+            stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok((
+            all.max(0) as usize,
+            err.max(0) as usize,
+            locked.max(0) as usize,
+        ))
+    }
+
     /// 统一 SQL 参数化分页、搜索、游标与当前页批量账号标签查询：
     /// - 严格拦截 `page == Some(0)`、`limit == Some(0)`、超界 `limit`、`cursor` 排序/页码冲突与超长搜索词；
     /// - 严格防护 `usize -> i64` 符号位溢出，超大 `page` 跳过查询直接返回空页（绝不回绕负 `OFFSET` 返回首页）；
@@ -671,6 +692,33 @@ impl Database {
         if let Some(locked) = query.locked {
             filter_clauses.push("locked = ?".to_string());
             filter_params.push(SqlValue::Integer(if locked { 1 } else { 0 }));
+        }
+        if let Some(ref ids) = query.ids_filter {
+            if ids.is_empty() {
+                tx.finish()?;
+                return Ok(ProfilePageResult {
+                    items: Vec::new(),
+                    accounts_by_profile: HashMap::new(),
+                    total: if query.include_total { Some(0) } else { None },
+                    has_more: false,
+                    next_cursor: None,
+                });
+            }
+            if ids.len() > 500 {
+                return Err(CoreError::new(
+                    ErrorCode::InvalidArgument,
+                    "ids_filter 一次最多指定 500 个 UUID。",
+                ));
+            }
+            let mut norm_ids = Vec::with_capacity(ids.len());
+            for raw_id in ids {
+                norm_ids.push(validate_uuid(raw_id)?);
+            }
+            let placeholders = vec!["?"; norm_ids.len()].join(", ");
+            filter_clauses.push(format!("id IN ({placeholders})"));
+            for nid in norm_ids {
+                filter_params.push(SqlValue::Text(nid));
+            }
         }
 
         if let Some(ref raw_search) = validated_search {
@@ -2011,6 +2059,7 @@ mod tests {
             lifecycle: Some(ProfileLifecycle::Active),
             pinned: None,
             locked: None,
+            ids_filter: None,
             sort: ProfileSortOrder::UuidAsc,
             include_total: true,
         };
@@ -2163,6 +2212,7 @@ mod tests {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::UuidAsc,
                 include_total: true,
             })
@@ -2180,6 +2230,7 @@ mod tests {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::UuidAsc,
                 include_total: true,
             })
@@ -2198,6 +2249,7 @@ mod tests {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::UuidAsc,
                 include_total: false,
             })
@@ -2214,6 +2266,7 @@ mod tests {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::UuidAsc,
                 include_total: false,
             })
@@ -2230,6 +2283,7 @@ mod tests {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::UuidAsc,
                 include_total: false,
             })
@@ -2248,6 +2302,7 @@ mod tests {
                 lifecycle: None,
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::PinnedRecentDesc,
                 include_total: true,
             })
@@ -2267,6 +2322,7 @@ mod tests {
                 lifecycle: None,
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::PinnedRecentDesc,
                 include_total: false,
             })
@@ -2286,6 +2342,7 @@ mod tests {
                 lifecycle: Some(ProfileLifecycle::Active),
                 pinned: None,
                 locked: None,
+            ids_filter: None,
                 sort: ProfileSortOrder::UuidAsc,
                 include_total: false,
             })

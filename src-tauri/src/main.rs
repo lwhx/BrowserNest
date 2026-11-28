@@ -106,6 +106,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_profiles,
+            commands::list_profiles_page,
             commands::rescan_profile_sizes,
             commands::create_profile,
             commands::update_profile,

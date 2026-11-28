@@ -114,7 +114,10 @@ struct SchedulerState {
 
 struct DiskUsageShared {
     storage: VerifiedStorage,
+    /// 持久化存储根身份（用于校验 disk-usage-cache.json 是否属于同一目录）
     storage_identity: String,
+    /// 当前服务实例唯一身份（`<storage_identity>#<uuid>`，用于前端增量事件隔离，防同目录重建核心后 revision 归零冲突）
+    instance_identity: String,
     profiles_root_norm: String,
     ttl: RwLock<Duration>,
     scheduler: Mutex<SchedulerState>,
@@ -144,6 +147,11 @@ impl DiskUsageService {
     /// 创建并启动后台体积统计服务（自动加载同一 `storage_identity` 的持久化体积缓存）
     pub fn new(storage: VerifiedStorage, ttl: Option<Duration>) -> Self {
         let storage_identity = build_storage_identity(&storage);
+        let instance_identity = format!(
+            "{}#{}",
+            storage_identity,
+            uuid::Uuid::new_v4().simple()
+        );
         let profiles_root_norm = canonical_path_for_compare(&storage.profiles_dir());
         let ttl_val = ttl.unwrap_or(DEFAULT_DISK_USAGE_TTL);
         let initial_cache = load_persisted_cache(&storage.app_data_dir, &storage_identity, ttl_val);
@@ -151,6 +159,7 @@ impl DiskUsageService {
         let shared = Arc::new(DiskUsageShared {
             storage,
             storage_identity,
+            instance_identity,
             profiles_root_norm,
             ttl: RwLock::new(ttl_val),
             scheduler: Mutex::new(SchedulerState::default()),
@@ -246,7 +255,7 @@ impl DiskUsageService {
                         size_bytes: entry.size_bytes,
                         calculated_at: entry.calculated_at.clone(),
                         scan_status: entry.scan_status,
-                        storage_identity: entry.storage_identity.clone(),
+                        storage_identity: self.shared.instance_identity.clone(),
                         revision: entry.revision,
                         last_error: entry.last_error.clone(),
                     };
@@ -259,13 +268,13 @@ impl DiskUsageService {
             size_bytes: 0,
             calculated_at: None,
             scan_status: DiskSizeStatus::Pending,
-            storage_identity: self.shared.storage_identity.clone(),
+            storage_identity: self.shared.instance_identity.clone(),
             revision: 0,
             last_error: None,
         }
     }
 
-    /// 批量 O(N) 单次加锁读取多个环境的磁盘体积缓存快照（将 2000 次逐条加锁压降为 1 次，消除高并发列表刷新锁竞争）
+    /// 批量 O(N) 单次加锁读取多个环境的磁盘体积缓存快照（循环外统一采样 `Instant::now()`，消除逐条加锁与高频时钟查询）
     pub fn get_snapshots_batch(&self, profile_ids: &[String]) -> HashMap<String, DiskUsageSnapshot> {
         let mut out = HashMap::with_capacity(profile_ids.len());
         if profile_ids.is_empty() {
@@ -277,6 +286,7 @@ impl DiskUsageService {
             .read()
             .map(|g| *g)
             .unwrap_or(DEFAULT_DISK_USAGE_TTL);
+        let now = Instant::now();
         let mut hits = 0u64;
 
         if let Ok(mut cache) = self.shared.cache.lock() {
@@ -286,7 +296,7 @@ impl DiskUsageService {
                         if entry.scan_status == DiskSizeStatus::Ready {
                             let expired = entry
                                 .calculated_instant
-                                .is_none_or(|ts| ts.elapsed() >= ttl);
+                                .is_none_or(|ts| now.saturating_duration_since(ts) >= ttl);
                             if expired {
                                 entry.scan_status = DiskSizeStatus::Stale;
                             } else {
@@ -300,7 +310,7 @@ impl DiskUsageService {
                                 size_bytes: entry.size_bytes,
                                 calculated_at: entry.calculated_at.clone(),
                                 scan_status: entry.scan_status,
-                                storage_identity: entry.storage_identity.clone(),
+                                storage_identity: self.shared.instance_identity.clone(),
                                 revision: entry.revision,
                                 last_error: entry.last_error.clone(),
                             },
@@ -315,7 +325,7 @@ impl DiskUsageService {
                         size_bytes: 0,
                         calculated_at: None,
                         scan_status: DiskSizeStatus::Pending,
-                        storage_identity: self.shared.storage_identity.clone(),
+                        storage_identity: self.shared.instance_identity.clone(),
                         revision: 0,
                         last_error: None,
                     },
@@ -486,7 +496,9 @@ impl DiskUsageService {
         }
     }
 
-    /// 优雅停止全部后台扫描线程并刷盘持久化缓存（严格在 `scheduler` 锁内同步 shutdown 标志，杜绝 Condvar Lost Wakeup）
+    /// 优雅停止全部后台扫描线程并刷盘持久化缓存：
+    /// - 严格在 `scheduler` 锁内同步 shutdown 标志，杜绝 Condvar Lost Wakeup；
+    /// - 始终通过 `workers` 锁等待全部工作线程退出完毕（并发调用 `shutdown()` 亦保证返回时线程已完全结束），仅首次刷盘落盘。
     pub fn shutdown(&self) {
         self.clear_event_sink();
         let was_shutdown = self.shared.shutdown_fast.swap(true, Ordering::SeqCst);
@@ -501,12 +513,15 @@ impl DiskUsageService {
                 self.shared.idle_cv.notify_all();
             }
         }
-        if !was_shutdown {
-            if let Ok(mut guard) = self.workers.lock() {
-                for handle in guard.drain(..) {
+        if let Ok(mut guard) = self.workers.lock() {
+            let cur_id = thread::current().id();
+            for handle in guard.drain(..) {
+                if handle.thread().id() != cur_id {
                     let _ = handle.join();
                 }
             }
+        }
+        if !was_shutdown {
             persist_cache_now(&self.shared);
         }
     }
@@ -621,7 +636,13 @@ impl DiskUsageService {
             return false;
         }
 
-        // 未排队且未运行：检查缓存状态决定是否入队
+        // 未排队且未运行：先做队列容量满载前置拦截，避免无法入队时提前污染缓存 revision/status
+        let total_queued = sched.high_queue.len() + sched.normal_queue.len();
+        if total_queued >= MAX_QUEUE_LEN && (!high_priority || sched.normal_queue.is_empty()) {
+            return false;
+        }
+
+        // 检查缓存状态决定是否入队
         let new_rev = {
             let Ok(mut cache) = self.shared.cache.lock() else {
                 return false;
@@ -671,16 +692,9 @@ impl DiskUsageService {
             rev
         };
 
-        let total_queued = sched.high_queue.len() + sched.normal_queue.len();
-        if total_queued >= MAX_QUEUE_LEN {
-            if high_priority {
-                if let Some(dropped) = sched.normal_queue.pop_back() {
-                    sched.queued.remove(&dropped.profile_id);
-                } else {
-                    return false;
-                }
-            } else {
-                return false;
+        if total_queued >= MAX_QUEUE_LEN && high_priority {
+            if let Some(dropped) = sched.normal_queue.pop_back() {
+                sched.queued.remove(&dropped.profile_id);
             }
         }
         sched.queued.insert(profile_id.to_string(), new_rev);
@@ -901,7 +915,7 @@ fn mark_entry_scanning(
         size_bytes: entry.size_bytes,
         scan_status: DiskSizeStatus::Scanning,
         revision: entry.revision,
-        storage_identity: shared.storage_identity.clone(),
+        storage_identity: shared.instance_identity.clone(),
         calculated_at: entry.calculated_at.clone(),
         last_error: None,
     })
@@ -941,7 +955,7 @@ fn commit_scan_ready(
         size_bytes: bytes,
         scan_status: DiskSizeStatus::Ready,
         revision: entry.revision,
-        storage_identity: shared.storage_identity.clone(),
+        storage_identity: shared.instance_identity.clone(),
         calculated_at: Some(now_str),
         last_error: None,
     })
@@ -978,7 +992,7 @@ fn commit_scan_error(
         size_bytes: entry.size_bytes,
         scan_status: DiskSizeStatus::Error,
         revision: entry.revision,
-        storage_identity: shared.storage_identity.clone(),
+        storage_identity: shared.instance_identity.clone(),
         calculated_at: entry.calculated_at.clone(),
         last_error: Some(err_msg),
     })
