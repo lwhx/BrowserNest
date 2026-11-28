@@ -1,0 +1,748 @@
+//! Windows 桌面快捷方式生成与当前用户 `PATH` 环境变量管理。
+
+use crate::error::{CoreError, CoreResult};
+use crate::storage::{normalize_path_for_compare, to_extended_path, to_wide_null, wide_buf_to_string};
+use browsernest_protocol::{CliPathStatus, ErrorCode, CDP_LOOPBACK_HOST};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_SUCCESS, LPARAM, WPARAM};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE,
+};
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+};
+
+/// 统计目录总体积（使用扩展长度路径，防止超长路径报错）
+pub fn compute_dir_size_bytes(dir: &Path) -> u64 {
+    let ext = to_extended_path(dir);
+    let Ok(entries) = fs::read_dir(&ext) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() && !meta.file_type().is_symlink() {
+                total = total.saturating_add(compute_dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+/// 读取当前用户注册表 `HKCU\Environment\Path`
+fn read_user_path_raw() -> CoreResult<String> {
+    let subkey = to_wide_null("Environment");
+    let val_name = to_wide_null("Path");
+    let mut hkey = HKEY::default();
+    let res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if res != ERROR_SUCCESS {
+        return Ok(String::new());
+    }
+
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut len = 0u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut len),
+        )
+    };
+    if q1 != ERROR_SUCCESS || len == 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return Ok(String::new());
+    }
+
+    let mut buf = vec![0u8; len as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q2 != ERROR_SUCCESS {
+        return Ok(String::new());
+    }
+
+    let u16s: Vec<u16> = buf[..len as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    Ok(wide_buf_to_string(&u16s))
+}
+
+/// 写入当前用户注册表 `HKCU\Environment\Path` 并广播 `WM_SETTINGCHANGE`
+fn write_user_path_raw(new_path: &str) -> CoreResult<()> {
+    let subkey = to_wide_null("Environment");
+    let val_name = to_wide_null("Path");
+    let data_w = to_wide_null(new_path);
+    let data_bytes: Vec<u8> = data_w.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let mut hkey = HKEY::default();
+    let res = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if res != ERROR_SUCCESS {
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            "无法打开 HKCU\\Environment 注册表项。",
+        ));
+    }
+
+    let set_res = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            0,
+            REG_EXPAND_SZ,
+            Some(&data_bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if set_res != ERROR_SUCCESS {
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            "写入用户 PATH 环境变量失败。",
+        ));
+    }
+
+    // 广播环境变量变更消息，使新打开的终端与 AI Agent 立即感知
+    let env_w = to_wide_null("Environment");
+    let mut _result = 0usize;
+    unsafe {
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(env_w.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            Some(&mut _result),
+        );
+    }
+    Ok(())
+}
+
+/// 检查当前程序目录（`browsernest-cli.exe` 所在目录）是否已加入当前用户 `PATH`
+pub fn get_cli_path_status() -> CoreResult<CliPathStatus> {
+    let exe = std::env::current_exe().map_err(|e| {
+        CoreError::new(ErrorCode::InternalError, format!("无法获取当前程序路径：{e}"))
+    })?;
+    let exe_dir = exe.parent().ok_or_else(|| {
+        CoreError::new(ErrorCode::InternalError, "无法解析程序所在目录。")
+    })?;
+    let cli_exists = exe_dir.join("browsernest-cli.exe").exists();
+    let target_norm = normalize_path_for_compare(exe_dir);
+    let raw = read_user_path_raw()?;
+    let in_user_path = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|entry| normalize_path_for_compare(Path::new(entry)) == target_norm);
+
+    Ok(CliPathStatus {
+        exe_dir: exe_dir.to_string_lossy().to_string(),
+        cli_exists,
+        in_user_path,
+    })
+}
+
+/// 将当前程序目录加入或移出当前用户 `PATH`
+pub fn set_cli_in_user_path(enable: bool) -> CoreResult<CliPathStatus> {
+    let status = get_cli_path_status()?;
+    let exe_dir_path = Path::new(&status.exe_dir);
+    let target_norm = normalize_path_for_compare(exe_dir_path);
+
+    let raw = read_user_path_raw()?;
+    let mut entries: Vec<String> = raw
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    if enable {
+        if !entries
+            .iter()
+            .any(|e| normalize_path_for_compare(Path::new(e)) == target_norm)
+        {
+            entries.push(status.exe_dir.clone());
+            write_user_path_raw(&entries.join(";"))?;
+        }
+    } else {
+        let before = entries.len();
+        entries.retain(|e| normalize_path_for_compare(Path::new(e)) != target_norm);
+        if entries.len() != before {
+            write_user_path_raw(&entries.join(";"))?;
+        }
+    }
+
+    get_cli_path_status()
+}
+
+/// 清理文件名中的非法 Windows 字符，生成安全的快捷方式文件名
+fn sanitize_shortcut_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "BrowserNest-Profile".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 获取当前用户桌面路径
+fn get_user_desktop_dir() -> CoreResult<PathBuf> {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let desktop = PathBuf::from(profile).join("Desktop");
+        if desktop.exists() && desktop.is_dir() {
+            return Ok(desktop);
+        }
+    }
+    Err(CoreError::new(
+        ErrorCode::StorageUnavailable,
+        "无法定位当前用户的桌面目录。",
+    ))
+}
+
+/// 在桌面创建指定 Brave 环境的标准 `.lnk` 快捷方式（脱离 BrowserNest 也可直接双击打开）
+pub fn create_brave_desktop_shortcut(
+    profile_name: &str,
+    brave_exe: &Path,
+    user_data_dir: &Path,
+    cdp_port: Option<u16>,
+) -> CoreResult<String> {
+    let desktop = get_user_desktop_dir()?;
+    let safe_name = sanitize_shortcut_filename(profile_name);
+    let lnk_path = desktop.join(format!("Brave - {safe_name}.lnk"));
+
+    let mut args = format!(
+        "--user-data-dir=\"{}\" --new-window",
+        user_data_dir.to_string_lossy()
+    );
+    if let Some(port) = cdp_port {
+        args = format!(
+            "--user-data-dir=\"{}\" --remote-debugging-address={CDP_LOOPBACK_HOST} --remote-debugging-port={port} --new-window",
+            user_data_dir.to_string_lossy()
+        );
+    }
+
+    // 通过环境变量传参给 PowerShell，杜绝任何字符串拼接注入风险
+    let ps_script = r#"
+$ws = New-Object -ComObject WScript.Shell
+$sc = $ws.CreateShortcut($env:BN_LNK_PATH)
+$sc.TargetPath = $env:BN_TARGET_EXE
+$sc.Arguments = $env:BN_ARGS
+$sc.WorkingDirectory = $env:BN_WORK_DIR
+$sc.Description = $env:BN_DESC
+$sc.IconLocation = "$env:BN_TARGET_EXE,0"
+$sc.Save()
+"#;
+
+    let work_dir = brave_exe
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script])
+        .env("BN_LNK_PATH", &lnk_path)
+        .env("BN_TARGET_EXE", brave_exe)
+        .env("BN_ARGS", &args)
+        .env("BN_WORK_DIR", &work_dir)
+        .env("BN_DESC", format!("BrowserNest 独立 Brave 环境：{profile_name}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| {
+            CoreError::new(
+                ErrorCode::InternalError,
+                format!("调用系统快捷方式创建接口失败：{e}"),
+            )
+        })?;
+
+    if !status.success() || !lnk_path.exists() {
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            "创建桌面快捷方式失败。",
+        ));
+    }
+
+    Ok(lnk_path.to_string_lossy().to_string())
+}
+
+/// 当前用户开机自启动注册表键与值名
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "BrowserNest";
+
+/// 查询是否已开启当前用户“开机静默自启到托盘”且指向当前可执行文件位置
+pub fn get_auto_start_enabled() -> bool {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return false;
+    };
+    let expected = format!("\"{}\" --background", cur_exe.to_string_lossy()).to_lowercase();
+
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let val_name = to_wide_null(RUN_VALUE_NAME);
+    let mut hkey = HKEY::default();
+    let res = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if res != ERROR_SUCCESS {
+        return false;
+    }
+
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut len = 0u32;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut len),
+        )
+    };
+    if q1 != ERROR_SUCCESS || len == 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return false;
+    }
+
+    let mut buf = vec![0u8; len as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if q2 != ERROR_SUCCESS {
+        return false;
+    }
+
+    let u16s: Vec<u16> = buf[..len as usize]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let actual = wide_buf_to_string(&u16s).trim().to_lowercase();
+    actual == expected
+}
+
+/// 开启或关闭当前用户开机静默自启动（以 `--background` 启动至系统托盘）
+pub fn set_auto_start_enabled(enable: bool) -> CoreResult<bool> {
+    let subkey = to_wide_null(RUN_SUBKEY);
+    let val_name = to_wide_null(RUN_VALUE_NAME);
+    let mut hkey = HKEY::default();
+
+    let res = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if res != ERROR_SUCCESS {
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            "无法访问当前用户开机自启动注册表项。",
+        ));
+    }
+
+    if enable {
+        let exe = std::env::current_exe().map_err(|e| {
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            CoreError::new(ErrorCode::InternalError, format!("无法获取当前程序路径：{e}"))
+        })?;
+        let cmd = format!("\"{}\" --background", exe.to_string_lossy());
+        let cmd_w = to_wide_null(&cmd);
+        let bytes: Vec<u8> = cmd_w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let set_res = unsafe {
+            RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(&bytes))
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if set_res != ERROR_SUCCESS {
+            return Err(CoreError::new(
+                ErrorCode::StorageError,
+                "写入开机自启动项失败。",
+            ));
+        }
+        Ok(true)
+    } else {
+        let _ = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        Ok(false)
+    }
+}
+
+/// 100% 可再生的 Brave/Chromium 缓存相对路径清单（严禁包含 Cookie / Login Data / Local Storage / Extensions）
+const REGENERABLE_CACHE_REL_DIRS: &[&str] = &[
+    "ShaderCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "Crashpad\\reports",
+    "Default\\Cache",
+    "Default\\Code Cache",
+    "Default\\GPUCache",
+    "Default\\DawnCache",
+    "Default\\DawnGraphiteCache",
+    "Default\\DawnWebGPUCache",
+    "Default\\Service Worker\\CacheStorage",
+    "Default\\Service Worker\\ScriptCache",
+];
+
+/// 仅清理可再生的 Brave 垃圾缓存（保留全部登录态、Cookie 与扩展），返回 `(释放字节数, 清理目录数)`
+pub fn clear_brave_regenerable_cache(user_data_dir: &Path) -> CoreResult<(u64, usize)> {
+    let mut freed_bytes = 0u64;
+    let mut removed_dirs = 0usize;
+
+    for rel in REGENERABLE_CACHE_REL_DIRS {
+        let target = user_data_dir.join(rel);
+        let ext = to_extended_path(&target);
+        if ext.exists() && ext.is_dir() {
+            let size = compute_dir_size_bytes(&target);
+            if fs::remove_dir_all(&ext).is_ok() {
+                freed_bytes = freed_bytes.saturating_add(size);
+                removed_dirs += 1;
+            }
+        }
+    }
+
+    Ok((freed_bytes, removed_dirs))
+}
+
+/// 判断冷备份时是否应跳过该相对路径（跳过可再生大缓存与进程锁文件，完整保留登录态与扩展）
+fn should_skip_in_backup(rel_path: &str) -> bool {
+    let lower = rel_path.replace('/', "\\").to_ascii_lowercase();
+    for cache_dir in REGENERABLE_CACHE_REL_DIRS {
+        let c = cache_dir.to_ascii_lowercase();
+        if lower == c || lower.starts_with(&format!("{c}\\")) {
+            return true;
+        }
+    }
+    let file_name = lower.rsplit('\\').next().unwrap_or(&lower);
+    matches!(
+        file_name,
+        "lockfile" | "singletonlock" | "singletoncookie" | "singletonsocket" | "devtoolsactiveport"
+    )
+}
+
+/// 将已停止环境的 `user-data` 打包为轻量冷备份 `.zip`（自动排除垃圾缓存与锁文件），返回 `(文件数, 压缩包大小)`
+pub fn backup_user_data_to_zip(
+    user_data_dir: &Path,
+    dest_zip_path: &Path,
+) -> CoreResult<(usize, u64)> {
+    if let Some(parent) = dest_zip_path.parent() {
+        fs::create_dir_all(to_extended_path(parent))?;
+    }
+
+    let file = fs::File::create(to_extended_path(dest_zip_path))?;
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .unix_permissions(0o644);
+
+    let mut file_count = 0usize;
+    let mut stack: Vec<(PathBuf, String)> = vec![(user_data_dir.to_path_buf(), String::new())];
+
+    while let Some((cur_dir, rel_prefix)) = stack.pop() {
+        let ext_dir = to_extended_path(&cur_dir);
+        let Ok(entries) = fs::read_dir(&ext_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let rel = if rel_prefix.is_empty() {
+                fname.clone()
+            } else {
+                format!("{rel_prefix}/{fname}")
+            };
+
+            if should_skip_in_backup(&rel) {
+                continue;
+            }
+
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+
+            let full_path = cur_dir.join(&fname);
+            if ft.is_dir() {
+                stack.push((full_path, rel));
+            } else if ft.is_file() {
+                if let Ok(mut src) = fs::File::open(to_extended_path(&full_path)) {
+                    zip.start_file(&rel, options).map_err(|e| {
+                        CoreError::new(ErrorCode::StorageError, format!("写入备份条目失败：{e}"))
+                    })?;
+                    std::io::copy(&mut src, &mut zip)?;
+                    file_count += 1;
+                }
+            }
+        }
+    }
+
+    zip.finish().map_err(|e| {
+        CoreError::new(ErrorCode::StorageError, format!("完成冷备份压缩包失败：{e}"))
+    })?;
+
+    let size_bytes = fs::metadata(to_extended_path(dest_zip_path))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    Ok((file_count, size_bytes))
+}
+
+/// 生成安全的备份文件名（例如 `矩阵-01-20261127-155500.zip`）
+pub fn build_backup_filename(profile_name: &str) -> String {
+    let safe = sanitize_shortcut_filename(profile_name);
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    format!("{safe}-{ts}.zip")
+}
+
+/// 从冷备份 ZIP 安全还原 `user-data`（防 Zip Slip 路径穿越 + 先解压暂存再原子替换，失败回滚原数据）
+pub fn restore_user_data_from_zip(zip_path: &Path, user_data_dir: &Path) -> CoreResult<usize> {
+    if !zip_path.exists() || !zip_path.is_file() {
+        return Err(CoreError::new(
+            ErrorCode::StorageUnavailable,
+            format!("备份文件不存在：{}", zip_path.display()),
+        ));
+    }
+
+    let file = fs::File::open(to_extended_path(zip_path))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        CoreError::new(ErrorCode::StorageError, format!("无效的冷备份 ZIP 文件：{e}"))
+    })?;
+
+    if archive.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            "所选 ZIP 备份为空，已拒绝恢复。",
+        ));
+    }
+
+    // 1. 预检全部条目路径安全（防御 Zip Slip）并确认确为合法 Brave/BrowserNest 备份包
+    let mut has_brave_marker = false;
+    for i in 0..archive.len() {
+        let entry = archive.by_index(i).map_err(|e| {
+            CoreError::new(ErrorCode::StorageError, format!("读取 ZIP 条目失败：{e}"))
+        })?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(CoreError::new(
+                ErrorCode::UnsafePath,
+                format!("备份包包含不安全的越界路径条目（{}），已拒绝恢复。", entry.name()),
+            ));
+        };
+        let norm = rel.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+        if norm == "local state" || norm == "default/preferences" {
+            has_brave_marker = true;
+        }
+    }
+    if !has_brave_marker {
+        return Err(CoreError::new(
+            ErrorCode::InvalidArgument,
+            "所选 ZIP 不是有效的 Brave/BrowserNest 环境备份包（缺少 Local State 或 Default/Preferences），已拒绝恢复，原账号数据未受影响。",
+        ));
+    }
+
+    // 2. 解压至同卷同级暂存目录
+    let parent = user_data_dir.parent().ok_or_else(|| {
+        CoreError::new(ErrorCode::UnsafePath, "无法解析环境目录父路径。")
+    })?;
+    let ts = chrono::Utc::now().timestamp();
+    let staging_dir = parent.join(format!(".restore-staging-{ts}"));
+    let rollback_dir = parent.join(format!(".user-data-rollback-{ts}"));
+
+    let ext_staging = to_extended_path(&staging_dir);
+    fs::create_dir_all(&ext_staging)?;
+
+    let mut restored_files = 0usize;
+    let extract_res = (|| -> CoreResult<()> {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| {
+                CoreError::new(ErrorCode::StorageError, format!("读取 ZIP 条目失败：{e}"))
+            })?;
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let out_path = staging_dir.join(rel);
+            let ext_out = to_extended_path(&out_path);
+            if entry.is_dir() {
+                fs::create_dir_all(&ext_out)?;
+            } else {
+                if let Some(p) = out_path.parent() {
+                    fs::create_dir_all(to_extended_path(p))?;
+                }
+                let mut dst = fs::File::create(&ext_out)?;
+                std::io::copy(&mut entry, &mut dst)?;
+                restored_files += 1;
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = extract_res {
+        let _ = fs::remove_dir_all(&ext_staging);
+        return Err(e);
+    }
+
+    // 3. 安全切换：原 user-data 改名保底 → staging 改名生效 → 清理保底副本（失败自动回滚）
+    let ext_user_data = to_extended_path(user_data_dir);
+    let ext_rollback = to_extended_path(&rollback_dir);
+    let had_old = ext_user_data.exists();
+    if had_old {
+        if let Err(e) = fs::rename(&ext_user_data, &ext_rollback) {
+            let _ = fs::remove_dir_all(&ext_staging);
+            return Err(CoreError::new(
+                ErrorCode::ProfileBusy,
+                format!("无法替换现有数据目录（可能仍有进程占用）：{e}"),
+            ));
+        }
+    }
+
+    if let Err(e) = fs::rename(&ext_staging, &ext_user_data) {
+        // 切换失败立即回滚原目录
+        if had_old {
+            let _ = fs::rename(&ext_rollback, &ext_user_data);
+        }
+        let _ = fs::remove_dir_all(&ext_staging);
+        return Err(CoreError::new(
+            ErrorCode::StorageError,
+            format!("启用恢复目录失败（已自动回滚原数据）：{e}"),
+        ));
+    }
+
+    if had_old {
+        let _ = fs::remove_dir_all(&ext_rollback);
+    }
+
+    Ok(restored_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use uuid::Uuid;
+
+    #[test]
+    fn test_restore_rejects_non_brave_zip_and_restores_valid_backup() {
+        let base = std::env::temp_dir().join(format!("bn_zip_test_{}", Uuid::new_v4()));
+        let user_data = base.join("user-data");
+        fs::create_dir_all(&user_data).unwrap();
+        fs::write(user_data.join("keep.txt"), b"original").unwrap();
+
+        // 1. 非 Brave 普通 ZIP 必须被拒绝且原数据完好
+        let bad_zip = base.join("not-a-backup.zip");
+        {
+            let f = fs::File::create(&bad_zip).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("photo.txt", SimpleFileOptions::default()).unwrap();
+            z.write_all(b"hello").unwrap();
+            z.finish().unwrap();
+        }
+        let err = restore_user_data_from_zip(&bad_zip, &user_data).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(user_data.join("keep.txt").exists());
+
+        // 2. 合法 Brave 备份 ZIP 应完整恢复
+        let good_zip = base.join("valid-backup.zip");
+        {
+            let f = fs::File::create(&good_zip).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("Local State", SimpleFileOptions::default()).unwrap();
+            z.write_all(b"{}").unwrap();
+            z.start_file("Default/Preferences", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"{\"profile\":{\"name\":\"test\"}}").unwrap();
+            z.finish().unwrap();
+        }
+        let count = restore_user_data_from_zip(&good_zip, &user_data).unwrap();
+        assert_eq!(count, 2);
+        assert!(user_data.join("Local State").exists());
+        assert!(user_data.join("Default").join("Preferences").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

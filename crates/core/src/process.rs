@@ -1,0 +1,706 @@
+//! Windows 进程枚举、PEB 命令行读取、主进程归属核验、窗口定位与优雅关闭。
+
+use crate::error::{CoreError, CoreResult};
+use crate::storage::{normalize_path_for_compare, wide_buf_to_string};
+use browsernest_protocol::ErrorCode;
+use std::ffi::c_void;
+use std::path::Path;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, BOOL, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HLOCAL,
+    HWND, LPARAM, RECT, WPARAM,
+};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, STARTUPINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    PostMessageW, SetForegroundWindow, ShowWindow, GW_OWNER, SW_RESTORE, WM_CLOSE,
+};
+
+/// NTDLL ProcessBasicInformation 结构体（x64 布局）
+#[repr(C)]
+struct ProcessBasicInformation {
+    exit_status: i32,
+    peb_base_address: usize,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+/// Windows UNICODE_STRING（x64 布局）
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: usize,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationProcess(
+        process_handle: HANDLE,
+        process_information_class: u32,
+        process_information: *mut c_void,
+        process_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ProcessIdToSessionId(dwprocessid: u32, psessionid: *mut u32) -> i32;
+}
+
+/// 单个被探测到的 Brave 进程快照
+#[derive(Debug, Clone)]
+pub struct BraveProcessInfo {
+    pub pid: u32,
+    pub creation_filetime: Option<u64>,
+    pub exe_path: Option<String>,
+    pub session_id: u32,
+    pub command_line: Option<String>,
+    pub user_data_dir: Option<String>,
+    pub cdp_port: Option<u16>,
+    pub is_child_type: bool,
+    pub access_denied: bool,
+}
+
+/// 命令行解析提取出的关键字段
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedBraveArgs {
+    pub user_data_dir: Option<String>,
+    pub cdp_port: Option<u16>,
+    pub is_child_type: bool,
+}
+
+/// 根据 PID 查询对应进程的 Windows 会话 ID
+pub fn session_id_for_pid(pid: u32) -> Option<u32> {
+    let mut sid: u32 = 0;
+    let ok = unsafe { ProcessIdToSessionId(pid, &mut sid) };
+    if ok != 0 {
+        Some(sid)
+    } else {
+        None
+    }
+}
+
+/// 获取当前进程所在的 Windows 交互会话 ID
+pub fn current_windows_session_id() -> CoreResult<u32> {
+    let pid = unsafe { GetCurrentProcessId() };
+    session_id_for_pid(pid).ok_or_else(|| {
+        CoreError::new(
+            ErrorCode::InternalError,
+            "无法获取当前 Windows 会话 ID。",
+        )
+    })
+}
+
+/// 获取当前 Windows 用户的 SID 字符串（如 S-1-5-21-...）
+pub fn current_user_sid() -> CoreResult<String> {
+    let mut token = HANDLE::default();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok.is_err() {
+        return Err(CoreError::new(
+            ErrorCode::InternalError,
+            "无法打开当前进程令牌以获取用户 SID。",
+        ));
+    }
+
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return Err(CoreError::new(
+            ErrorCode::InternalError,
+            "读取当前用户令牌长度失败。",
+        ));
+    }
+
+    let mut buf = vec![0u8; needed as usize];
+    let info_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    if info_ok.is_err() {
+        return Err(CoreError::new(
+            ErrorCode::InternalError,
+            "读取当前用户 SID 失败。",
+        ));
+    }
+
+    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+    let mut sid_pwstr = PWSTR::null();
+    let conv = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr) };
+    if conv.is_err() || sid_pwstr.is_null() {
+        return Err(CoreError::new(
+            ErrorCode::InternalError,
+            "转换用户 SID 字符串失败。",
+        ));
+    }
+    let sid_str = unsafe { sid_pwstr.to_string().unwrap_or_default() };
+    unsafe {
+        let _ = LocalFree(HLOCAL(sid_pwstr.0.cast()));
+    }
+    if sid_str.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::InternalError,
+            "解析出的用户 SID 为空。",
+        ));
+    }
+    Ok(sid_str)
+}
+
+/// 将 Win32 `FILETIME` 合并为精确 64 位整数
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+/// 读取进程精确创建时间（Win32 FILETIME）
+fn query_process_creation_time(handle: HANDLE) -> Option<u64> {
+    let mut create = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let ok = unsafe { GetProcessTimes(handle, &mut create, &mut exit, &mut kernel, &mut user) };
+    if ok.is_ok() {
+        Some(filetime_to_u64(create))
+    } else {
+        None
+    }
+}
+
+/// 读取进程真实可执行文件完整路径
+fn query_process_exe_path(handle: HANDLE) -> Option<String> {
+    let mut buf = vec![0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut size)
+    };
+    if ok.is_ok() && size > 0 {
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
+    } else {
+        None
+    }
+}
+
+/// 通过 `NtQueryInformationProcess` + `ReadProcessMemory` 读取同用户 64 位目标进程 PEB 命令行
+fn read_process_command_line(handle: HANDLE) -> Option<String> {
+    if std::mem::size_of::<usize>() != 8 {
+        return None;
+    }
+
+    let mut pbi = std::mem::MaybeUninit::<ProcessBasicInformation>::zeroed();
+    let mut ret_len = 0u32;
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            0, // ProcessBasicInformation
+            pbi.as_mut_ptr().cast(),
+            std::mem::size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let pbi = unsafe { pbi.assume_init() };
+    if pbi.peb_base_address == 0 {
+        return None;
+    }
+
+    // x64 PEB 中 ProcessParameters 字段位于偏移 0x20
+    let mut proc_params_ptr: usize = 0;
+    let mut bytes_read: usize = 0;
+    let ok1 = unsafe {
+        ReadProcessMemory(
+            handle,
+            (pbi.peb_base_address + 0x20) as *const c_void,
+            (&mut proc_params_ptr as *mut usize).cast(),
+            std::mem::size_of::<usize>(),
+            Some(&mut bytes_read),
+        )
+    };
+    if ok1.is_err() || proc_params_ptr == 0 {
+        return None;
+    }
+
+    // x64 RTL_USER_PROCESS_PARAMETERS 中 CommandLine (UNICODE_STRING) 位于偏移 0x70
+    let mut cmd_us = UnicodeString {
+        length: 0,
+        maximum_length: 0,
+        buffer: 0,
+    };
+    let ok2 = unsafe {
+        ReadProcessMemory(
+            handle,
+            (proc_params_ptr + 0x70) as *const c_void,
+            (&mut cmd_us as *mut UnicodeString).cast(),
+            std::mem::size_of::<UnicodeString>(),
+            Some(&mut bytes_read),
+        )
+    };
+    if ok2.is_err() || cmd_us.length == 0 || cmd_us.buffer == 0 {
+        return None;
+    }
+
+    // 防御性限制读取长度（最多 64 KiB）
+    let byte_len = (cmd_us.length as usize).min(65536);
+    let u16_len = byte_len / 2;
+    let mut cmd_buf = vec![0u16; u16_len];
+    let ok3 = unsafe {
+        ReadProcessMemory(
+            handle,
+            cmd_us.buffer as *const c_void,
+            cmd_buf.as_mut_ptr().cast(),
+            u16_len * 2,
+            Some(&mut bytes_read),
+        )
+    };
+    if ok3.is_err() {
+        return None;
+    }
+    Some(wide_buf_to_string(&cmd_buf))
+}
+
+/// 按 Windows 命令行引号规则切分参数并提取 `--user-data-dir`、`--remote-debugging-port` 与 `--type=`
+pub fn parse_brave_command_line(cmdline: &str) -> ParsedBraveArgs {
+    let args = split_windows_command_line(cmdline);
+    let mut parsed = ParsedBraveArgs::default();
+
+    let mut i = 1usize; // 跳过 argv[0]（可执行文件名）
+    while i < args.len() {
+        let arg = &args[i];
+        let lower = arg.to_ascii_lowercase();
+
+        if lower.starts_with("--type=") {
+            parsed.is_child_type = true;
+        } else if let Some(val) = strip_prefix_ignore_ascii_case(arg, "--user-data-dir=") {
+            parsed.user_data_dir = Some(val.to_string());
+        } else if lower == "--user-data-dir" {
+            if let Some(next) = args.get(i + 1) {
+                parsed.user_data_dir = Some(next.clone());
+                i += 1;
+            }
+        } else if let Some(val) = strip_prefix_ignore_ascii_case(arg, "--remote-debugging-port=") {
+            if let Ok(port) = val.parse::<u16>() {
+                parsed.cdp_port = Some(port);
+            }
+        } else if lower == "--remote-debugging-port" {
+            if let Some(next) = args.get(i + 1) {
+                if let Ok(port) = next.parse::<u16>() {
+                    parsed.cdp_port = Some(port);
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+
+    parsed
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// 符合 Windows 规则的命令行分词器（支持空格、中文路径、双引号与转义引号）
+pub fn split_windows_command_line(cmdline: &str) -> Vec<String> {
+    let mut result = Vec::new();
+    let chars: Vec<char> = cmdline.chars().collect();
+    let mut i = 0usize;
+    let n = chars.len();
+
+    while i < n {
+        while i < n && (chars[i] == ' ' || chars[i] == '\t') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while i < n {
+            let c = chars[i];
+            if c == '\\' {
+                let mut slashes = 0usize;
+                while i < n && chars[i] == '\\' {
+                    slashes += 1;
+                    i += 1;
+                }
+                if i < n && chars[i] == '"' {
+                    for _ in 0..(slashes / 2) {
+                        arg.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        arg.push('"');
+                        i += 1;
+                    } else {
+                        in_quotes = !in_quotes;
+                        i += 1;
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        arg.push('\\');
+                    }
+                }
+            } else if c == '"' {
+                if in_quotes && i + 1 < n && chars[i + 1] == '"' {
+                    arg.push('"');
+                    i += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+            } else if !in_quotes && (c == ' ' || c == '\t') {
+                break;
+            } else {
+                arg.push(c);
+                i += 1;
+            }
+        }
+        result.push(arg);
+    }
+
+    result
+}
+
+/// 枚举当前 Windows 会话内所有 `brave.exe` 进程并读取其详细信息
+pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProcessInfo>> {
+    let my_session = current_windows_session_id()?;
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.map_err(|e| {
+        CoreError::new(
+            ErrorCode::InternalError,
+            format!("创建系统进程快照失败：{e}"),
+        )
+    })?;
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut list = Vec::new();
+    let mut has_next = unsafe { Process32FirstW(snap, &mut entry).is_ok() };
+    while has_next {
+        let exe_name = wide_buf_to_string(&entry.szExeFile);
+        if exe_name.eq_ignore_ascii_case("brave.exe") {
+            let pid = entry.th32ProcessID;
+            let mut proc_sid = 0u32;
+            let sid_ok = unsafe { ProcessIdToSessionId(pid, &mut proc_sid) } != 0;
+            if sid_ok && proc_sid == my_session {
+                list.push(inspect_brave_process(pid, proc_sid));
+            }
+        }
+        has_next = unsafe { Process32NextW(snap, &mut entry).is_ok() };
+    }
+
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    Ok(list)
+}
+
+/// 检查单个 PID 的 Brave 进程信息
+pub fn inspect_brave_process(pid: u32, session_id: u32) -> BraveProcessInfo {
+    match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) } {
+        Ok(handle) => {
+            let creation_filetime = query_process_creation_time(handle);
+            let exe_path = query_process_exe_path(handle);
+            let command_line = read_process_command_line(handle);
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            let parsed = command_line
+                .as_deref()
+                .map(parse_brave_command_line)
+                .unwrap_or_default();
+
+            BraveProcessInfo {
+                pid,
+                creation_filetime,
+                exe_path,
+                session_id,
+                command_line,
+                user_data_dir: parsed.user_data_dir,
+                cdp_port: parsed.cdp_port,
+                is_child_type: parsed.is_child_type,
+                access_denied: false,
+            }
+        }
+        Err(_) => {
+            let last_err = unsafe { GetLastError() };
+            let access_denied = last_err == ERROR_ACCESS_DENIED;
+            let (creation_filetime, exe_path) =
+                if let Ok(limited) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+                    let ct = query_process_creation_time(limited);
+                    let ep = query_process_exe_path(limited);
+                    unsafe {
+                        let _ = CloseHandle(limited);
+                    }
+                    (ct, ep)
+                } else {
+                    (None, None)
+                };
+
+            BraveProcessInfo {
+                pid,
+                creation_filetime,
+                exe_path,
+                session_id,
+                command_line: None,
+                user_data_dir: None,
+                cdp_port: None,
+                is_child_type: false,
+                access_denied,
+            }
+        }
+    }
+}
+
+/// 查找归属指定 `user_data_dir` 的 Brave 主进程（排除含 `--type=` 的子进程）。
+///
+/// 返回 `(匹配到的主进程列表, 是否存在无法读取命令行的未知权限 Brave 进程)`。
+pub fn find_main_processes_for_profile(
+    all_brave: &[BraveProcessInfo],
+    expected_user_data_dir: &Path,
+) -> (Vec<BraveProcessInfo>, bool) {
+    let target_norm = normalize_path_for_compare(expected_user_data_dir);
+    let mut matched = Vec::new();
+    let mut any_access_denied = false;
+
+    for proc in all_brave {
+        if proc.access_denied {
+            any_access_denied = true;
+            continue;
+        }
+        if proc.is_child_type {
+            continue;
+        }
+        if let Some(ref ud) = proc.user_data_dir {
+            if normalize_path_for_compare(Path::new(ud)) == target_norm {
+                matched.push(proc.clone());
+            }
+        }
+    }
+
+    (matched, any_access_denied)
+}
+
+/// 判断窗口是否为真实可见的顶层主窗口（过滤无尺寸 0×0 辅助消息窗口）
+unsafe fn is_real_top_level_window(hwnd: HWND) -> bool {
+    if !IsWindowVisible(hwnd).as_bool() {
+        return false;
+    }
+    let owner = GetWindow(hwnd, GW_OWNER).unwrap_or(HWND(std::ptr::null_mut()));
+    if !owner.0.is_null() {
+        return false;
+    }
+    if IsIconic(hwnd).as_bool() {
+        return true;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return false;
+    }
+    (rect.right - rect.left) > 0 && (rect.bottom - rect.top) > 0
+}
+
+/// 枚举指定 PID 拥有的所有真实可见顶层窗口
+pub fn find_visible_top_level_windows(target_pid: u32) -> Vec<HWND> {
+    struct EnumCtx {
+        target_pid: u32,
+        windows: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.target_pid && is_real_top_level_window(hwnd) {
+            ctx.windows.push(hwnd);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = EnumCtx {
+        target_pid,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM((&mut ctx as *mut EnumCtx) as isize));
+    }
+    ctx.windows
+}
+
+/// 尝试将指定窗口恢复并激活到前台，返回 Win32 真实前置结果（不伪造成功）
+pub fn activate_window(hwnd: HWND) -> bool {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+/// 向指定 PID 的所有真实顶层窗口发送标准 `WM_CLOSE` 实现优雅关闭（不强杀）
+pub fn send_graceful_close_to_pid(target_pid: u32) -> usize {
+    struct CloseCtx {
+        target_pid: u32,
+        sent: usize,
+    }
+
+    unsafe extern "system" fn enum_close_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut CloseCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.target_pid
+            && is_real_top_level_window(hwnd)
+            && PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+        {
+            ctx.sent += 1;
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = CloseCtx {
+        target_pid,
+        sent: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_close_proc),
+            LPARAM((&mut ctx as *mut CloseCtx) as isize),
+        );
+    }
+    ctx.sent
+}
+
+/// 按 Windows `CommandLineToArgvW` 规则安全转义单个命令行参数
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// 以 `bInheritHandles = FALSE` + `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 启动独立后台进程。
+///
+/// 彻底避免子进程继承调用方（如 PowerShell / Python / AI Agent）的 stdout 匿名管道句柄，
+/// 防止捕获 `browsernest-cli` 输出时挂起，同时杜绝 Brave 输出污染 CLI 控制台。
+pub fn spawn_detached_no_inherit(exe_path: &Path, args: &[String]) -> CoreResult<u32> {
+    let exe_str = exe_path.to_string_lossy();
+    let mut cmd_parts = Vec::with_capacity(args.len() + 1);
+    cmd_parts.push(quote_windows_arg(&exe_str));
+    for a in args {
+        cmd_parts.push(quote_windows_arg(a));
+    }
+    let cmdline = cmd_parts.join(" ");
+
+    let app_w = crate::storage::to_wide_null(&exe_str);
+    let mut cmd_w = crate::storage::to_wide_null(&cmdline);
+
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+
+    let res = unsafe {
+        CreateProcessW(
+            PCWSTR(app_w.as_ptr()),
+            PWSTR(cmd_w.as_mut_ptr()),
+            None,
+            None,
+            false, // 关键：绝不继承任何父进程句柄（包括 stdout 捕获管道）
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            None,
+            None,
+            &si,
+            &mut pi,
+        )
+    };
+    if let Err(e) = res {
+        return Err(CoreError::new(
+            ErrorCode::LaunchFailed,
+            format!("启动独立进程 {} 失败：{e}", exe_path.display()),
+        ));
+    }
+
+    let pid = pi.dwProcessId;
+    unsafe {
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_brave_cmdline_main_and_child() {
+        let main_cmd = r#""C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe" --user-data-dir="D:\BrowserNest Data\profiles\123\user-data" --remote-debugging-port=9222 --new-window"#;
+        let parsed = parse_brave_command_line(main_cmd);
+        assert!(!parsed.is_child_type);
+        assert_eq!(
+            parsed.user_data_dir.as_deref(),
+            Some(r"D:\BrowserNest Data\profiles\123\user-data")
+        );
+        assert_eq!(parsed.cdp_port, Some(9222));
+
+        let child_cmd = r#""C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe" --type=renderer --user-data-dir="D:\BrowserNest Data\profiles\123\user-data""#;
+        let parsed_child = parse_brave_command_line(child_cmd);
+        assert!(parsed_child.is_child_type);
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "browsernest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# 默认开启 custom-protocol 使 release 构建内嵌 dist 前端静态资源；tauri dev 会自动传 --no-default-features 走 Vite
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+browsernest-core = { path = "../crates/core" }
+browsernest-protocol = { path = "../crates/protocol" }
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+tracing.workspace = true
+uuid.workspace = true
+windows.workspace = true

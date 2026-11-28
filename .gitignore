@@ -1,0 +1,11 @@
+node_modules/
+dist/
+target/
+release-bundle/
+data/
+*.log
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+.DS_Store
+Thumbs.db

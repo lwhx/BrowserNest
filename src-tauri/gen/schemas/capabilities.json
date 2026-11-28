@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"BrowserNest 最小权限集合，仅允许主窗口调用内置 Tauri 命令","local":true,"windows":["main"],"permissions":["core:default"]}}

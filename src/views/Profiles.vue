@@ -1,0 +1,1024 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import {
+  NAlert,
+  NButton,
+  NCard,
+  NDropdown,
+  NDynamicTags,
+  NEmpty,
+  NForm,
+  NFormItem,
+  NInput,
+  NModal,
+  NSpace,
+  NSwitch,
+  NTag,
+  useMessage,
+  type DropdownOption,
+} from "naive-ui";
+import {
+  api,
+  formatBytes,
+  parseError,
+  type ProfileDetail,
+  type ProfileStatus,
+} from "../api/client";
+
+const message = useMessage();
+
+const loading = ref(false);
+const busyId = ref<string | null>(null);
+const profiles = ref<ProfileDetail[]>([]);
+const searchQuery = ref("");
+
+// 新建 / 编辑环境表单弹窗
+const showFormModal = ref(false);
+const editingId = ref<string | null>(null);
+const formName = ref("");
+const formAccounts = ref<string[]>([]);
+const formNotes = ref("");
+const formThemeColor = ref("#E11D48");
+const formLocked = ref(false);
+const submitting = ref(false);
+
+// 删除确认弹窗
+const showDeleteModal = ref(false);
+const deleteTarget = ref<ProfileDetail | null>(null);
+
+// 冷备份恢复二次确认弹窗
+const showRestoreBackupModal = ref(false);
+const restoreBackupTarget = ref<ProfileDetail | null>(null);
+
+// 单开切号确认弹窗
+const showSwitchModal = ref(false);
+const switchTarget = ref<ProfileDetail | null>(null);
+const blockingProfile = ref<{ id: string; name: string } | null>(null);
+const switching = ref(false);
+
+const quickTags = [
+  { label: "小红书", color: "#E11D48" },
+  { label: "视频号", color: "#059669" },
+  { label: "抖音", color: "#1E293B" },
+  { label: "快手", color: "#EA580C" },
+];
+
+const colorSwatches = ["#E11D48", "#059669", "#2563EB", "#EA580C", "#7C3AED", "#0891B2", "#334155"];
+
+const activeRunningProfile = computed(
+  () => profiles.value.find((p) => p.status === "running" || p.status === "background") || null
+);
+
+const filteredProfiles = computed(() => {
+  const q = searchQuery.value.trim().toLowerCase();
+  if (!q) return profiles.value;
+  return profiles.value.filter(
+    (p) =>
+      p.name.toLowerCase().includes(q) ||
+      p.id.toLowerCase().includes(q) ||
+      (p.notes || "").toLowerCase().includes(q) ||
+      (p.accounts || []).some((a) => a.toLowerCase().includes(q))
+  );
+});
+
+let pollTimer: number | null = null;
+let pollInFlight = false;
+
+async function fetchProfiles(silent = false) {
+  if (silent && (document.hidden || pollInFlight || busyId.value !== null)) {
+    return;
+  }
+  pollInFlight = true;
+  if (!silent) loading.value = true;
+  try {
+    // 4 秒静默轮询走 60 秒磁盘体积缓存；手动点「刷新状态」强制重算磁盘体积
+    profiles.value = await api.listProfiles(!silent);
+  } catch (err) {
+    if (!silent) {
+      message.error(parseError(err).message);
+    }
+  } finally {
+    pollInFlight = false;
+    if (!silent) loading.value = false;
+  }
+}
+
+function handleVisibilityChange() {
+  if (!document.hidden) {
+    fetchProfiles(true);
+  }
+}
+
+function statusMeta(status: ProfileStatus): {
+  text: string;
+  type: "success" | "warning" | "error" | "info" | "default";
+} {
+  switch (status) {
+    case "running":
+      return { text: "运行中", type: "success" };
+    case "starting":
+      return { text: "启动中", type: "info" };
+    case "background":
+      return { text: "后台残留", type: "warning" };
+    case "error":
+      return { text: "故障", type: "error" };
+    case "unknown":
+      return { text: "状态未知", type: "warning" };
+    default:
+      return { text: "已停止", type: "default" };
+  }
+}
+
+/** 按平台关键词为绑定账号标签自动赋予识别色 */
+function platformTagColor(label: string): { color: string; textColor: string; borderColor: string } {
+  const s = label.toLowerCase();
+  if (s.includes("小红书") || s.includes("xhs")) {
+    return { color: "#FFF1F2", textColor: "#BE123C", borderColor: "#FECDD3" };
+  }
+  if (s.includes("视频号") || s.includes("微信") || s.includes("sph")) {
+    return { color: "#ECFDF5", textColor: "#047857", borderColor: "#A7F3D0" };
+  }
+  if (s.includes("抖音") || s.includes("douyin") || s.includes("dy")) {
+    return { color: "#F1F5F9", textColor: "#0F172A", borderColor: "#CBD5E1" };
+  }
+  if (s.includes("快手") || s.includes("kuaishou") || s.includes("ks")) {
+    return { color: "#FFF7ED", textColor: "#C2410C", borderColor: "#FED7AA" };
+  }
+  if (s.includes("b站") || s.includes("bilibili")) {
+    return { color: "#FDF2F8", textColor: "#BE185D", borderColor: "#FBCFE8" };
+  }
+  return { color: "#EFF6FF", textColor: "#1D4ED8", borderColor: "#BFDBFE" };
+}
+
+/** 动态构造每个卡片的「··· 更多」下拉菜单 */
+function buildMoreOptions(p: ProfileDetail): DropdownOption[] {
+  const isStopped = p.status === "stopped";
+  return [
+    { label: p.pinned ? "取消置顶" : "置顶此环境", key: "pin" },
+    { type: "divider", key: "d1" },
+    { label: "桌面快捷方式（人工直接打开）", key: "shortcut_normal" },
+    { label: "桌面快捷方式（带受控 CDP）", key: "shortcut_cdp" },
+    { label: "打开专属下载目录", key: "downloads" },
+    { type: "divider", key: "d2" },
+    {
+      label: "清理垃圾缓存（不掉登录态）",
+      key: "clear_cache",
+      disabled: !isStopped,
+    },
+    {
+      label: "冷备份到非 C 盘（ZIP）",
+      key: "backup",
+      disabled: !isStopped,
+    },
+    {
+      label: "从冷备份 ZIP 恢复登录态",
+      key: "restore_backup",
+      disabled: !isStopped,
+    },
+    { type: "divider", key: "d3" },
+    { label: p.locked ? "解除防误删锁定" : "开启防误删锁定", key: "lock" },
+    {
+      label: "删除（移入本地回收站）",
+      key: "delete",
+      disabled: p.locked || !isStopped,
+    },
+  ];
+}
+
+function shortUuid(id: string): string {
+  return `${id.slice(0, 8)}...${id.slice(-4)}`;
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success(`已复制${label}`);
+  } catch {
+    message.warning("复制失败，请手动选中复制");
+  }
+}
+
+function openCreateDialog() {
+  editingId.value = null;
+  formName.value = "";
+  formAccounts.value = [];
+  formNotes.value = "";
+  formThemeColor.value = "#E11D48";
+  formLocked.value = false;
+  showFormModal.value = true;
+}
+
+function openEditDialog(p: ProfileDetail) {
+  editingId.value = p.id;
+  formName.value = p.name;
+  formAccounts.value = [...(p.accounts || [])];
+  formNotes.value = p.notes || "";
+  formThemeColor.value = p.theme_color || "#E11D48";
+  formLocked.value = p.locked;
+  showFormModal.value = true;
+}
+
+function applyMatrixTemplate() {
+  const idx = String(profiles.value.length + 1).padStart(2, "0");
+  if (!formName.value.trim()) {
+    formName.value = `矩阵-${idx}`;
+  }
+  const presets = [`小红书-${idx}`, `抖音-${idx}`, `视频号-${idx}`, `快手-${idx}`];
+  for (const tag of presets) {
+    if (!formAccounts.value.includes(tag)) {
+      formAccounts.value.push(tag);
+    }
+  }
+}
+
+function applyQuickTag(tag: { label: string; color: string }) {
+  formThemeColor.value = tag.color;
+  if (!formName.value.trim()) {
+    formName.value = `${tag.label}-01`;
+  }
+}
+
+async function handleSubmitForm() {
+  if (!formName.value.trim()) {
+    message.warning("请输入环境名称");
+    return;
+  }
+  submitting.value = true;
+  try {
+    if (editingId.value) {
+      await api.updateProfile({
+        id: editingId.value,
+        name: formName.value,
+        accounts: formAccounts.value,
+        notes: formNotes.value || null,
+        themeColor: formThemeColor.value || null,
+        locked: formLocked.value,
+      });
+      message.success("环境配置已更新");
+    } else {
+      await api.createProfile({
+        name: formName.value,
+        accounts: formAccounts.value,
+        notes: formNotes.value || null,
+        themeColor: formThemeColor.value || null,
+        locked: formLocked.value,
+      });
+      message.success("已创建独立非 C 盘 Brave 环境");
+    }
+    showFormModal.value = false;
+    await fetchProfiles(true);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    submitting.value = false;
+  }
+}
+
+async function handleOpen(p: ProfileDetail) {
+  busyId.value = p.id;
+  try {
+    const res = await api.openProfile(p.id, false);
+    if (res.action === "reused") {
+      message.success(`已前置「${res.name}」（CDP: ${res.cdp_url}）`);
+    } else {
+      message.success(`已精准打开「${res.name}」，受控 CDP 就绪：${res.cdp_url}`);
+    }
+    await fetchProfiles(true);
+  } catch (err) {
+    const parsed = parseError(err);
+    if (parsed.code === "ANOTHER_PROFILE_RUNNING" && parsed.details) {
+      const runningId = String(parsed.details.running_id || "");
+      const runningName = String(parsed.details.running_name || "另一环境");
+      if (runningId) {
+        switchTarget.value = p;
+        blockingProfile.value = { id: runningId, name: runningName };
+        showSwitchModal.value = true;
+        return;
+      }
+    }
+    message.error(parsed.message);
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleConfirmSwitch() {
+  if (!switchTarget.value) return;
+  switching.value = true;
+  try {
+    const res = await api.openProfile(switchTarget.value.id, true);
+    message.success(`已优雅切换至「${res.name}」（CDP: ${res.cdp_url}）`);
+    showSwitchModal.value = false;
+    await fetchProfiles(true);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    switching.value = false;
+  }
+}
+
+async function handleClose(p: ProfileDetail) {
+  busyId.value = p.id;
+  try {
+    const res = await api.closeProfile(p.id);
+    message.success(res.already_stopped ? `「${p.name}」已处于停止状态` : `已优雅关闭「${p.name}」`);
+    await fetchProfiles(true);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleMoreAction(p: ProfileDetail, key: string) {
+  if (key === "pin") {
+    try {
+      await api.setProfilePinned(p.id, !p.pinned);
+      message.success(!p.pinned ? `已置顶「${p.name}」` : `已取消置顶「${p.name}」`);
+      await fetchProfiles(true);
+    } catch (err) {
+      message.error(parseError(err).message);
+    }
+    return;
+  }
+
+  if (key === "shortcut_normal" || key === "shortcut_cdp") {
+    try {
+      const lnk = await api.createDesktopShortcut(p.id, key === "shortcut_cdp");
+      message.success(`已在桌面生成快捷方式：${lnk}`);
+    } catch (err) {
+      message.error(parseError(err).message);
+    }
+    return;
+  }
+
+  if (key === "downloads") {
+    try {
+      await api.openAllowedFolder(p.downloads_dir);
+    } catch (err) {
+      message.error(parseError(err).message);
+    }
+    return;
+  }
+
+  if (key === "clear_cache") {
+    busyId.value = p.id;
+    try {
+      const res = await api.clearProfileCache(p.id);
+      message.success(
+        `已清理 ${res.removed_dirs} 个缓存目录，释放 ${formatBytes(res.freed_bytes)}（登录态未受影响）`
+      );
+      await fetchProfiles(true);
+    } catch (err) {
+      message.error(parseError(err).message);
+    } finally {
+      busyId.value = null;
+    }
+    return;
+  }
+
+  if (key === "backup") {
+    busyId.value = p.id;
+    try {
+      const res = await api.backupProfile(p.id);
+      message.success(
+        `冷备份完成（${res.file_count} 个文件，${formatBytes(res.size_bytes)}）：${res.backup_path}`
+      );
+    } catch (err) {
+      message.error(parseError(err).message);
+    } finally {
+      busyId.value = null;
+    }
+    return;
+  }
+
+  if (key === "restore_backup") {
+    restoreBackupTarget.value = p;
+    showRestoreBackupModal.value = true;
+    return;
+  }
+
+  if (key === "lock") {
+    try {
+      await api.updateProfile({
+        id: p.id,
+        name: p.name,
+        accounts: p.accounts || [],
+        notes: p.notes,
+        themeColor: p.theme_color,
+        locked: !p.locked,
+      });
+      message.success(!p.locked ? "已开启防误删保护锁" : "已解除保护锁");
+      await fetchProfiles(true);
+    } catch (err) {
+      message.error(parseError(err).message);
+    }
+    return;
+  }
+
+  if (key === "delete") {
+    deleteTarget.value = p;
+    showDeleteModal.value = true;
+  }
+}
+
+async function handleConfirmRestoreBackup() {
+  if (!restoreBackupTarget.value) return;
+  const target = restoreBackupTarget.value;
+  showRestoreBackupModal.value = false;
+  busyId.value = target.id;
+  try {
+    const res = await api.pickAndRestoreBackup(target.id);
+    if (res) {
+      message.success(`已安全恢复 ${res.restored_files} 个备份文件至「${res.name}」`);
+      await fetchProfiles(false);
+    }
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleConfirmDelete() {
+  if (!deleteTarget.value) return;
+  busyId.value = deleteTarget.value.id;
+  try {
+    await api.deleteProfile(deleteTarget.value.id, true);
+    message.success("已移入本地回收站，可在「设置与 AI 接入」中随时恢复或彻底清理");
+    showDeleteModal.value = false;
+    await fetchProfiles(true);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    busyId.value = null;
+  }
+}
+
+async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") {
+  busyId.value = p.id;
+  try {
+    await api.resolveErrorProfile(p.id, action, true);
+    message.success(action === "retry" ? "故障环境已修复为可用状态" : "故障环境已移入回收站");
+    await fetchProfiles(true);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    busyId.value = null;
+  }
+}
+
+onMounted(() => {
+  fetchProfiles();
+  pollTimer = window.setInterval(() => fetchProfiles(true), 4000);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+});
+
+onUnmounted(() => {
+  if (pollTimer !== null) clearInterval(pollTimer);
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
+});
+</script>
+
+<template>
+  <div class="profiles-page">
+    <!-- 顶部活跃单开与 CDP 状态横幅 -->
+    <n-alert
+      v-if="activeRunningProfile"
+      type="success"
+      :bordered="false"
+      class="active-banner"
+    >
+      <template #header>
+        <div class="banner-header">
+          <span>
+            当前活跃浏览器：<strong>{{ activeRunningProfile.name }}</strong>
+            <n-tag size="small" type="success" round style="margin-left: 8px">
+              {{ activeRunningProfile.cdp_url || "受控本地 CDP" }}
+            </n-tag>
+          </span>
+          <n-space size="small">
+            <n-button
+              v-if="activeRunningProfile.cdp_url"
+              size="tiny"
+              secondary
+              @click="copyText(activeRunningProfile.cdp_url!, 'CDP 地址')"
+            >
+              复制 CDP 地址
+            </n-button>
+            <n-button
+              size="tiny"
+              type="warning"
+              secondary
+              :loading="busyId === activeRunningProfile.id"
+              @click="handleClose(activeRunningProfile)"
+            >
+              优雅关闭
+            </n-button>
+          </n-space>
+        </div>
+      </template>
+      本地 AI / 自定义 Skill 可直接连接上述回环 CDP 地址控制当前 Brave 浏览器；切号可使用 <code>--switch</code> 自动切换。
+    </n-alert>
+
+    <!-- 工具栏 -->
+    <div class="toolbar">
+      <n-input
+        v-model:value="searchQuery"
+        placeholder="按环境名、绑定账号（如抖音-01）、备注或 UUID 搜索..."
+        clearable
+        style="max-width: 390px"
+      />
+      <n-space>
+        <n-button secondary :loading="loading" @click="fetchProfiles(false)">
+          刷新状态
+        </n-button>
+        <n-button type="primary" @click="openCreateDialog">
+          + 新建 Brave 账号环境
+        </n-button>
+      </n-space>
+    </div>
+
+    <!-- 环境卡片列表 -->
+    <div v-if="filteredProfiles.length === 0" class="empty-wrap">
+      <n-empty description="还没有创建账号环境，点击右上角新建第一个独立 Brave 账号" />
+    </div>
+
+    <div v-else class="card-grid">
+      <n-card
+        v-for="p in filteredProfiles"
+        :key="p.id"
+        size="small"
+        class="profile-card"
+        :class="{ 'is-running': p.status === 'running', 'is-pinned': p.pinned }"
+      >
+        <div class="card-top">
+          <div class="title-group">
+            <span
+              class="color-dot"
+              :style="{ backgroundColor: p.theme_color || '#64748B' }"
+            />
+            <span class="profile-name">{{ p.name }}</span>
+            <n-tag v-if="p.pinned" size="tiny" type="warning" :bordered="false">
+              置顶
+            </n-tag>
+            <n-tag v-if="p.locked" size="tiny" type="info" :bordered="false">
+              已锁定
+            </n-tag>
+          </div>
+          <div class="top-right">
+            <span class="size-badge" title="当前环境磁盘占用">
+              {{ formatBytes(p.size_bytes) }}
+            </span>
+            <n-tag :type="statusMeta(p.status).type" size="small" round>
+              {{ statusMeta(p.status).text }}
+            </n-tag>
+          </div>
+        </div>
+
+        <div class="meta-rows">
+          <div class="meta-item">
+            <span class="meta-label">UUID</span>
+            <code class="uuid-text">{{ shortUuid(p.id) }}</code>
+            <n-button text size="tiny" type="primary" @click="copyText(p.id, '完整 UUID')">
+              复制完整 UUID
+            </n-button>
+          </div>
+          <div v-if="p.accounts && p.accounts.length > 0" class="meta-item notes-item">
+            <span class="meta-label">绑定账号</span>
+            <n-space size="small" style="flex-wrap: wrap">
+              <n-tag
+                v-for="acc in p.accounts"
+                :key="acc"
+                size="small"
+                :color="platformTagColor(acc)"
+                style="cursor: pointer; font-weight: 500"
+                @click="copyText(acc, '账号标签')"
+              >
+                {{ acc }}
+              </n-tag>
+            </n-space>
+          </div>
+          <div v-if="p.notes" class="meta-item notes-item">
+            <span class="meta-label">备注</span>
+            <span class="notes-text" :title="p.notes">{{ p.notes }}</span>
+          </div>
+          <div v-if="p.cdp_url" class="meta-item">
+            <span class="meta-label">本地 CDP</span>
+            <code class="cdp-text">{{ p.cdp_url }}</code>
+          </div>
+          <div v-if="p.last_error" class="error-hint">
+            故障原因：{{ p.last_error }}
+          </div>
+        </div>
+
+        <!-- 精简单行操作区（消除两行折行） -->
+        <div v-if="p.lifecycle !== 'error'" class="card-actions">
+          <n-space size="small">
+            <n-button
+              type="primary"
+              size="small"
+              :loading="busyId === p.id"
+              @click="handleOpen(p)"
+            >
+              {{ p.status === "running" ? "前置窗口" : "打开环境" }}
+            </n-button>
+            <n-button
+              v-if="p.status === 'running' || p.status === 'background'"
+              size="small"
+              type="warning"
+              secondary
+              :loading="busyId === p.id"
+              @click="handleClose(p)"
+            >
+              优雅关闭
+            </n-button>
+            <n-button size="small" secondary @click="openEditDialog(p)">
+              编辑
+            </n-button>
+          </n-space>
+
+          <n-dropdown
+            trigger="click"
+            placement="bottom-end"
+            :options="buildMoreOptions(p)"
+            @select="(k: string) => handleMoreAction(p, k)"
+          >
+            <n-button size="small" secondary :loading="busyId === p.id">
+              ··· 更多
+            </n-button>
+          </n-dropdown>
+        </div>
+
+        <!-- 故障环境处置区 -->
+        <div v-else class="card-actions">
+          <n-space size="small">
+            <n-button
+              size="small"
+              type="warning"
+              :loading="busyId === p.id"
+              @click="handleResolveError(p, 'retry')"
+            >
+              重试修复
+            </n-button>
+            <n-button
+              size="small"
+              type="error"
+              secondary
+              :loading="busyId === p.id"
+              @click="handleResolveError(p, 'remove')"
+            >
+              移入回收并清除记录
+            </n-button>
+          </n-space>
+        </div>
+      </n-card>
+    </div>
+
+    <!-- 新建 / 编辑环境弹窗 -->
+    <n-modal
+      v-model:show="showFormModal"
+      preset="card"
+      :title="editingId ? '编辑环境配置' : '新建独立 Brave 环境'"
+      style="width: 520px"
+    >
+      <div class="preset-bar">
+        <span class="preset-title">快捷填充：</span>
+        <n-space size="small">
+          <n-button size="tiny" type="primary" secondary @click="applyMatrixTemplate">
+            一键生成 4 平台矩阵标签（小红书/抖音/视频号/快手）
+          </n-button>
+          <n-button
+            v-for="tag in quickTags"
+            :key="tag.label"
+            size="tiny"
+            secondary
+            @click="applyQuickTag(tag)"
+          >
+            {{ tag.label }}
+          </n-button>
+        </n-space>
+      </div>
+
+      <n-form label-placement="top" style="margin-top: 12px">
+        <n-form-item label="浏览器环境名称（如 矩阵-01）" required>
+          <n-input
+            v-model:value="formName"
+            placeholder="例如：矩阵-01、主号浏览器"
+            maxlength="80"
+          />
+        </n-form-item>
+
+        <n-form-item label="该浏览器内绑定的平台账号标签（全局唯一，AI 可直接用 --name 打开）">
+          <n-dynamic-tags v-model:value="formAccounts" :max="50" />
+        </n-form-item>
+
+        <n-form-item label="账号备注（可选，记录绑定手机号尾号或定位）">
+          <n-input
+            v-model:value="formNotes"
+            type="textarea"
+            :autosize="{ minRows: 2, maxRows: 4 }"
+            placeholder="例如：绑定手机尾号 8821，主打 AI 工具分享"
+            maxlength="300"
+          />
+        </n-form-item>
+
+        <n-form-item label="Brave 窗口主题区分色">
+          <div class="swatch-row">
+            <button
+              v-for="c in colorSwatches"
+              :key="c"
+              type="button"
+              class="swatch-btn"
+              :class="{ active: formThemeColor === c }"
+              :style="{ backgroundColor: c }"
+              @click="formThemeColor = c"
+            />
+          </div>
+        </n-form-item>
+
+        <n-form-item label="防误删保护锁">
+          <n-switch v-model:value="formLocked" />
+          <span class="switch-tip">开启后禁止误删该账号目录</span>
+        </n-form-item>
+      </n-form>
+
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showFormModal = false">取消</n-button>
+          <n-button type="primary" :loading="submitting" @click="handleSubmitForm">
+            {{ editingId ? "保存修改" : "确认创建" }}
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 冷备份恢复二次确认弹窗 -->
+    <n-modal
+      v-model:show="showRestoreBackupModal"
+      preset="card"
+      title="确认从冷备份恢复登录态"
+      style="width: 460px"
+    >
+      <p style="margin: 0 0 10px">
+        即将为环境 <strong>{{ restoreBackupTarget?.name }}</strong> 选择冷备份 ZIP 文件并覆盖其当前 <code>user-data</code> 数据。
+      </p>
+      <n-alert type="warning" :bordered="false">
+        程序会自动校验 ZIP 是否为有效的 Brave 备份包，替换失败时自动回滚原数据；为稳妥起见，建议恢复前先对当前状态执行一次冷备份。
+      </n-alert>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showRestoreBackupModal = false">取消</n-button>
+          <n-button type="primary" @click="handleConfirmRestoreBackup">
+            选择备份 ZIP 并恢复
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 删除二次确认弹窗 -->
+    <n-modal
+      v-model:show="showDeleteModal"
+      preset="card"
+      title="确认删除环境"
+      style="width: 460px"
+    >
+      <p style="margin: 0 0 8px">
+        即将删除环境 <strong>{{ deleteTarget?.name }}</strong>
+      </p>
+      <p style="margin: 0 0 12px; color: #64748b; font-size: 13px">
+        UUID：<code>{{ deleteTarget?.id }}</code>
+      </p>
+      <n-alert type="warning" :bordered="false">
+        目录会安全移入本地回收站，随时可在「设置与 AI 接入 → 回收站管理」中一键恢复或彻底清理。
+      </n-alert>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showDeleteModal = false">取消</n-button>
+          <n-button
+            type="error"
+            :loading="busyId === deleteTarget?.id"
+            @click="handleConfirmDelete"
+          >
+            确认移入回收站
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <!-- 单开切号引导弹窗 -->
+    <n-modal
+      v-model:show="showSwitchModal"
+      preset="card"
+      title="单开模式切号确认"
+      style="width: 460px"
+    >
+      <p style="margin: 0 0 10px">
+        当前正在运行 <strong>{{ blockingProfile?.name }}</strong>。为防止串号与本地 CDP 端口冲突，同一时间只允许运行一个受管账号。
+      </p>
+      <p style="margin: 0; color: #475569; font-size: 13px">
+        点击下方按钮将先向「{{ blockingProfile?.name }}」发送优雅关闭信号（WM_CLOSE），退出后自动打开「{{ switchTarget?.name }}」。
+      </p>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="showSwitchModal = false">取消</n-button>
+          <n-button type="primary" :loading="switching" @click="handleConfirmSwitch">
+            优雅关闭旧账号并切换
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
+  </div>
+</template>
+
+<style scoped>
+.profiles-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.active-banner {
+  border-radius: 10px;
+}
+
+.banner-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.empty-wrap {
+  padding: 56px 0;
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(430px, 1fr));
+  gap: 14px;
+}
+
+.profile-card {
+  border-radius: 10px;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.profile-card.is-pinned {
+  border-color: #f59e0b;
+}
+
+.profile-card.is-running {
+  border-color: #10b981;
+  box-shadow: 0 2px 12px rgba(16, 185, 129, 0.14);
+}
+
+.card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.top-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.size-badge {
+  font-size: 12px;
+  color: #64748b;
+  background: #f1f5f9;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.color-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.profile-name {
+  font-size: 15px;
+  font-weight: 600;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meta-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+
+.meta-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.notes-item {
+  align-items: flex-start;
+}
+
+.meta-label {
+  color: #64748b;
+  width: 58px;
+  flex-shrink: 0;
+}
+
+.uuid-text,
+.cdp-text {
+  background: #f1f5f9;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: #334155;
+}
+
+.notes-text {
+  color: #334155;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.error-hint {
+  color: #dc2626;
+  background: #fef2f2;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.card-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid #f1f5f9;
+}
+
+.preset-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border-radius: 8px;
+}
+
+.preset-title {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.swatch-row {
+  display: flex;
+  gap: 10px;
+}
+
+.swatch-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+}
+
+.swatch-btn.active {
+  border-color: #0f172a;
+  transform: scale(1.1);
+}
+
+.switch-tip {
+  margin-left: 10px;
+  font-size: 12px;
+  color: #64748b;
+}
+</style>
