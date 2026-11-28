@@ -113,6 +113,33 @@ pub struct CliProfileSummary {
     pub generation_id: Option<String>,
 }
 
+/// 环境磁盘体积后台统计状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskSizeStatus {
+    #[default]
+    Pending,
+    Scanning,
+    Ready,
+    Stale,
+    Error,
+}
+
+/// 磁盘体积增量更新事件载荷（`profile-size-updated`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileSizeUpdatedEvent {
+    pub profile_id: String,
+    pub size_bytes: u64,
+    pub scan_status: DiskSizeStatus,
+    pub revision: u64,
+    #[serde(default)]
+    pub storage_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calculated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
 /// GUI 使用的完整环境详情
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileDetail {
@@ -125,6 +152,17 @@ pub struct ProfileDetail {
     pub locked: bool,
     pub pinned: bool,
     pub size_bytes: u64,
+    /// 磁盘体积统计状态（首次统计完成前为 `pending`，前端展示“待统计”）
+    #[serde(default)]
+    pub size_status: DiskSizeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_calculated_at: Option<String>,
+    #[serde(default)]
+    pub size_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_storage_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_error: Option<String>,
     pub lifecycle: ProfileLifecycle,
     pub status: ProfileStatus,
     pub created_at: String,

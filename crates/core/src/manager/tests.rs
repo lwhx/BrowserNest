@@ -663,3 +663,175 @@
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn test_task1_disk_usage_decoupled_cache_invalidation_cancellation_and_storage_isolation() {
+        use crate::storage::ROOT_MARKER_FILE;
+        use std::sync::Mutex as StdMutex;
+
+        let base = std::env::temp_dir().join(format!("bn-task1-test-{}", Uuid::new_v4()));
+        let app_data = base.join("app_data");
+        let data_root_1 = base.join("data_root_1");
+        let storage_1 = make_real_test_storage(&app_data, &data_root_1, "inst-t1-a");
+        let mgr = CoreManager::new(storage_1.clone()).unwrap();
+
+        let events = Arc::new(StdMutex::new(Vec::<browsernest_protocol::ProfileSizeUpdatedEvent>::new()));
+        let ev_clone = Arc::clone(&events);
+        mgr.set_size_event_sink(Arc::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        }));
+
+        // 1. 新建环境并写入 16 KiB 测试数据
+        let p1 = mgr
+            .create_profile("体积测试-01", &["小红书-T1".into()], None, None, false)
+            .unwrap();
+        let data_file = storage_1
+            .profile_user_data_dir(&p1.id)
+            .join("Default")
+            .join("payload.bin");
+        fs::write(&data_file, vec![b'A'; 16 * 1024]).unwrap();
+
+        // 触发显式重扫并等待后台工作线程完成
+        let scheduled = mgr.rescan_profile_sizes(Some(vec![p1.id.clone()])).unwrap();
+        assert!(scheduled <= 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = mgr.list_profiles_with_options(false).unwrap();
+            let cur = list.iter().find(|x| x.id == p1.id).unwrap();
+            if cur.size_status == DiskSizeStatus::Ready && cur.size_bytes >= 16 * 1024 {
+                assert!(cur.size_calculated_at.is_some());
+                assert!(cur.size_revision > 0);
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待后台磁盘体积扫描超时");
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        // 2. 缓存有效期内普通刷新不重复扫描（total_scans_executed 不增加，cache_hits 递增）
+        let before_metrics = mgr.disk_usage_metrics();
+        for _ in 0..5 {
+            let list = mgr.list_profiles_with_options(false).unwrap();
+            assert_eq!(list[0].size_status, DiskSizeStatus::Ready);
+        }
+        let after_metrics = mgr.disk_usage_metrics();
+        assert_eq!(
+            after_metrics.total_scans_executed,
+            before_metrics.total_scans_executed,
+            "缓存有效期内普通列表刷新不应重复扫描磁盘"
+        );
+        assert!(after_metrics.cache_hits >= before_metrics.cache_hits + 5);
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.profile_id == p1.id && e.scan_status == DiskSizeStatus::Ready),
+            "应推送 profile-size-updated 增量完成事件"
+        );
+
+        // 3. 存储离线时触发重扫：保留上一次有效 size_bytes，标记 Error 状态，且列表仍可正常加载
+        let marker = data_root_1.join(ROOT_MARKER_FILE);
+        let saved_marker = fs::read(&marker).unwrap();
+        fs::remove_file(&marker).unwrap();
+        let _ = mgr.rescan_profile_sizes(Some(vec![p1.id.clone()])).unwrap();
+        let err_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = mgr.list_profiles_with_options(false).unwrap();
+            let cur = list.iter().find(|x| x.id == p1.id).unwrap();
+            if cur.size_status == DiskSizeStatus::Error {
+                assert!(
+                    cur.size_bytes >= 16 * 1024,
+                    "磁盘离线时必须保留上一次有效体积缓存"
+                );
+                assert!(cur.size_error.is_some());
+                break;
+            }
+            assert!(Instant::now() < err_deadline, "等待离线扫描异常状态超时");
+            thread::sleep(Duration::from_millis(30));
+        }
+        fs::write(&marker, saved_marker).unwrap();
+
+        // 恢复在线重扫使其落盘持久化
+        let _ = mgr.rescan_profile_sizes(Some(vec![p1.id.clone()])).unwrap();
+        let ok_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = mgr.list_profiles_with_options(false).unwrap();
+            if list[0].size_status == DiskSizeStatus::Ready {
+                break;
+            }
+            assert!(Instant::now() < ok_deadline);
+            thread::sleep(Duration::from_millis(30));
+        }
+
+        // 4. 重启后同 storage_identity 自动复用持久化体积缓存，无需重新扫盘即可直接返回有效体积
+        mgr.shutdown_background_services();
+        drop(mgr);
+        let mgr_restarted = CoreManager::new(storage_1.clone()).unwrap();
+        let snap_restarted = mgr_restarted.list_profiles_with_options(false).unwrap();
+        let item_restarted = snap_restarted.iter().find(|x| x.id == p1.id).unwrap();
+        assert_eq!(item_restarted.size_status, DiskSizeStatus::Ready);
+        assert!(item_restarted.size_bytes >= 16 * 1024);
+
+        // 5. 删除环境后立即取消扫描并移除缓存，且旧结果绝不重新写入
+        mgr_restarted.delete_profile(&p1.id, true).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        let post_del_snap = mgr_restarted.disk_usage.get_snapshot(&p1.id);
+        assert_eq!(post_del_snap.scan_status, DiskSizeStatus::Pending);
+        assert_eq!(post_del_snap.size_bytes, 0);
+        mgr_restarted.shutdown_background_services();
+        drop(mgr_restarted);
+
+        // 6. 切换到新 storage_identity 后，旧目录持久化缓存绝不会污染新目录
+        let data_root_2 = base.join("data_root_2");
+        let storage_2 = make_real_test_storage(&app_data, &data_root_2, "inst-t1-b");
+        let svc_2 = DiskUsageService::new(storage_2.clone(), None);
+        let isolated = svc_2.get_snapshot(&p1.id);
+        assert_eq!(isolated.scan_status, DiskSizeStatus::Pending);
+        assert_eq!(isolated.size_bytes, 0);
+        svc_2.shutdown();
+
+        // 7. 任务一独立复审回归：非法路径注入 `ids` 被拒绝、连续多次普通刷新不会覆写 revision 吞掉排队任务、高频启停无 Condvar 死锁
+        let mgr_sec = CoreManager::new(storage_1.clone()).unwrap();
+        assert_eq!(
+            mgr_sec
+                .rescan_profile_sizes(Some(vec!["..\\..\\outside".to_string()]))
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidUuid
+        );
+        let p2 = mgr_sec
+            .create_profile("体积测试-02", &[], None, None, false)
+            .unwrap();
+        fs::write(
+            storage_1
+                .profile_user_data_dir(&p2.id)
+                .join("Default")
+                .join("blob.bin"),
+            vec![b'B'; 8 * 1024],
+        )
+        .unwrap();
+        // 连续多次调用普通 list_profiles_with_options(false) 绝不能因 revision 覆写吞掉排队中的扫描任务
+        for _ in 0..8 {
+            let _ = mgr_sec.list_profiles_with_options(false).unwrap();
+        }
+        let d2 = Instant::now() + Duration::from_secs(5);
+        loop {
+            let list = mgr_sec.list_profiles_with_options(false).unwrap();
+            let cur = list.iter().find(|x| x.id == p2.id).unwrap();
+            if cur.size_status == DiskSizeStatus::Ready && cur.size_bytes >= 8 * 1024 {
+                break;
+            }
+            assert!(Instant::now() < d2, "连续普通刷新不应吞掉排队中的体积扫描任务");
+            thread::sleep(Duration::from_millis(25));
+        }
+        mgr_sec.shutdown_background_services();
+        drop(mgr_sec);
+
+        // 连续 10 次极速创建+立即 shutdown，验证无 Condvar Lost Wakeup 死锁
+        for _ in 0..10 {
+            let s = DiskUsageService::new(storage_2.clone(), None);
+            s.shutdown();
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

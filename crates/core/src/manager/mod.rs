@@ -34,29 +34,28 @@ use crate::validation::{
 };
 use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
-    CliProfileSummary, CloseResult, DeleteResult, ErrorCode, ErrorProfileAction, IpcRequest,
-    IpcResponse, LeaseInfo, LeasePublicInfo, OpenAction, OpenResult, ProfileDetail,
+    CliProfileSummary, CloseResult, DeleteResult, DiskSizeStatus, ErrorCode, ErrorProfileAction,
+    IpcRequest, IpcResponse, LeaseInfo, LeasePublicInfo, OpenAction, OpenResult, ProfileDetail,
     ProfileLifecycle, ProfileStatus, PurgeResult, RestoreResult, RollbackSnapshot,
     SnapshotPurgeResult, StorageInfo, TrashedProfile, CDP_LOOPBACK_HOST, MAX_LIST_PROFILES,
     PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+pub mod disk_usage;
+pub use disk_usage::{DiskUsageMetrics, DiskUsageService, DiskUsageSnapshot, SizeEventSink};
 
 /// 浏览器启动及 CDP 就绪等待上限（20 秒）
 const LAUNCH_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// 优雅关闭等待进程退出上限（10 秒）
 const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 环境磁盘体积内存缓存有效期（60 秒，避免 4 秒轮询频繁递归扫盘）
-const SIZE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// 单次实时核验的环境运行态快照
 #[derive(Debug, Clone)]
@@ -74,8 +73,8 @@ pub struct CoreManager {
     db: Database,
     /// 单开互斥与写操作串行锁，防止 GUI 与 CLI 并发操作冲突
     op_lock: Mutex<()>,
-    /// 环境目录体积 TTL 缓存（uuid -> (bytes, captured_at)）
-    size_cache: Mutex<HashMap<String, (u64, Instant)>>,
+    /// 独立环境磁盘体积后台统计与缓存服务（列表查询零同步扫盘）
+    disk_usage: Arc<DiskUsageService>,
     /// 持久化 AI 任务独占租约管理器
     leases: TaskLeaseManager,
     /// 并发安全 IPC 请求去重与状态注册表
@@ -102,11 +101,19 @@ impl CoreManager {
             db.set_setting("storage_installation_id", &storage.locator.installation_id)?;
         }
         let leases = TaskLeaseManager::load_from_db(&db)?;
+        let custom_ttl = db
+            .get_setting("disk_usage_ttl_secs")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&secs| secs >= 30)
+            .map(Duration::from_secs);
+        let disk_usage = Arc::new(DiskUsageService::new(storage.clone(), custom_ttl));
         let mgr = Self {
             storage,
             db,
             op_lock: Mutex::new(()),
-            size_cache: Mutex::new(HashMap::new()),
+            disk_usage,
             leases,
             ipc_registry: IpcRequestRegistry::new(),
             last_cdp_port: Mutex::new(None),
@@ -144,29 +151,84 @@ impl CoreManager {
         Ok(mgr)
     }
 
-    /// 读取带 60 秒 TTL 缓存的环境磁盘占用体积
-    fn get_profile_size_cached(&self, uuid: &str, force_refresh: bool) -> u64 {
-        if !force_refresh {
-            if let Ok(cache) = self.size_cache.lock() {
-                if let Some(&(bytes, ts)) = cache.get(uuid) {
-                    if ts.elapsed() < SIZE_CACHE_TTL {
-                        return bytes;
-                    }
-                }
-            }
-        }
-        let bytes = compute_dir_size_bytes(&self.storage.profile_dir(uuid));
-        if let Ok(mut cache) = self.size_cache.lock() {
-            cache.insert(uuid.to_string(), (bytes, Instant::now()));
-        }
-        bytes
+    /// 注入磁盘体积增量更新事件推送回调
+    pub fn set_size_event_sink(&self, sink: SizeEventSink) {
+        self.disk_usage.set_event_sink(sink);
     }
 
-    /// 主动失效某环境的体积缓存
-    fn invalidate_size_cache(&self, uuid: &str) {
-        if let Ok(mut cache) = self.size_cache.lock() {
-            cache.remove(uuid);
+    /// 软件最小化到托盘时降低后台任务优先级，窗口恢复时解除节流
+    pub fn set_background_low_priority(&self, low_priority: bool) {
+        self.disk_usage.set_low_priority_mode(low_priority);
+    }
+
+    /// 异步触发磁盘体积重新统计（严格校验外部传入的 UUID 仅限 DB 存活环境，立即返回已排程数量）
+    pub fn rescan_profile_sizes(&self, profile_ids: Option<Vec<String>>) -> CoreResult<usize> {
+        let live_ids: std::collections::HashSet<String> = self
+            .db
+            .list_live_profiles()?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let ids: Vec<String> = match profile_ids {
+            Some(list) if !list.is_empty() => {
+                let mut valid = Vec::with_capacity(list.len().min(live_ids.len()));
+                for raw in list {
+                    let uuid = validate_uuid(&raw)?;
+                    if live_ids.contains(&uuid) {
+                        valid.push(uuid);
+                    }
+                }
+                valid
+            }
+            _ => live_ids.into_iter().collect(),
+        };
+        Ok(self.disk_usage.request_rescan(&ids, true))
+    }
+
+    /// 仅核验是否存在运行中/启动中/后台/状态未明的受管环境（绝不触发任何磁盘体积扫描，供重定位数据目录校验）
+    pub fn has_any_active_runtime_profiles(&self) -> CoreResult<bool> {
+        let rows = self.db.list_live_profiles()?;
+        let all_brave = enumerate_current_session_brave_processes()?;
+        for row in rows {
+            let snap = self.inspect_profile_runtime(&row, &all_brave);
+            if matches!(
+                snap.status,
+                ProfileStatus::Running
+                    | ProfileStatus::Starting
+                    | ProfileStatus::Background
+                    | ProfileStatus::Unknown
+            ) {
+                return Ok(true);
+            }
         }
+        Ok(false)
+    }
+
+    /// 读取磁盘体积服务运行指标（供监控与性能测试验证）
+    pub fn disk_usage_metrics(&self) -> DiskUsageMetrics {
+        self.disk_usage.metrics()
+    }
+
+    /// 优雅停止全部后台服务线程（切换存储根目录或退出软件时调用）
+    pub fn shutdown_background_services(&self) {
+        self.disk_usage.shutdown();
+    }
+
+    /// 主动失效某环境的体积缓存并安排后台高优先级重算
+    fn invalidate_size_cache(&self, uuid: &str) {
+        self.disk_usage.invalidate_and_rescan(uuid, true);
+    }
+
+    /// 在对环境目录执行替换/清缓存等变更前暂停并等待在途扫描退出（释放 Windows 目录句柄）
+    fn quiesce_size_scan_for_mutation(&self, uuid: &str) {
+        self.disk_usage
+            .quiesce_for_mutation(uuid, Duration::from_secs(3));
+    }
+
+    /// 删除环境前/后：取消待处理及在途磁盘扫描任务、等待句柄释放并移除缓存，防止旧结果回写
+    fn cancel_size_cache(&self, uuid: &str) {
+        self.disk_usage
+            .cancel_and_remove(uuid, Duration::from_secs(3));
     }
 
     /// 获取已核验的存储句柄
@@ -557,14 +619,16 @@ impl CoreManager {
         self.list_profiles_with_options(false)
     }
 
-    /// 列出全部未删除的环境详情，`refresh_sizes = true` 时强制重算磁盘占用
+    /// 列出全部未删除的环境详情（零同步扫盘！直接返回缓存体积，缺省/过期条目由 DiskUsageService 后台异步扫描）
     pub fn list_profiles_with_options(&self, refresh_sizes: bool) -> CoreResult<Vec<ProfileDetail>> {
         let rows = self.db.list_live_profiles()?;
         let mut accounts_map = self.db.list_all_accounts_map()?;
         let all_brave = enumerate_current_session_brave_processes()?;
         let mut out = Vec::with_capacity(rows.len());
+        let mut high_priority_ids: Vec<String> = Vec::new();
+        let mut normal_priority_ids: Vec<String> = Vec::new();
 
-        for row in rows {
+        for (idx, row) in rows.into_iter().enumerate() {
             let snap = self.inspect_profile_runtime(&row, &all_brave);
             let last_error = if row.lifecycle == ProfileLifecycle::Error {
                 self.db.get_latest_error_for_profile(&row.id)?
@@ -576,7 +640,24 @@ impl CoreManager {
                 .profile_downloads_dir(&row.id)
                 .to_string_lossy()
                 .to_string();
-            let size_bytes = self.get_profile_size_cached(&row.id, refresh_sizes);
+            let size_snap = self.disk_usage.get_snapshot(&row.id);
+            let is_high = idx < 24
+                || matches!(
+                    snap.status,
+                    ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
+                );
+            if refresh_sizes
+                || matches!(
+                    size_snap.scan_status,
+                    DiskSizeStatus::Pending | DiskSizeStatus::Stale | DiskSizeStatus::Error
+                )
+            {
+                if is_high {
+                    high_priority_ids.push(row.id.clone());
+                } else {
+                    normal_priority_ids.push(row.id.clone());
+                }
+            }
             let accounts = accounts_map.remove(&row.id).unwrap_or_default();
             let generation_id = if matches!(
                 snap.status,
@@ -596,7 +677,12 @@ impl CoreManager {
                 theme_color: row.theme_color,
                 locked: row.locked,
                 pinned: row.pinned,
-                size_bytes,
+                size_bytes: size_snap.size_bytes,
+                size_status: size_snap.scan_status,
+                size_calculated_at: size_snap.calculated_at,
+                size_revision: size_snap.revision,
+                size_storage_identity: Some(size_snap.storage_identity),
+                size_error: size_snap.last_error,
                 lifecycle: row.lifecycle,
                 status: snap.status,
                 created_at: row.created_at,
@@ -610,6 +696,16 @@ impl CoreManager {
                 last_error,
             });
         }
+
+        if refresh_sizes {
+            let _ = self.disk_usage.request_rescan(&high_priority_ids, true);
+            let _ = self.disk_usage.request_rescan(&normal_priority_ids, false);
+        } else if !high_priority_ids.is_empty() || !normal_priority_ids.is_empty() {
+            let _ = self
+                .disk_usage
+                .schedule_missing_or_stale(&high_priority_ids, &normal_priority_ids);
+        }
+
         Ok(out)
     }
 
@@ -640,6 +736,11 @@ impl CoreManager {
                 locked: row.locked,
                 pinned: row.pinned,
                 size_bytes: 0,
+                size_status: DiskSizeStatus::Pending,
+                size_calculated_at: None,
+                size_revision: 0,
+                size_storage_identity: None,
+                size_error: None,
                 lifecycle: row.lifecycle,
                 status: ProfileStatus::Stopped,
                 created_at: row.created_at,
@@ -973,7 +1074,8 @@ impl CoreManager {
         );
 
         let account_labels = accounts.into_iter().map(|(l, _)| l).collect();
-        let size_bytes = compute_dir_size_bytes(&self.storage.profile_dir(&uuid));
+        self.invalidate_size_cache(&uuid);
+        let size_snap = self.disk_usage.get_snapshot(&uuid);
 
         Ok(ProfileDetail {
             id: uuid,
@@ -984,7 +1086,12 @@ impl CoreManager {
             theme_color,
             locked,
             pinned: false,
-            size_bytes,
+            size_bytes: size_snap.size_bytes,
+            size_status: size_snap.scan_status,
+            size_calculated_at: size_snap.calculated_at,
+            size_revision: size_snap.revision,
+            size_storage_identity: Some(size_snap.storage_identity),
+            size_error: size_snap.last_error,
             lifecycle: ProfileLifecycle::Active,
             status: ProfileStatus::Stopped,
             created_at: row.created_at.clone(),
@@ -1084,7 +1191,7 @@ impl CoreManager {
         }
 
         let account_labels = accounts.into_iter().map(|(l, _)| l).collect();
-        let size_bytes = compute_dir_size_bytes(&self.storage.profile_dir(&uuid));
+        let size_snap = self.disk_usage.get_snapshot(&uuid);
         let generation_id = if matches!(
             snap.status,
             ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
@@ -1108,7 +1215,12 @@ impl CoreManager {
             theme_color: updated_row.theme_color,
             locked: updated_row.locked,
             pinned: updated_row.pinned,
-            size_bytes,
+            size_bytes: size_snap.size_bytes,
+            size_status: size_snap.scan_status,
+            size_calculated_at: size_snap.calculated_at,
+            size_revision: size_snap.revision,
+            size_storage_identity: Some(size_snap.storage_identity),
+            size_error: size_snap.last_error,
             lifecycle: updated_row.lifecycle,
             status: snap.status,
             created_at: updated_row.created_at,
@@ -1231,11 +1343,14 @@ impl CoreManager {
         self.db
             .update_operation_phase(&op_id, "moving_to_trash", None)?;
 
+        // 删除移动目录前先取消并等待在途体积扫描释放 Windows 目录句柄，避免 fs::rename 报句柄占用
+        self.cancel_size_cache(&uuid);
         let ext_src = to_extended_path(&profile_dir);
         let ext_dst = to_extended_path(&trash_dir);
         if ext_src.exists() {
             if let Err(e) = fs::rename(&ext_src, &ext_dst) {
                 let _ = self.db.restore_profile_active(&uuid);
+                self.invalidate_size_cache(&uuid);
                 return Err(CoreError::new(
                     ErrorCode::ProfileBusy,
                     format!("移入回收目录失败（可能有文件或后台进程仍占用目录）：{e}"),
@@ -1247,7 +1362,7 @@ impl CoreManager {
         self.db.update_operation_phase(&op_id, "moved", None)?;
         self.db
             .commit_delete_profile(&uuid, &op_id, Some(&trash_dir_name))?;
-        self.invalidate_size_cache(&uuid);
+        self.cancel_size_cache(&uuid);
         let _ = self.db.record_activity(
             "gui",
             "delete",
@@ -1696,6 +1811,7 @@ impl CoreManager {
                     // 磁盘原数据完好：仅确保下载目录存在并恢复 active，不覆写用户数据
                     fs::create_dir_all(to_extended_path(&downloads_dir))?;
                     self.db.restore_profile_active(&uuid)?;
+                    self.invalidate_size_cache(&uuid);
                     return Ok(json!({ "ok": true, "id": uuid, "action": "restored" }));
                 }
 
@@ -1726,6 +1842,7 @@ impl CoreManager {
                     row.theme_color.as_deref(),
                 )?;
                 self.db.restore_profile_active(&uuid)?;
+                self.invalidate_size_cache(&uuid);
                 Ok(json!({ "ok": true, "id": uuid, "action": "restored" }))
             }
             ErrorProfileAction::Remove => {
@@ -1739,6 +1856,8 @@ impl CoreManager {
                 }
                 self.leases.ensure_profile_mutable(&self.db, &uuid, None)?;
 
+                // 移动故障目录前先取消并等待在途体积扫描释放目录句柄
+                self.cancel_size_cache(&uuid);
                 let ext_src = to_extended_path(&profile_dir);
                 let mut moved_to: Option<String> = None;
                 let mut moved_dst_path: Option<PathBuf> = None;
@@ -1778,7 +1897,7 @@ impl CoreManager {
                     }
                     return Err(db_err);
                 }
-                self.invalidate_size_cache(&uuid);
+                self.cancel_size_cache(&uuid);
                 Ok(json!({ "ok": true, "id": uuid, "action": "removed", "trash_path": moved_to }))
             }
         }
@@ -1823,6 +1942,7 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
+        self.quiesce_size_scan_for_mutation(&uuid);
         let (freed_bytes, removed_dirs) = clear_brave_regenerable_cache(&user_data_dir)?;
         self.invalidate_size_cache(&uuid);
         let _ = self.db.record_activity(
@@ -1961,6 +2081,7 @@ impl CoreManager {
                 ),
             ));
         }
+        self.quiesce_size_scan_for_mutation(&uuid);
         let restored_files = restore_user_data_from_zip_with_options(
             zip_path,
             &user_data_dir,
@@ -2058,6 +2179,7 @@ impl CoreManager {
         .to_string();
         self.db.begin_swap_snapshot(&uuid, &op_id, &journal)?;
 
+        self.quiesce_size_scan_for_mutation(&uuid);
         let swap_res = swap_rollback_snapshot_with_journal(
             &profile_dir,
             &user_data_dir,
@@ -2138,6 +2260,7 @@ impl CoreManager {
             )
             .with_id(&uuid));
         }
+        self.quiesce_size_scan_for_mutation(&uuid);
         let freed_bytes = purge_rollback_snapshot(&profile_dir, snapshot_name)?;
         self.invalidate_size_cache(&uuid);
         Ok(SnapshotPurgeResult {
@@ -2276,6 +2399,8 @@ impl CoreManager {
                     last_known_state: ProfileStatus::Stopped,
                     updated_at: now,
                 });
+                // 浏览器优雅关闭后仅针对该环境后台异步刷新磁盘体积
+                self.invalidate_size_cache(uuid);
                 return Ok(());
             }
             // Bug 10：WM_CLOSE 关闭可见窗口后若仍有后台扩展/托盘进程驻留，1.5 秒后自动补发一次受控 CDP Browser.close
@@ -3077,7 +3202,12 @@ impl CoreManager {
         self.db.set_minimize_to_tray(enabled)?;
         Ok(enabled)
     }
+}
 
+impl Drop for CoreManager {
+    fn drop(&mut self) {
+        self.disk_usage.shutdown();
+    }
 }
 
 mod ipc_dispatch;

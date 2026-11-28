@@ -106,6 +106,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_profiles,
+            commands::rescan_profile_sizes,
             commands::create_profile,
             commands::update_profile,
             commands::open_profile,
@@ -141,6 +142,14 @@ fn main() {
             commands::open_allowed_folder,
         ])
         .setup(move |app| {
+            if let Ok(guard) = core_for_setup.read() {
+                if let Some(core) = guard.as_ref() {
+                    commands::attach_core_event_sinks(app.handle(), core);
+                    if is_background {
+                        core.set_background_low_priority(true);
+                    }
+                }
+            }
             setup_tray(app.handle(), Arc::clone(&wv2_for_setup), Arc::clone(&core_for_setup))?;
 
             ensure_pipe_server_started(
@@ -159,14 +168,18 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     if minimize_for_event.load(Ordering::SeqCst) {
-                        // 开启“关闭最小化到托盘”时仅隐藏窗口，保持后台核心常驻响应 CLI 零延迟
+                        // 开启“关闭最小化到托盘”时仅隐藏窗口，同时降低后台磁盘扫描优先级
                         api.prevent_close();
+                        if let Ok(guard) = core_for_event.read() {
+                            if let Some(core) = guard.as_ref() {
+                                core.set_background_low_priority(true);
+                            }
+                        }
                         let _ = window.hide();
                     } else {
-                        let busy = core_for_event
-                            .read()
-                            .ok()
-                            .and_then(|g| g.clone())
+                        let core_opt = core_for_event.read().ok().and_then(|g| g.clone());
+                        let busy = core_opt
+                            .as_ref()
                             .is_some_and(|c| c.is_busy_with_critical_op());
                         if busy {
                             // 关键磁盘任务（备份/恢复/删除/切号）执行期间拦截窗口直接关闭，并通知前端弹出提示
@@ -176,6 +189,9 @@ fn main() {
                                 "检测到关键磁盘任务正在执行，已拦截主窗口关闭退出请求，请等待任务完成。"
                             );
                         } else {
+                            if let Some(core) = core_opt {
+                                core.shutdown_background_services();
+                            }
                             window.app_handle().exit(0);
                         }
                     }
@@ -186,8 +202,15 @@ fn main() {
         .expect("运行 BrowserNest 桌面应用失败");
 }
 
-/// 按需创建或前置显示主窗口
+/// 按需创建或前置显示主窗口（同时恢复后台任务正常优先级）
 pub fn open_main_window(app: &AppHandle, webview2_dir: Option<&Path>) -> bool {
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(guard) = state.core.read() {
+            if let Some(core) = guard.as_ref() {
+                core.set_background_low_priority(false);
+            }
+        }
+    }
     if let Some(existing) = app.get_webview_window("main") {
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -260,16 +283,18 @@ fn setup_tray(
             }
             "quit" => {
                 // Bug 07：检查是否正在执行备份/恢复/删除/切号等关键任务，避免强退中断磁盘写入
-                let busy = core_for_quit
-                    .read()
-                    .ok()
-                    .and_then(|g| g.clone())
+                let core_opt = core_for_quit.read().ok().and_then(|g| g.clone());
+                let busy = core_opt
+                    .as_ref()
                     .is_some_and(|c| c.is_busy_with_critical_op());
                 if busy {
                     tracing::warn!("检测到有正在进行的备份/恢复/切换关键任务，已拦截托盘立即退出。");
                     let dir = wv2_for_menu.read().ok().map(|d| d.clone());
                     open_main_window(app, dir.as_deref());
                     return;
+                }
+                if let Some(core) = core_opt {
+                    core.shutdown_background_services();
                 }
                 app.exit(0);
             }

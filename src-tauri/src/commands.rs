@@ -15,7 +15,7 @@ use browsernest_core::CoreManager;
 use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
     CliPathStatus, CloseResult, DeleteResult, ErrorCode, ErrorPayload, ErrorProfileAction,
-    IpcRequest, OpenResult, ProfileDetail, ProfileStatus, PurgeResult, RestoreResult,
+    IpcRequest, OpenResult, ProfileDetail, PurgeResult, RestoreResult,
     RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile, DEFAULT_CDP_PORT,
 };
 use serde_json::Value;
@@ -89,6 +89,27 @@ pub async fn list_profiles(
             .map_err(|e| e.to_payload())
     })
     .await
+}
+
+#[tauri::command]
+pub async fn rescan_profile_sizes(
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+) -> CmdResult<usize> {
+    let core = state.require_core()?;
+    run_blocking(move || {
+        core.rescan_profile_sizes(ids)
+            .map_err(|e| e.to_payload())
+    })
+    .await
+}
+
+/// 为 CoreManager 绑定前端增量事件推送（`profile-size-updated` 等）
+pub fn attach_core_event_sinks(app: &AppHandle, core: &CoreManager) {
+    let ah_size = app.clone();
+    core.set_size_event_sink(Arc::new(move |ev| {
+        let _ = ah_size.emit("profile-size-updated", ev);
+    }));
 }
 
 #[tauri::command]
@@ -531,17 +552,11 @@ pub async fn configure_data_root(
                     "仍有 GUI 或 CLI 任务使用当前核心，请稍后重试。",
                 ));
             }
-            let profiles = core.list_profiles().map_err(|e| e.to_payload())?;
-            // Bug 11：仅活跃运行/启动中/后台或状态不明的环境会占用磁盘，已停机的故障（Error）环境不应阻断存储目录重定位
-            if profiles.iter().any(|p| {
-                matches!(
-                    p.status,
-                    ProfileStatus::Running
-                        | ProfileStatus::Starting
-                        | ProfileStatus::Background
-                        | ProfileStatus::Unknown
-                )
-            }) {
+            // Bug 11 & 任务一复审：仅校验真实运行态，绝不通过 list_profiles 触发额外磁盘扫描
+            if core
+                .has_any_active_runtime_profiles()
+                .map_err(|e| e.to_payload())?
+            {
                 return Err(ErrorPayload::new(
                     ErrorCode::ProfileBusy,
                     "请先确认全部运行中或后台环境已停止，再重新定位数据目录。",
@@ -556,8 +571,13 @@ pub async fn configure_data_root(
         let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
         // 先校验并组装完 info 后再原子落盘 storage-config.json，落盘后无任何可失败步骤，杜绝磁盘与内存核心分裂
         commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
+        attach_core_event_sinks(&app_handle, &new_core);
         minimize_slot.store(info.minimize_to_tray, Ordering::SeqCst);
 
+        // 安全停止旧核心的后台扫描服务后再切换槽位，防止旧目录任务污染新目录
+        if let Some(old_core) = core_guard.take() {
+            old_core.shutdown_background_services();
+        }
         *core_guard = Some(new_core);
         drop(core_guard);
         if let Ok(mut wv) = wv2_slot.write() {

@@ -16,6 +16,18 @@ export type ProfileLifecycle =
   | "purged"
   | "error";
 
+export type DiskSizeStatus = "pending" | "scanning" | "ready" | "stale" | "error";
+
+export interface ProfileSizeUpdatedEvent {
+  profile_id: string;
+  size_bytes: number;
+  scan_status: DiskSizeStatus;
+  revision: number;
+  storage_identity?: string;
+  calculated_at?: string | null;
+  last_error?: string | null;
+}
+
 export interface ProfileDetail {
   id: string;
   name: string;
@@ -26,6 +38,11 @@ export interface ProfileDetail {
   locked: boolean;
   pinned: boolean;
   size_bytes: number;
+  size_status?: DiskSizeStatus;
+  size_calculated_at?: string | null;
+  size_revision?: number;
+  size_storage_identity?: string | null;
+  size_error?: string | null;
   lifecycle: ProfileLifecycle;
   status: ProfileStatus;
   created_at: string;
@@ -208,9 +225,21 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+/** 根据磁盘体积扫描状态格式化展示文案（首次未统计完显示“待统计”，绝不误报为 0 B） */
+export function formatProfileSize(p: Pick<ProfileDetail, "size_bytes" | "size_status" | "size_calculated_at">): string {
+  const st = p.size_status;
+  if (st === "pending" && !p.size_calculated_at) return "待统计";
+  if (st === "scanning" && !p.size_calculated_at) return "统计中...";
+  if (st === "error" && !p.size_calculated_at) return "统计异常";
+  if (st === "scanning") return `${formatBytes(p.size_bytes)} · 更新中`;
+  return formatBytes(p.size_bytes);
+}
+
 export const api = {
   listProfiles: (refreshSizes = false) =>
     invoke<ProfileDetail[]>("list_profiles", { refreshSizes }),
+  rescanProfileSizes: (ids?: string[]) =>
+    invoke<number>("rescan_profile_sizes", { ids: ids && ids.length > 0 ? ids : null }),
   createProfile: (payload: {
     name: string;
     accounts: string[];

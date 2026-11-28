@@ -22,8 +22,10 @@ import {
 import {
   api,
   formatBytes,
+  formatProfileSize,
   parseError,
   type ProfileDetail,
+  type ProfileSizeUpdatedEvent,
   type ProfileStatus,
   type RollbackSnapshot,
 } from "../api/client";
@@ -115,11 +117,71 @@ let fetchSeq = 0;
 let manualLoadingCount = 0;
 let snapshotsReqSeq = 0;
 
+/** 同 revision 内体积状态单调序（防止同代次晚到的 scanning 事件倒退覆盖 ready/error） */
+function sizeStatusRank(st?: string): number {
+  if (st === "ready" || st === "error") return 2;
+  if (st === "scanning") return 1;
+  return 0;
+}
+
+/** 合并体积字段：跨存储根直接切换，同存储根严格保证 revision 与状态单调不倒退 */
+function mergeSizeFields(
+  prev: ProfileDetail | undefined,
+  next: {
+    size_bytes: number;
+    size_status?: ProfileDetail["size_status"];
+    size_calculated_at?: string | null;
+    size_revision?: number;
+    size_storage_identity?: string | null;
+    size_error?: string | null;
+  }
+) {
+  if (!prev) {
+    return next;
+  }
+  const prevId = prev.size_storage_identity || "";
+  const nextId = next.size_storage_identity || "";
+  if (prevId && nextId && prevId !== nextId) {
+    return next;
+  }
+  const prevRev = prev.size_revision ?? 0;
+  const nextRev = next.size_revision ?? 0;
+  if (nextRev > prevRev) {
+    return next;
+  }
+  if (nextRev < prevRev) {
+    return {
+      size_bytes: prev.size_bytes,
+      size_status: prev.size_status,
+      size_calculated_at: prev.size_calculated_at ?? null,
+      size_revision: prevRev,
+      size_storage_identity: prev.size_storage_identity ?? next.size_storage_identity ?? null,
+      size_error: prev.size_error ?? null,
+    };
+  }
+  // 同 revision：仅允许状态序不倒退（pending/stale -> scanning -> ready/error）
+  if (sizeStatusRank(next.size_status) >= sizeStatusRank(prev.size_status)) {
+    return {
+      ...next,
+      size_calculated_at: next.size_calculated_at ?? prev.size_calculated_at ?? null,
+      size_storage_identity: next.size_storage_identity ?? prev.size_storage_identity ?? null,
+    };
+  }
+  return {
+    size_bytes: prev.size_bytes,
+    size_status: prev.size_status,
+    size_calculated_at: prev.size_calculated_at ?? null,
+    size_revision: prevRev,
+    size_storage_identity: prev.size_storage_identity ?? next.size_storage_identity ?? null,
+    size_error: prev.size_error ?? null,
+  };
+}
+
 /**
  * 拉取环境列表：
  * - 使用递增序号 `fetchSeq` 防止手动刷新与定时轮询乱序覆盖；
  * - 使用独立 `manualLoadingCount` 计数管理按钮转圈状态，防止手动刷新与静默刷新交错卡死（Bug 21）；
- * - 操作完成后传 `forceAfterAction = true` 绕过 `busyId` 拦截，立即刷新界面状态。
+ * - 写回时对体积字段执行单调合并，防止异步列表返回将刚收到的高 revision 增量事件倒退覆盖。
  */
 async function fetchProfiles(silent = false, forceAfterAction = false) {
   if (silent && !forceAfterAction && (document.hidden || pollInFlight || busyId.value !== null)) {
@@ -132,10 +194,14 @@ async function fetchProfiles(silent = false, forceAfterAction = false) {
     loading.value = true;
   }
   try {
-    // 4 秒静默轮询走 60 秒磁盘体积缓存；手动点「刷新状态」强制重算磁盘体积
-    const list = await api.listProfiles(!silent);
+    // 列表查询彻底与磁盘体积统计解耦，绝不在同步刷新中触发全量扫盘
+    const list = await api.listProfiles(false);
     if (seq === fetchSeq) {
-      profiles.value = list;
+      const existingById = new Map(profiles.value.map((p) => [p.id, p]));
+      profiles.value = list.map((item) => {
+        const merged = mergeSizeFields(existingById.get(item.id), item);
+        return { ...item, ...merged };
+      });
     }
   } catch (err) {
     if (!silent && seq === fetchSeq) {
@@ -617,24 +683,87 @@ async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") 
   }
 }
 
+const rescanningSizes = ref(false);
+
+async function handleRescanSizes() {
+  rescanningSizes.value = true;
+  try {
+    const visibleIds = filteredProfiles.value.map((p) => p.id);
+    const count = await api.rescanProfileSizes(visibleIds.length > 0 ? visibleIds : undefined);
+    message.info(
+      count > 0 ? `已在后台排程统计 ${count} 个环境的磁盘体积` : "当前所有环境体积已在后台统计中"
+    );
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    rescanningSizes.value = false;
+  }
+}
+
 let unlistenProfilesChanged: UnlistenFn | null = null;
+let unlistenSizeUpdated: UnlistenFn | null = null;
+let isUnmounted = false;
 
 onMounted(async () => {
-  await fetchProfiles();
-  // 核心事件实时推送 + 15 秒低频兜底轮询，显著降低空闲 CPU/I/O
-  pollTimer = window.setInterval(() => fetchProfiles(true), 15000);
-  document.addEventListener("visibilitychange", handleVisibilityChange);
-  unlistenProfilesChanged = await listen("profiles-changed", () => {
+  isUnmounted = false;
+  // 先注册全部事件监听（防首屏快速扫描完成事件在监听前丢失），并检查卸载标志避免快速切页泄漏
+  const u1 = await listen("profiles-changed", () => {
     fetchProfiles(true, true);
   });
+  if (isUnmounted) {
+    u1();
+    return;
+  }
+  unlistenProfilesChanged = u1;
+
+  const u2 = await listen<ProfileSizeUpdatedEvent>("profile-size-updated", (event) => {
+    const ev = event.payload;
+    const idx = profiles.value.findIndex((item) => item.id === ev.profile_id);
+    if (idx === -1) return;
+    const current = profiles.value[idx];
+    // 严格丢弃来自旧存储根目录的异步事件，避免切换目录后旧事件反向污染新列表
+    if (
+      ev.storage_identity &&
+      current.size_storage_identity &&
+      ev.storage_identity !== current.size_storage_identity
+    ) {
+      return;
+    }
+    const merged = mergeSizeFields(current, {
+      size_bytes: ev.size_bytes,
+      size_status: ev.scan_status,
+      size_calculated_at: ev.calculated_at ?? null,
+      size_revision: ev.revision,
+      size_storage_identity: ev.storage_identity ?? null,
+      size_error: ev.last_error ?? null,
+    });
+    profiles.value[idx] = { ...current, ...merged };
+  });
+  if (isUnmounted) {
+    u2();
+    return;
+  }
+  unlistenSizeUpdated = u2;
+
+  document.addEventListener("visibilitychange", handleVisibilityChange);
+  pollTimer = window.setInterval(() => fetchProfiles(true), 15000);
+  await fetchProfiles();
 });
 
 onUnmounted(() => {
-  if (pollTimer !== null) clearInterval(pollTimer);
+  isUnmounted = true;
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
   document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (unlistenProfilesChanged) {
     unlistenProfilesChanged();
     unlistenProfilesChanged = null;
+  }
+  if (unlistenSizeUpdated) {
+    unlistenSizeUpdated();
+    unlistenSizeUpdated = null;
   }
 });
 </script>
@@ -726,7 +855,10 @@ onUnmounted(() => {
       </div>
       <n-space>
         <n-button secondary :loading="loading" @click="fetchProfiles(false)">
-          刷新状态
+          刷新运行状态
+        </n-button>
+        <n-button secondary :loading="rescanningSizes" @click="handleRescanSizes">
+          重新统计体积
         </n-button>
         <n-button type="primary" @click="openCreateDialog">
           + 新建 Brave 账号环境
@@ -762,8 +894,18 @@ onUnmounted(() => {
             </n-tag>
           </div>
           <div class="top-right">
-            <span class="size-badge" title="当前环境磁盘占用">
-              {{ formatBytes(p.size_bytes) }}
+            <span
+              class="size-badge"
+              :style="p.size_status === 'error' ? { color: '#dc2626' } : undefined"
+              :title="
+                p.size_error
+                  ? `体积统计异常：${p.size_error}`
+                  : p.size_calculated_at
+                    ? `上次统计时间：${p.size_calculated_at}`
+                    : '后台异步统计中'
+              "
+            >
+              {{ formatProfileSize(p) }}
             </span>
             <n-tag :type="statusMeta(p.status).type" size="small" round>
               {{ statusMeta(p.status).text }}
