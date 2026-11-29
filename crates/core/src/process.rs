@@ -564,6 +564,26 @@ pub fn find_main_processes_for_profile(
     (matched, any_access_denied)
 }
 
+/// 核验已匹配环境的 Brave 主进程是否与本次启动请求的 CDP 端口及可执行文件指向同一真实目标。
+///
+/// 必须使用 `paths_refer_same_target` 展开真实规范路径（`fs::canonicalize`），
+/// 兼容 Windows 上通过 Directory Junction / 符号链接 / 软件迁移工具将 Brave 安装目录
+/// 移至其他磁盘的场景（启动时传入 `C:\Program Files\...`，内核 `QueryFullProcessImageNameW`
+/// 返回真实磁盘路径如 `D:\...\brave.exe`）。
+pub fn is_launched_brave_process_match(
+    proc: &BraveProcessInfo,
+    expected_cdp_port: u16,
+    expected_brave_exe: &Path,
+) -> bool {
+    if proc.cdp_port != Some(expected_cdp_port) {
+        return false;
+    }
+    let Some(exe) = proc.exe_path.as_deref() else {
+        return false;
+    };
+    crate::storage::paths_refer_same_target(Path::new(exe), expected_brave_exe)
+}
+
 /// 判断窗口是否为真实可见的顶层主窗口（过滤无尺寸 0×0 辅助消息窗口）
 unsafe fn is_real_top_level_window(hwnd: HWND) -> bool {
     if !IsWindowVisible(hwnd).as_bool() {
@@ -766,5 +786,67 @@ mod tests {
         let child_cmd = r#""C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe" --type=renderer --user-data-dir="D:\BrowserNest Data\profiles\123\user-data""#;
         let parsed_child = parse_brave_command_line(child_cmd);
         assert!(parsed_child.is_child_type);
+    }
+
+    #[test]
+    fn test_launched_brave_process_matches_across_windows_junction() {
+        let base = std::env::temp_dir().join(format!(
+            "browsernest_junction_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let real_dir = base.join("real_brave");
+        let junction_dir = base.join("junction_app");
+        let other_dir = base.join("other_brave");
+        std::fs::create_dir_all(&real_dir).expect("创建真实目录失败");
+        std::fs::create_dir_all(&other_dir).expect("创建对比目录失败");
+
+        let real_exe = real_dir.join("brave.exe");
+        let other_exe = other_dir.join("brave.exe");
+        std::fs::write(&real_exe, b"stub").expect("写入占位 brave.exe 失败");
+        std::fs::write(&other_exe, b"stub").expect("写入对比 brave.exe 失败");
+
+        // 创建真实 Windows Directory Junction（无需管理员权限，复现软件搬家工具场景）
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_dir.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .expect("调用 mklink /J 失败");
+        assert!(status.success(), "mklink /J 创建 Directory Junction 失败");
+
+        let junction_exe = junction_dir.join("brave.exe");
+        let proc = BraveProcessInfo {
+            pid: 48084,
+            creation_filetime: Some(123456),
+            exe_path: Some(real_exe.to_string_lossy().to_string()),
+            session_id: 1,
+            command_line: None,
+            user_data_dir: None,
+            cdp_port: Some(9229),
+            is_child_type: false,
+            access_denied: false,
+        };
+
+        // 1. Junction 逻辑路径 vs 内核解析后的真实目标路径：必须匹配成功
+        assert!(
+            is_launched_brave_process_match(&proc, 9229, &junction_exe),
+            "通过 Directory Junction 启动的 Brave 进程必须匹配成功"
+        );
+        // 2. CDP 端口不一致：必须拒绝
+        assert!(!is_launched_brave_process_match(&proc, 9228, &junction_exe));
+        // 3. 指向不同 brave.exe：必须拒绝，安全边界不降级
+        assert!(!is_launched_brave_process_match(&proc, 9229, &other_exe));
+        // 4. exe_path 缺失：必须拒绝
+        let mut proc_no_exe = proc.clone();
+        proc_no_exe.exe_path = None;
+        assert!(!is_launched_brave_process_match(&proc_no_exe, 9229, &junction_exe));
+
+        // 清理 Junction 与临时目录
+        let _ = std::fs::remove_dir(&junction_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

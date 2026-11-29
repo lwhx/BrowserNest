@@ -14,8 +14,9 @@ use crate::ipc_registry::{BeginDecision, IpcRequestRegistry};
 use crate::lease::TaskLeaseManager;
 use crate::process::{
     activate_window, current_windows_session_id, enumerate_current_session_brave_processes,
-    find_main_processes_for_profile, find_visible_top_level_windows, send_graceful_close_to_pid,
-    spawn_detached_no_inherit, BraveProcessInfo,
+    find_main_processes_for_profile, find_visible_top_level_windows,
+    is_launched_brave_process_match, send_graceful_close_to_pid, spawn_detached_no_inherit,
+    BraveProcessInfo,
 };
 use crate::storage::{
     check_no_reparse_points_in_ancestors, get_free_space_bytes, normalize_path_for_compare,
@@ -3478,6 +3479,8 @@ impl CoreManager {
         let deadline = Instant::now() + LAUNCH_WAIT_TIMEOUT;
         let mut last_seen_proc: Option<BraveProcessInfo> = None;
         let mut last_seen_window = false;
+        let mut last_mismatched_proc: Option<BraveProcessInfo> = None;
+        let expected_brave_exe = Path::new(&brave_exe);
 
         let reset_starting_session = |gen: &str| {
             let _ = self.db.upsert_session(&SessionRow {
@@ -3506,48 +3509,52 @@ impl CoreManager {
                 reset_starting_session(&gen_id);
                 return Err(CoreError::new(ErrorCode::StateUnknown, "多个 Brave 主进程匹配同一环境，拒绝返回 CDP。").with_id(&uuid));
             }
-            if let Some(proc) = matched.into_iter().next().filter(|p| p.cdp_port == Some(active_cdp_port)
-                && p.exe_path.as_deref().map(|s| normalize_path_for_compare(Path::new(s))) == Some(normalize_path_for_compare(Path::new(&brave_exe)))) {
-                let windows = find_visible_top_level_windows(proc.pid);
-                last_seen_window = !windows.is_empty();
-                last_seen_proc = Some(proc.clone());
+            if let Some(candidate) = matched.into_iter().next() {
+                if is_launched_brave_process_match(&candidate, active_cdp_port, expected_brave_exe) {
+                    let proc = candidate;
+                    let windows = find_visible_top_level_windows(proc.pid);
+                    last_seen_window = !windows.is_empty();
+                    last_seen_proc = Some(proc.clone());
 
-                if !windows.is_empty() {
-                    if let Some(ver) =
-                        probe_verified_cdp_version(active_cdp_port, proc.pid, Duration::from_millis(500))
-                    {
-                        if let Some(ws) = ver.web_socket_debugger_url {
-                            let foreground = activate_window(windows[0]);
-                            self.db.touch_last_opened(&uuid)?;
-                            self.save_verified_session(
-                                &uuid,
-                                &proc,
-                                active_cdp_port,
-                                ProfileStatus::Running,
-                            )?;
-                            let bound_gen = self.db.get_session(&uuid)?.map(|s| s.generation_id);
-                            if let Some(ref g) = bound_gen {
-                                let _ = self.leases.bind_generation(&self.db, &uuid, g);
+                    if !windows.is_empty() {
+                        if let Some(ver) =
+                            probe_verified_cdp_version(active_cdp_port, proc.pid, Duration::from_millis(500))
+                        {
+                            if let Some(ws) = ver.web_socket_debugger_url {
+                                let foreground = activate_window(windows[0]);
+                                self.db.touch_last_opened(&uuid)?;
+                                self.save_verified_session(
+                                    &uuid,
+                                    &proc,
+                                    active_cdp_port,
+                                    ProfileStatus::Running,
+                                )?;
+                                let bound_gen = self.db.get_session(&uuid)?.map(|s| s.generation_id);
+                                if let Some(ref g) = bound_gen {
+                                    let _ = self.leases.bind_generation(&self.db, &uuid, g);
+                                }
+                                if let Ok(mut lp) = self.last_cdp_port.lock() {
+                                    *lp = Some(active_cdp_port);
+                                }
+                                return Ok(OpenResult {
+                                    ok: true,
+                                    id: uuid,
+                                    name: row.name,
+                                    status: ProfileStatus::Running,
+                                    action: OpenAction::Started,
+                                    window_visible: true,
+                                    foreground,
+                                    cdp_host: CDP_LOOPBACK_HOST.to_string(),
+                                    cdp_port: active_cdp_port,
+                                    cdp_url: build_cdp_url(active_cdp_port),
+                                    ws_endpoint: ws,
+                                    generation_id: bound_gen,
+                                });
                             }
-                            if let Ok(mut lp) = self.last_cdp_port.lock() {
-                                *lp = Some(active_cdp_port);
-                            }
-                            return Ok(OpenResult {
-                                ok: true,
-                                id: uuid,
-                                name: row.name,
-                                status: ProfileStatus::Running,
-                                action: OpenAction::Started,
-                                window_visible: true,
-                                foreground,
-                                cdp_host: CDP_LOOPBACK_HOST.to_string(),
-                                cdp_port: active_cdp_port,
-                                cdp_url: build_cdp_url(active_cdp_port),
-                                ws_endpoint: ws,
-                                generation_id: bound_gen,
-                            });
                         }
                     }
+                } else {
+                    last_mismatched_proc = Some(candidate);
                 }
             }
 
@@ -3586,6 +3593,25 @@ impl CoreManager {
                 }
                 // 未检测到主进程超时退出前，将残留的 starting 会话记录清理回置为 stopped
                 reset_starting_session(&gen_id);
+                if let Some(mismatched) = last_mismatched_proc {
+                    tracing::warn!(
+                        profile_id = %uuid,
+                        pid = mismatched.pid,
+                        actual_port = ?mismatched.cdp_port,
+                        expected_port = active_cdp_port,
+                        actual_exe = ?mismatched.exe_path,
+                        expected_exe = %brave_exe,
+                        "检测到归属该环境的 Brave 主进程，但可执行文件路径或 CDP 端口与本次启动请求不匹配"
+                    );
+                    return Err(CoreError::new(
+                        ErrorCode::LaunchTimeout,
+                        format!(
+                            "启动 Brave 超时：检测到归属该环境的主进程（PID {}），但其程序路径或 CDP 端口与本次启动参数不匹配。",
+                            mismatched.pid
+                        ),
+                    )
+                    .with_id(&uuid));
+                }
                 return Err(CoreError::new(
                     ErrorCode::LaunchTimeout,
                     "启动 Brave 超时（20 秒内未检测到归属该环境的主进程）。",
