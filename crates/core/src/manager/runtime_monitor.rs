@@ -9,16 +9,19 @@
 //! - 绝不在持有 DB 锁或状态写锁时执行 Windows 枚举、窗口检测或 CDP 网络请求；
 //! - 仅在状态/进程身份/代次/窗口/CDP 发生变化时推送 `profile-runtime-changed` 增量事件（携带 `revision` 与 `storage_identity`）。
 
+use crate::brave::detect_brave;
 use crate::cdp::{build_cdp_url, probe_verified_cdp_version};
 use crate::db::{Database, SessionRow};
 use crate::error::CoreResult;
 use crate::process::{
-    enumerate_current_session_brave_processes, find_visible_top_level_windows, BraveProcessInfo,
+    enumerate_current_session_brave_processes, find_visible_top_level_windows,
+    has_unidentified_brave, is_verified_brave_main, unique_profile_main, BraveExitHandle, BraveProcessInfo,
+    ProcessIdentity,
 };
 use crate::storage::{canonical_path_for_compare, VerifiedStorage};
 use browsernest_protocol::{ProfileLifecycle, ProfileRuntimeChangedEvent, ProfileStatus};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -301,6 +304,9 @@ struct MonitorShared {
     enumerator: ProcessEnumerator,
     window_probe: WindowProbe,
     cdp_probe: CdpProbe,
+    /// 主进程身份判定策略（官方程序路径 + 当前 Windows 会话）
+    identity: Arc<dyn Fn() -> ProcessIdentity + Send + Sync>,
+    verify_live_handle: bool,
     // 指标计数器
     total_enumerations: AtomicU64,
     coalesced_waits: AtomicU64,
@@ -315,6 +321,14 @@ pub struct RuntimeMonitor {
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
+/// 监控器的外部依赖集合：进程枚举、窗口探测、CDP 探测与进程身份来源。
+struct MonitorHooks {
+    enumerator: ProcessEnumerator,
+    window_probe: WindowProbe,
+    cdp_probe: CdpProbe,
+    identity: Arc<dyn Fn() -> ProcessIdentity + Send + Sync>,
+}
+
 impl RuntimeMonitor {
     /// 创建并启动唯一的后台自适应监控线程
     pub fn new(storage: VerifiedStorage, db: Arc<Database>, storage_identity: String) -> Self {
@@ -326,10 +340,29 @@ impl RuntimeMonitor {
             probe_verified_cdp_version(port, pid, Duration::from_millis(350))
                 .and_then(|v| v.web_socket_debugger_url)
         });
-        Self::with_providers(storage, db, storage_identity, enumerator, window_probe, cdp_probe)
+        let identity_db = Arc::clone(&db);
+        let identity = Arc::new(move || {
+            let saved_path = identity_db.get_setting("brave_path").ok().flatten();
+            ProcessIdentity::verified(detect_brave(saved_path.as_deref()).path.map(PathBuf::from))
+                .unwrap_or(ProcessIdentity::Unverified)
+        });
+        Self::with_identity(
+            storage,
+            db,
+            storage_identity,
+            MonitorHooks {
+                enumerator,
+                window_probe,
+                cdp_probe,
+                identity,
+            },
+            true,
+        )
     }
 
-    /// 支持注入自定义进程/窗口/CDP 探针（便于单元测试模拟 PID 复用、端口复用与进程枚举故障）
+    /// 支持注入自定义进程/窗口/CDP 探针（便于单元测试模拟 PID 复用、端口复用与进程枚举故障）。
+    ///
+    /// 注入的进程身份不做官方程序路径校验，但 Windows 会话仍必须与本进程一致。
     pub fn with_providers(
         storage: VerifiedStorage,
         db: Arc<Database>,
@@ -338,6 +371,34 @@ impl RuntimeMonitor {
         window_probe: WindowProbe,
         cdp_probe: CdpProbe,
     ) -> Self {
+        let identity = Arc::new(|| ProcessIdentity::Unverified);
+        Self::with_identity(
+            storage,
+            db,
+            storage_identity,
+            MonitorHooks {
+                enumerator,
+                window_probe,
+                cdp_probe,
+                identity,
+            },
+            false,
+        )
+    }
+
+    fn with_identity(
+        storage: VerifiedStorage,
+        db: Arc<Database>,
+        storage_identity: String,
+        hooks: MonitorHooks,
+        verify_live_handle: bool,
+    ) -> Self {
+        let MonitorHooks {
+            enumerator,
+            window_probe,
+            cdp_probe,
+            identity,
+        } = hooks;
         let runtime_identity = format!("{}#{}", storage_identity, uuid::Uuid::new_v4().simple());
         let shared = Arc::new(MonitorShared {
             storage,
@@ -366,6 +427,8 @@ impl RuntimeMonitor {
             enumerator,
             window_probe,
             cdp_probe,
+            identity,
+            verify_live_handle,
             total_enumerations: AtomicU64::new(0),
             coalesced_waits: AtomicU64::new(0),
             cdp_probes: AtomicU64::new(0),
@@ -889,18 +952,22 @@ fn execute_single_collection(
         }
         Ok(all_brave) => {
             // 4. 一次构建 user_data_dir 规范路径 -> 主进程索引（O(P)）
-            let mut main_by_dir: HashMap<String, Vec<BraveProcessInfo>> = HashMap::new();
-            for proc in all_brave {
-                if proc.access_denied {
-                    any_access_denied = true;
-                    continue;
-                }
-                if proc.is_child_type {
-                    continue;
-                }
-                if let Some(ref ud_raw) = proc.user_data_dir {
-                    let norm_dir = canonical_path_for_compare(Path::new(ud_raw));
-                    main_by_dir.entry(norm_dir).or_default().push(proc);
+            let identity = (shared.identity)();
+            let verified_mains: Vec<BraveProcessInfo> = all_brave
+                .iter()
+                .filter(|proc| {
+                    !proc.is_child_type
+                        && proc.user_data_dir.is_some()
+                        && is_verified_brave_main(proc, &identity)
+                })
+                .cloned()
+                .collect();
+            any_access_denied = has_unidentified_brave(&all_brave, &verified_mains);
+            let mut occupants_by_dir: HashMap<String, Vec<&BraveProcessInfo>> = HashMap::new();
+            for proc in &all_brave {
+                if let Some(raw) = proc.user_data_dir.as_deref() {
+                    let dir = canonical_path_for_compare(Path::new(raw));
+                    occupants_by_dir.entry(dir).or_default().push(proc);
                 }
             }
 
@@ -936,37 +1003,18 @@ fn execute_single_collection(
                 }
 
                 let norm_expected = canonical_path_for_compare(&ud_path);
-                let matched = main_by_dir.get(&norm_expected);
+                let occupants = occupants_by_dir.get(&norm_expected).map_or(&[][..], Vec::as_slice);
                 let session = sessions_map.get(&profile_id);
-
-                if let Some(procs) = matched {
-                    if procs.len() > 1 {
-                        unknown_profile_ids.push(profile_id.clone());
-                        by_profile.insert(
-                            profile_id.clone(),
-                            RuntimeSnapshot {
-                                profile_id,
-                                status: ProfileStatus::Unknown,
-                                pid: None,
-                                process_created_at: None,
-                                executable_path: None,
-                                user_data_dir: ud_str,
-                                windows_session_id: None,
-                                generation_id: None,
-                                window_visible: false,
-                                cdp_port: None,
-                                cdp_url: None,
-                                ws_endpoint: None,
-                                cdp_ready: false,
-                                verified_at: verified_at.clone(),
-                                revision: rev,
-                                last_error: Some("检测到多个 Brave 主进程匹配同一环境目录。".into()),
-                            },
-                        );
-                        continue;
-                    }
-
-                    if let Some(proc) = procs.first() {
+                let starting = session.is_some_and(|row| row.last_known_state == ProfileStatus::Starting);
+                let verified = unique_profile_main(occupants.iter().copied(), &ud_path, &identity);
+                let handle = if shared.verify_live_handle {
+                    verified.and_then(|proc| BraveExitHandle::open(proc).ok())
+                } else {
+                    None
+                };
+                let alive = || !shared.verify_live_handle
+                    || handle.as_ref().is_some_and(|handle| handle.exited().ok() == Some(false));
+                if let Some(proc) = verified.filter(|_| !starting && alive()) {
                         let window_visible = (shared.window_probe)(proc.pid);
                         let status = if window_visible {
                             ProfileStatus::Running
@@ -974,35 +1022,25 @@ fn execute_single_collection(
                             ProfileStatus::Background
                         };
                         let proc_created_str = proc.creation_filetime.map(|ft| ft.to_string());
-                        let generation_id = resolve_verified_generation(session, proc, &proc_created_str);
-
-                        // 独立身份绑定 CDP 缓存：必须具备进程启动时间才允许读写缓存，防缺少时间戳时 PID 复用串号
+                        let generation_id = Some(resolve_verified_generation(session, proc));
                         let (cdp_url, ws_endpoint, cdp_ready) = if let Some(port) = proc.cdp_port {
-                            if proc_created_str.is_some() {
-                                resolve_cached_or_probe_cdp(
-                                    shared,
-                                    CdpIdentityKey {
-                                        profile_id: profile_id.clone(),
-                                        pid: proc.pid,
-                                        process_created_at: proc_created_str.clone(),
-                                        generation_id: generation_id.clone(),
-                                        cdp_port: port,
-                                    },
-                                )
-                            } else {
-                                if let Ok(mut c) = shared.cdp_cache.lock() {
-                                    c.remove(&profile_id);
-                                }
-                                probe_cdp_direct(shared, port, proc.pid)
-                            }
+                            resolve_cached_or_probe_cdp(
+                                shared,
+                                CdpIdentityKey {
+                                    profile_id: profile_id.clone(),
+                                    pid: proc.pid,
+                                    process_created_at: proc_created_str.clone(),
+                                    generation_id: generation_id.clone(),
+                                    cdp_port: port,
+                                },
+                            )
                         } else {
-                            // 无受控 CDP 端口时清除可能残留的旧缓存
                             if let Ok(mut c) = shared.cdp_cache.lock() {
                                 c.remove(&profile_id);
                             }
                             (None, None, false)
                         };
-
+                        if alive() {
                         active_profile_ids.push(profile_id.clone());
                         by_profile.insert(
                             profile_id.clone(),
@@ -1034,7 +1072,24 @@ fn execute_single_collection(
                     c.remove(&profile_id);
                 }
 
-                if any_access_denied {
+                // Do not publish an endpoint or generation while launch is still uncommitted.
+                let is_fresh_starting = session.is_some_and(|s| {
+                    s.last_known_state == ProfileStatus::Starting
+                        && chrono::DateTime::parse_from_rfc3339(&s.updated_at)
+                            .map(|dt| (now_utc - dt.with_timezone(&chrono::Utc)).num_seconds().abs() <= 25)
+                            .unwrap_or(false)
+                });
+                let waiting_for_commit = starting && verified.is_some() && alive();
+                if (!occupants.is_empty() && !waiting_for_commit) || (any_access_denied && !waiting_for_commit) {
+                    let reason = if occupants.iter().any(|proc| {
+                        matches!(&identity, ProcessIdentity::Verified { windows_session_id, .. } if *windows_session_id != proc.session_id)
+                    }) {
+                        "环境目录被其他 Windows 会话中的 Brave 进程占用。"
+                    } else if !occupants.is_empty() {
+                        "环境目录仍有进程，但无法核验唯一的 Brave 主进程。"
+                    } else {
+                        "存在无法读取命令行的未知权限 Brave 进程。"
+                    };
                     unknown_profile_ids.push(profile_id.clone());
                     by_profile.insert(
                         profile_id.clone(),
@@ -1054,21 +1109,13 @@ fn execute_single_collection(
                             cdp_ready: false,
                             verified_at: verified_at.clone(),
                             revision: rev,
-                            last_error: Some("存在无法读取命令行的未知权限 Brave 进程。".into()),
+                            last_error: Some(reason.into()),
                         },
                     );
                     continue;
                 }
 
-                // 检查是否正处于极短窗口的 Starting 状态（25 秒内）
-                let is_fresh_starting = session.is_some_and(|s| {
-                    s.last_known_state == ProfileStatus::Starting
-                        && chrono::DateTime::parse_from_rfc3339(&s.updated_at)
-                            .map(|dt| (now_utc - dt.with_timezone(&chrono::Utc)).num_seconds().abs() <= 25)
-                            .unwrap_or(false)
-                });
-                if is_fresh_starting {
-                    let s = session.unwrap();
+                if is_fresh_starting || waiting_for_commit {
                     active_profile_ids.push(profile_id.clone());
                     by_profile.insert(
                         profile_id.clone(),
@@ -1077,12 +1124,12 @@ fn execute_single_collection(
                             status: ProfileStatus::Starting,
                             pid: None,
                             process_created_at: None,
-                            executable_path: s.executable_path.clone(),
+                            executable_path: None,
                             user_data_dir: ud_str,
-                            windows_session_id: s.windows_session_id,
-                            generation_id: Some(s.generation_id.clone()),
+                            windows_session_id: None,
+                            generation_id: None,
                             window_visible: false,
-                            cdp_port: s.cdp_port,
+                            cdp_port: None,
                             cdp_url: None,
                             ws_endpoint: None,
                             cdp_ready: false,
@@ -1122,27 +1169,21 @@ fn execute_single_collection(
     commit_snapshot_and_diff(shared, new_table)
 }
 
-/// 核验主进程 `(pid, creation_filetime)` 与 DB 会话记录，必须同时命中 PID 与启动时间，防 PID 复用误判为原浏览器会话
-fn resolve_verified_generation(
-    session: Option<&SessionRow>,
-    proc: &BraveProcessInfo,
-    proc_created_str: &Option<String>,
-) -> Option<String> {
-    if let Some(s) = session {
-        let pid_matches = s.pid == Some(proc.pid);
-        let ctime_matches = match (&s.process_created_at, proc_created_str) {
-            (Some(s_ct), Some(p_ct)) => s_ct == p_ct,
-            _ => false,
-        };
-        if pid_matches && ctime_matches {
-            return Some(s.generation_id.clone());
+/// Only a committed session whose full identity matches the live process can supply its generation.
+pub(super) fn resolve_verified_generation(session: Option<&SessionRow>, proc: &BraveProcessInfo) -> String {
+    if let Some(session) = session {
+        if session.pid == Some(proc.pid)
+            && session.windows_session_id == Some(proc.session_id)
+            && session.cdp_port == proc.cdp_port
+            && proc.creation_filetime.is_some_and(|created| session.process_created_at.as_deref() == Some(&created.to_string()))
+            && session.executable_path.as_deref().zip(proc.exe_path.as_deref()).is_some_and(|(saved, actual)| {
+                crate::storage::paths_refer_same_target(Path::new(saved), Path::new(actual))
+            })
+        {
+            return session.generation_id.clone();
         }
     }
-    Some(format!(
-        "external-pid-{}-{}",
-        proc.pid,
-        proc.creation_filetime.unwrap_or(0)
-    ))
+    format!("external-pid-{}-{}", proc.pid, proc.creation_filetime.unwrap_or(0))
 }
 
 fn probe_cdp_direct(

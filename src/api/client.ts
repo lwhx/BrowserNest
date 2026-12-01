@@ -82,6 +82,7 @@ export interface ProfileDetailPage {
   error_count: number;
   locked_count: number;
   running_count: number;
+  active_profiles?: ProfileDetail[];
   active_running?: ProfileDetail | null;
 }
 
@@ -369,6 +370,9 @@ export const api = {
   getStorageInfo: () => invoke<StorageInfo>("get_storage_info"),
   getEligibleVolumes: () => invoke<EligibleVolume[]>("get_eligible_volumes"),
   getInitError: () => invoke<string | null>("get_init_error"),
+  backupMetadataDatabase: () => invoke<string>("backup_metadata_database"),
+  restoreMissingMetadataDatabase: () =>
+    invoke<StorageInfo | null>("restore_missing_metadata_database"),
   configureDataRoot: (path?: string | null) =>
     invoke<StorageInfo | null>("configure_data_root", { path: path || null }),
   setCdpPort: (port: number) => invoke<number>("set_cdp_port", { port }),

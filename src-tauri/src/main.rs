@@ -136,6 +136,8 @@ fn main() {
             commands::get_eligible_volumes,
             commands::get_init_error,
             commands::configure_data_root,
+            commands::backup_metadata_database,
+            commands::restore_missing_metadata_database,
             commands::set_cdp_port,
             commands::set_minimize_to_tray,
             commands::query_cli_path_status,
@@ -263,7 +265,7 @@ fn setup_tray(
     let core_for_quit = Arc::clone(&core_slot);
 
     let mut tray_builder = TrayIconBuilder::new()
-        .tooltip("BrowserNest（单开 Brave + 本地 AI CDP）")
+        .tooltip("BrowserNest（Brave 多环境管理 · 本地 CDP）")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_tray_icon_event(move |tray, event| {

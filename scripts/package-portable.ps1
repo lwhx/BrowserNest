@@ -1,168 +1,335 @@
 ﻿<#
 .SYNOPSIS
-    BrowserNest 一键绿色便携打包与用户 PATH 注册脚本。
+    BrowserNest 便携打包与事务化升级脚本。
 
 .DESCRIPTION
-    1. 自动构建前端与 Release 版 browsernest.exe、browsernest-cli.exe；
-    2. 将两份可执行文件打包输出到目标便携目录（默认 .\release-bundle）；
-    3. 可选将便携目录注册到当前用户 PATH（方便任意终端与 AI Skill 直接执行 browsernest-cli），
-       并在桌面创建 BrowserNest 主程序快捷方式。
+    构建阶段（-SkipBuild 可跳过）：
+      1. npm run build（前端静态资源）
+      2. cargo build --release -p browsernest-cli（先于 GUI）
+      3. cargo build --release -p browsernest（Tauri GUI）
+    部署阶段（事务化，目标目录中的 data\ 永不被触碰）：
+      - 以“版本对”方式同时替换 browsernest.exe 与 browsernest-cli.exe，
+        并同步维护 SHA256SUMS.txt；
+      - 替换前先把当前文件快照写入 .browsernest-pregrade\journal.json（记录每个文件的
+        升级前/升级后 SHA-256），再逐个文件原子替换；
+      - 任何一步失败都按快照回滚，绝不留下新旧混合版本；
+      - 进程被中断后再次执行或显式 -Recover，都会依据快照确定性地恢复到升级前状态；
+      - -Rollback 显式回到上一版本对；若升级前某个文件不存在，回滚后它仍不存在。
+
+.PARAMETER OutDir
+    便携目录，默认 .\release-bundle。
+
+.PARAMETER SkipBuild
+    跳过构建，直接使用 Cargo target\release 下已有产物。
+
+.PARAMETER AddToPath
+    将便携目录加入当前用户 PATH。
+
+.PARAMETER CreateDesktopShortcut
+    在桌面创建 BrowserNest 主程序快捷方式。
+
+.PARAMETER Recover
+    不构建、不部署，仅依据快照完成被中断的升级（恢复到升级前状态）。
+
+.PARAMETER Rollback
+    显式回滚到上一版本对。
 
 .EXAMPLE
     .\scripts\package-portable.ps1 -OutDir "E:\Apps\BrowserNest" -AddToPath -CreateDesktopShortcut
+
+.EXAMPLE
+    .\scripts\package-portable.ps1 -OutDir "E:\Apps\BrowserNest" -Recover
+
+.EXAMPLE
+    .\scripts\package-portable.ps1 -OutDir "E:\Apps\BrowserNest" -Rollback
 #>
+[CmdletBinding(DefaultParameterSetName = 'Deploy')]
 param(
-    [string]$OutDir = "",
-    [switch]$SkipBuild,
-    [switch]$AddToPath,
-    [switch]$CreateDesktopShortcut
+    [string]$OutDir = '',
+    [Parameter(ParameterSetName = 'Deploy')][switch]$SkipBuild,
+    [Parameter(ParameterSetName = 'Deploy')][switch]$AddToPath,
+    [Parameter(ParameterSetName = 'Deploy')][switch]$CreateDesktopShortcut,
+    [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$Recover,
+    [Parameter(Mandatory, ParameterSetName = 'Rollback')][switch]$Rollback
 )
 
-$ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
-if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot "release-bundle"
+$ErrorActionPreference = 'Stop'
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'release-bundle' }
+
+$guiName = 'browsernest.exe'
+$cliName = 'browsernest-cli.exe'
+$sumsName = 'SHA256SUMS.txt'
+$pairNames = @($guiName, $cliName)
+$managedNames = @($guiName, $cliName, $sumsName)
+$stageDirName = '.browsernest-stage'
+$pendingDirName = '.browsernest-upgrade'
+$previousDirName = '.browsernest-previous'
+$retiredDirName = '.browsernest-retired'
+$lockName = '.browsernest-upgrade.lock'
+
+# ------------------------------------------------------------------ 基础工具
+
+function Get-FileSha([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular file at $Path."
+    }
+    (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
-Push-Location $RepoRoot
-try {
-    if (-not $SkipBuild) {
-        Write-Host "== 1. 构建前端静态资源..." -ForegroundColor Cyan
-        npm run build
-        if ($LASTEXITCODE -ne 0) { throw "前端构建失败" }
+function Write-DurableText([string]$Path, [string]$Text) {
+    $file = [IO.File]::Open($Path, 'Create', 'Write', 'None')
+    try {
+        $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+        $file.Write($bytes, 0, $bytes.Length)
+        $file.Flush($true)
+    } finally { $file.Dispose() }
+}
 
-        Write-Host "== 2. 构建 Release 版 browsernest.exe 与 browsernest-cli.exe..." -ForegroundColor Cyan
-        cargo build --release --workspace
-        if ($LASTEXITCODE -ne 0) { throw "Rust Release 编译失败" }
-    }
-
-    $GuiExe = Join-Path $RepoRoot "target\release\browsernest.exe"
-    $CliExe = Join-Path $RepoRoot "target\release\browsernest-cli.exe"
-    if (-not (Test-Path $GuiExe) -or -not (Test-Path $CliExe)) {
-        throw "未找到 Release 编译产物，请先去掉 -SkipBuild 重新执行。"
-    }
-
-    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    $resolvedOutDir = (Resolve-Path $OutDir).Path.TrimEnd('\')
-
-    # Bug 15：部署前检查目标目录中无运行中主程序/CLI，避免覆盖失败留下混合版本
-    $running = Get-Process -Name "browsernest", "browsernest-cli" -ErrorAction SilentlyContinue | Where-Object {
+function Copy-Verified([string]$Source, [string]$Destination, [string]$Sha) {
+    $input = [IO.File]::OpenRead($Source)
+    try {
+        $output = [IO.File]::Open($Destination, 'Create', 'Write', 'None')
         try {
-            $p = $_.Path
-            $p -and $p.StartsWith($resolvedOutDir + '\', [System.StringComparison]::OrdinalIgnoreCase)
-        } catch {
-            $false
-        }
+            $input.CopyTo($output)
+            $output.Flush($true)
+        } finally { $output.Dispose() }
+    } finally { $input.Dispose() }
+    if ((Get-FileSha $Destination) -ne $Sha) { throw "SHA-256 verification failed for $Destination." }
+}
+
+function Remove-Workspace([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular directory at $Path."
+    }
+    [IO.Directory]::Delete($Path, $true)
+}
+
+function Assert-Closed([string]$Directory) {
+    $prefix = $Directory.TrimEnd('\') + '\'
+    $running = Get-Process -Name 'browsernest', 'browsernest-cli' -ErrorAction SilentlyContinue | Where-Object {
+        try { $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) }
+        catch { $false }
     }
     if ($running) {
-        throw "检测到目标目录 $resolvedOutDir 中仍有运行中的 browsernest/browsernest-cli 进程，请先退出后再升级，避免产生混合版本。"
+        throw "请先退出 $Directory 中正在运行的 browsernest / browsernest-cli 进程，再更换程序文件。"
     }
+}
 
-    # 两阶段暂存与失败自动回滚替换（绝不触碰目标目录中的 data\）
-    $stageDir = Join-Path $resolvedOutDir ".upgrade-staging-$([guid]::NewGuid().ToString('N'))"
-    $backupDir = Join-Path $resolvedOutDir ".upgrade-backup-$([guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-    $dstGui = Join-Path $resolvedOutDir "browsernest.exe"
-    $dstCli = Join-Path $resolvedOutDir "browsernest-cli.exe"
-    $movedOldGui = $false
-    $movedOldCli = $false
+# ------------------------------------------------------------------ 快照（journal）
 
+function New-UpgradeSnapshot([string]$ReleaseDir, [string]$StageDir, [string]$Destination) {
+    $beforeDir = [IO.Directory]::CreateDirectory((Join-Path $StageDir 'before')).FullName
+    $afterDir = [IO.Directory]::CreateDirectory((Join-Path $StageDir 'after')).FullName
+    $before = [ordered]@{}
+    $after = [ordered]@{}
+    foreach ($name in $managedNames) {
+        $installed = Join-Path $Destination $name
+        $sha = Get-FileSha $installed
+        $before[$name] = $sha
+        if ($null -ne $sha) { Copy-Verified $installed (Join-Path $beforeDir $name) $sha }
+    }
+    foreach ($name in $pairNames) {
+        $source = Join-Path $ReleaseDir $name
+        $sha = Get-FileSha $source
+        if ($null -eq $sha) { throw "缺少构建产物 $source，请去掉 -SkipBuild 重新构建。" }
+        $after[$name] = $sha
+        Copy-Verified $source (Join-Path $afterDir $name) $sha
+    }
+    $manifest = foreach ($name in $pairNames) { "$($after[$name])  $name" }
+    $manifestPath = Join-Path $afterDir $sumsName
+    Write-DurableText $manifestPath (($manifest -join "`r`n") + "`r`n")
+    $after[$sumsName] = Get-FileSha $manifestPath
+    $journal = [ordered]@{
+        version = 1
+        created = (Get-Date).ToUniversalTime().ToString('o')
+        before  = $before
+        after   = $after
+    }
+    Write-DurableText (Join-Path $StageDir 'journal.json') ($journal | ConvertTo-Json -Depth 5)
+}
+
+function Read-UpgradeSnapshot([string]$Workspace) {
+    $journalPath = Join-Path $Workspace 'journal.json'
+    if (-not (Test-Path -LiteralPath $journalPath)) { throw "快照缺少 journal.json：$Workspace" }
+    $journal = Get-Content -LiteralPath $journalPath -Raw | ConvertFrom-Json
+    if ($journal.version -ne 1) { throw "未知的快照版本：$($journal.version)" }
+    foreach ($side in @('before', 'after')) {
+        foreach ($name in $managedNames) {
+            $property = $journal.$side.PSObject.Properties[$name]
+            if ($null -eq $property) { throw "快照缺少 $side/$name 记录。" }
+            $value = $property.Value
+            if ($null -eq $value) {
+                if ($side -eq 'after') { throw "快照缺少 $side/$name 记录。" }
+                continue
+            }
+            if ($value -notmatch '^[a-f0-9]{64}$') { throw "快照中 $side/$name 的哈希非法。" }
+        }
+    }
+    $journal
+}
+
+function Assert-SnapshotConsistent([string]$Workspace, $Journal, [string]$Desired) {
+    $copyDir = Join-Path $Workspace $Desired
+    foreach ($name in $managedNames) {
+        $expected = $Journal.$Desired.$name
+        $copyPath = Join-Path $copyDir $name
+        if ($null -eq $expected) {
+            if (Test-Path -LiteralPath $copyPath) { throw "快照 $copyPath 与记录不一致。" }
+            continue
+        }
+        if ((Get-FileSha $copyPath) -ne $expected) { throw "快照校验失败：$copyPath" }
+    }
+}
+
+function Assert-Installable([string]$Destination, $Journal) {
+    foreach ($name in $managedNames) {
+        $current = Get-FileSha (Join-Path $Destination $name)
+        $before = $Journal.before.$name
+        $after = $Journal.after.$name
+        if ($current -ne $before -and $current -ne $after) {
+            throw "$(Join-Path $Destination $name) 内容既不是升级前版本也不是升级后版本，拒绝覆盖。"
+        }
+    }
+}
+
+function Set-InstalledSnapshot([string]$Destination, [string]$Workspace, $Journal, [string]$Desired) {
+    Assert-SnapshotConsistent $Workspace $Journal $Desired
+    $swap = Join-Path $Workspace 'swap.tmp'
+    foreach ($name in $managedNames) {
+        $target = Join-Path $Destination $name
+        $expected = $Journal.$Desired.$name
+        $current = Get-FileSha $target
+        if ($current -eq $expected) { continue }
+        if ($null -eq $expected) {
+            if (Test-Path -LiteralPath $target) { [IO.File]::Delete($target) }
+            continue
+        }
+        if (Test-Path -LiteralPath $swap) { [IO.File]::Delete($swap) }
+        Copy-Verified (Join-Path (Join-Path $Workspace $Desired) $name) $swap $expected
+        if ($null -eq $current) { [IO.File]::Move($swap, $target) }
+        else { [IO.File]::Replace($swap, $target, [NullString]::Value) }
+    }
+    foreach ($name in $managedNames) {
+        if ((Get-FileSha (Join-Path $Destination $name)) -ne $Journal.$Desired.$name) {
+            throw "写入后校验失败：$name"
+        }
+    }
+}
+
+# ------------------------------------------------------------------ 主流程
+
+Push-Location $repoRoot
+try {
+    $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+    [void][IO.Directory]::CreateDirectory($destination)
+    $stage = Join-Path $destination $stageDirName
+    $pending = Join-Path $destination $pendingDirName
+    $previous = Join-Path $destination $previousDirName
+    $retired = Join-Path $destination $retiredDirName
+
+    $lock = $null
     try {
-        $stgGui = Join-Path $stageDir "browsernest.exe"
-        $stgCli = Join-Path $stageDir "browsernest-cli.exe"
-        Copy-Item -Force $GuiExe $stgGui
-        Copy-Item -Force $CliExe $stgCli
+        try {
+            $lock = [IO.File]::Open((Join-Path $destination $lockName), 'OpenOrCreate', 'ReadWrite', 'None')
+        } catch {
+            throw "无法锁定 $destination，可能有另一个升级正在进行。$($_.Exception.Message)"
+        }
+        Assert-Closed $destination
 
-        # 校验暂存文件 SHA-256 与构建源一致
-        if ((Get-FileHash $GuiExe -Algorithm SHA256).Hash -ne (Get-FileHash $stgGui -Algorithm SHA256).Hash) {
-            throw "暂存校验失败：browsernest.exe 哈希不一致"
-        }
-        if ((Get-FileHash $CliExe -Algorithm SHA256).Hash -ne (Get-FileHash $stgCli -Algorithm SHA256).Hash) {
-            throw "暂存校验失败：browsernest-cli.exe 哈希不一致"
-        }
+        Remove-Workspace $stage
 
-        New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
-        if (Test-Path $dstGui) {
-            Move-Item -Force $dstGui (Join-Path $backupDir "browsernest.exe")
-            $movedOldGui = $true
-        }
-        if (Test-Path $dstCli) {
-            Move-Item -Force $dstCli (Join-Path $backupDir "browsernest-cli.exe")
-            $movedOldCli = $true
+        # 1. 存在未竟事务：先恢复到升级前状态
+        if (Test-Path -LiteralPath $pending) {
+            $journal = Read-UpgradeSnapshot $pending
+            Assert-Installable $destination $journal
+            Set-InstalledSnapshot $destination $pending $journal 'before'
+            Remove-Workspace $retired
+            Remove-Workspace $previous
+            [IO.Directory]::Move($pending, $previous)
+            Write-Host '已恢复被中断的升级，目标目录回到升级前版本。'
         }
 
-        Move-Item -Force $stgGui $dstGui
-        Move-Item -Force $stgCli $dstCli
+        if ($Recover) {
+            Write-Host '没有需要恢复的升级事务。'
+            return
+        }
 
-        # 全部替换成功后清理暂存与回滚备份
-        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
-        Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
-    } catch {
-        Write-Warning "升级替换过程中发生错误，正在自动回滚至原版本：$($_.Exception.Message)"
-        $rollbackOk = $true
-        if ($movedOldGui -and (Test-Path (Join-Path $backupDir "browsernest.exe"))) {
+        if ($Rollback) {
+            if (-not (Test-Path -LiteralPath $previous)) {
+                throw '没有可回滚的上一版本（首次安装后不存在上一版本）。'
+            }
+            $journal = Read-UpgradeSnapshot $previous
+            Assert-Installable $destination $journal
+            Set-InstalledSnapshot $destination $previous $journal 'before'
+            Write-Host '已回滚到上一版本对。'
+            return
+        }
+
+        # 2. 构建
+        if (-not $SkipBuild) {
+            Write-Host '== 构建 Release 产物（先 CLI 后 GUI）...'
+            npm run build:windows
+            if ($LASTEXITCODE -ne 0) { throw 'BrowserNest Release 构建失败。' }
+        }
+        $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or -not $metadata.target_directory) { throw '无法解析 Cargo target 目录。' }
+        $releaseDir = Join-Path $metadata.target_directory 'release'
+
+        # 3. 生成快照并原子替换
+        New-UpgradeSnapshot $releaseDir $stage $destination
+        Assert-Closed $destination
+        Remove-Workspace $pending
+        [IO.Directory]::Move($stage, $pending)
+        $journal = Read-UpgradeSnapshot $pending
+        try {
+            Set-InstalledSnapshot $destination $pending $journal 'after'
+            if (Test-Path -LiteralPath $previous) { [IO.Directory]::Move($previous, $retired) }
+            [IO.Directory]::Move($pending, $previous)
+            Remove-Workspace (Join-Path $previous 'after')
+            Remove-Workspace $retired
+        } catch {
+            $failure = $_
             try {
-                if (Test-Path $dstGui) { Remove-Item -Force $dstGui -ErrorAction Stop }
-                Move-Item -Force (Join-Path $backupDir "browsernest.exe") $dstGui -ErrorAction Stop
+                $rollbackJournal = Read-UpgradeSnapshot $pending
+                Set-InstalledSnapshot $destination $pending $rollbackJournal 'before'
+                Remove-Workspace $pending
+                Remove-Workspace $retired
             } catch {
-                $rollbackOk = $false
-                Write-Warning "回滚 browsernest.exe 失败，已保留备份目录：$backupDir"
+                throw "升级失败：$($failure.Exception.Message)；自动回滚也失败：$($_.Exception.Message)。请在 $destination 执行 -Recover。"
+            }
+            throw $failure
+        }
+
+        # 4. 可选：用户 PATH / 桌面快捷方式
+        if ($AddToPath) {
+            $entries = @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';' | Where-Object { $_.Trim() })
+            if (-not ($entries | Where-Object { $_.TrimEnd('\') -eq $destination.TrimEnd('\') })) {
+                [Environment]::SetEnvironmentVariable('Path', (($entries + $destination) -join ';'), 'User')
+                Write-Host "== 已将 $destination 加入当前用户 PATH。"
             }
         }
-        if ($movedOldCli -and (Test-Path (Join-Path $backupDir "browsernest-cli.exe"))) {
-            try {
-                if (Test-Path $dstCli) { Remove-Item -Force $dstCli -ErrorAction Stop }
-                Move-Item -Force (Join-Path $backupDir "browsernest-cli.exe") $dstCli -ErrorAction Stop
-            } catch {
-                $rollbackOk = $false
-                Write-Warning "回滚 browsernest-cli.exe 失败，已保留备份目录：$backupDir"
-            }
+        if ($CreateDesktopShortcut) {
+            $desktop = [Environment]::GetFolderPath('Desktop')
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut((Join-Path $desktop 'BrowserNest.lnk'))
+            $shortcut.TargetPath = Join-Path $destination $guiName
+            $shortcut.WorkingDirectory = $destination
+            $shortcut.Description = 'BrowserNest - 非 C 盘独立 Brave 环境管理器'
+            $shortcut.Save()
+            Write-Host "== 已创建桌面快捷方式。"
         }
-        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
-        if ($rollbackOk) {
-            Remove-Item -Recurse -Force $backupDir -ErrorAction SilentlyContinue
-        }
-        throw
+
+        Write-Host "便携打包完成：$destination"
+        Get-ChildItem -LiteralPath $destination -Force | Where-Object { $_.Name -notlike '.*' } |
+            Select-Object Name, Length | Format-Table -AutoSize
+    } finally {
+        if ($lock) { $lock.Dispose() }
     }
-
-    # 输出 SHA-256 校验值清单
-    $hashes = @(
-        Get-FileHash $dstGui -Algorithm SHA256
-        Get-FileHash $dstCli -Algorithm SHA256
-    ) | ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path -Leaf $_.Path)" }
-    Set-Content -Path (Join-Path $resolvedOutDir "SHA256SUMS.txt") -Value $hashes -Encoding UTF8
-
-    if ($AddToPath) {
-        $resolvedOut = (Resolve-Path $OutDir).Path.TrimEnd('\')
-        $curUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        $entries = @()
-        if ($curUserPath) {
-            $entries = $curUserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-        }
-        $exists = $entries | Where-Object { $_.TrimEnd('\').ToLowerInvariant() -eq $resolvedOut.ToLowerInvariant() }
-        if (-not $exists) {
-            $newPath = ($entries + $resolvedOut) -join ';'
-            [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-            Write-Host "== 已将 $resolvedOut 加入当前用户 PATH（新开的终端/AI 立即生效）" -ForegroundColor Green
-        } else {
-            Write-Host "== $resolvedOut 已在当前用户 PATH 中，跳过重复添加。" -ForegroundColor Yellow
-        }
-    }
-
-    if ($CreateDesktopShortcut) {
-        $desktop = [Environment]::GetFolderPath("Desktop")
-        $lnk = Join-Path $desktop "BrowserNest.lnk"
-        $ws = New-Object -ComObject WScript.Shell
-        $sc = $ws.CreateShortcut($lnk)
-        $sc.TargetPath = (Join-Path (Resolve-Path $OutDir).Path "browsernest.exe")
-        $sc.WorkingDirectory = (Resolve-Path $OutDir).Path
-        $sc.Description = "BrowserNest - 非 C 盘独立 Brave 环境管理器"
-        $sc.Save()
-        Write-Host "== 已创建桌面快捷方式：$lnk" -ForegroundColor Green
-    }
-
-    Write-Host "`n打包完成！产物目录：$OutDir" -ForegroundColor Green
-    Get-ChildItem $OutDir | Select-Object Name,Length,LastWriteTime | Format-Table -AutoSize
 } finally {
     Pop-Location
 }

@@ -10,7 +10,7 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,13 +22,38 @@ jobs:
           components: clippy
       - run: npm ci
       - run: npm run build
-      - run: cargo test --locked -p browsernest-protocol -p browsernest-core -p browsernest-cli
+      # Sequenced CLI-then-GUI build: the GUI crate's build.rs must never depend on a sibling crate's artifact
       - run: cargo build --locked --release -p browsernest-cli
+      - run: cargo build --locked --release -p browsernest
+      # Regression guard: a generic workspace build must not require a prebuilt sibling artifact
+      - run: cargo build --locked --release --workspace
+      - run: cargo test --locked -p browsernest-protocol -p browsernest-core -p browsernest-cli
       - run: cargo check --locked --workspace --all-targets
       - run: cargo clippy --locked --workspace --all-targets
-      - run: .\scripts\package-portable.ps1
-        shell: powershell
+      # Transactional portable upgrade regression (synthetic fixtures only, no admin, disposable dir)
+      - run: npm run test:packaging
+        shell: pwsh
+      # Canonical portable pack step, reusing the artifacts built above
+      - run: npm run package:portable -- -SkipBuild
+        shell: pwsh
+      # Canonical NSIS pack step (currentUser-only overlay config, --ci --no-sign, no admin install)
+      - run: npm run package:nsis -- -SkipBuild
+        shell: pwsh
+      # The installer must place the CLI next to the main executable (core resolves <exe dir>\browsernest-cli.exe)
+      - name: Verify NSIS installer ships the CLI as a sibling of the main executable
+        shell: pwsh
+        run: |
+          $nsi = Get-ChildItem -Path target\release\nsis -Recurse -Filter installer.nsi | Select-Object -First 1
+          if (-not $nsi) { throw 'installer.nsi not found' }
+          $content = Get-Content -LiteralPath $nsi.FullName -Raw
+          if ($content -notmatch 'INSTALLMODE "currentUser"') { throw 'installMode must be currentUser' }
+          if ($content -notmatch 'oname=browsernest-cli\.exe') { throw 'browsernest-cli.exe must be installed next to the main executable' }
+          if ($content -notmatch 'RequestExecutionLevel user') { throw 'installer must not require elevation' }
       - uses: actions/upload-artifact@v4
         with:
-          name: browsernest-windows-test-bundle
+          name: browsernest-windows-portable
           path: release-bundle/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browsernest-windows-nsis
+          path: target/release/bundle/nsis/

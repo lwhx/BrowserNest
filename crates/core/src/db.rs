@@ -7,7 +7,7 @@ use crate::validation::{
 use browsernest_protocol::{
     ActivityLogEntry, ErrorCode, ProfileLifecycle, ProfileStatus, DEFAULT_CDP_PORT,
 };
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -108,7 +108,7 @@ pub struct ProfilePageResult {
 }
 
 /// 当前核心支持的最高 SQLite Schema 版本（拒绝降级打开更高版本的数据库以防损坏，Bug 13）
-pub const CURRENT_DB_SCHEMA_VERSION: i64 = 8;
+pub const CURRENT_DB_SCHEMA_VERSION: i64 = 9;
 
 /// SQLite 仓储封装（复用单一已初始化 PRAGMA 与语句缓存的持久化长连接，避免高频开关文件句柄与重复解析 schema）
 pub struct Database {
@@ -118,7 +118,18 @@ pub struct Database {
 impl Database {
     /// 打开并初始化数据库（支持无损顺序升级，拒绝打开高于当前支持版本的数据库）
     pub fn open(db_path: &Path) -> CoreResult<Self> {
-        let mut conn = Connection::open(db_path)?;
+        Self::initialize(Connection::open(db_path)?)
+    }
+
+    pub(crate) fn open_existing(db_path: &Path) -> CoreResult<Self> {
+        crate::storage::require_metadata_db(db_path)?;
+        Self::initialize(Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?)
+    }
+
+    fn initialize(mut conn: Connection) -> CoreResult<Self> {
         conn.set_prepared_statement_cache_capacity(64);
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -365,9 +376,80 @@ impl Database {
                 tx.finish()?;
             }
         }
+        let ver_after_v8: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if ver_after_v8 < 9 {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let locked_ver: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            if locked_ver < 9 {
+                tx.execute_batch(
+                    "CREATE TABLE pending_operations_v9 (
+                     operation_id TEXT PRIMARY KEY NOT NULL,
+                     profile_id TEXT NOT NULL REFERENCES profiles(id),
+                     kind TEXT NOT NULL CHECK (kind IN ('create','delete','restore_trash','swap_snapshot','purge_trash','purge_snapshot','restore_backup')),
+                     phase TEXT NOT NULL CHECK (phase IN (
+                         'db_reserved','dirs_created','prefs_seeded',
+                         'verified_stopped','moving_to_trash','moved',
+                         'moving_from_trash','moved_to_profiles',
+                         'swapping_snapshot','snapshot_moved_old','snapshot_swapped',
+                         'purge_intent_recorded','purge_staged','purge_removed',
+                         'replacement_ready',
+                         'committed'
+                     )),
+                     target_path TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     last_error TEXT
+                 );
+                 INSERT INTO pending_operations_v9 (
+                     operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+                 )
+                 SELECT operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+                 FROM pending_operations;
+                 DROP TABLE pending_operations;
+                 ALTER TABLE pending_operations_v9 RENAME TO pending_operations;
+                 CREATE INDEX IF NOT EXISTS idx_pending_operations_profile_updated
+                     ON pending_operations(profile_id, updated_at DESC);
+                 PRAGMA user_version = 9;",
+                )?;
+            }
+            tx.commit()?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    pub(crate) fn open_read_only(path: &Path) -> CoreResult<Connection> {
+        crate::storage::require_metadata_db(path)?;
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    pub(crate) fn validate_metadata_schema(conn: &Connection) -> CoreResult<()> {
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !(1..=CURRENT_DB_SCHEMA_VERSION).contains(&version) {
+            return Err(CoreError::new(ErrorCode::IncompatibleProtocol, format!("不支持元数据库结构版本 v{version}。")));
+        }
+        conn.prepare("SELECT id, name, name_key, default_url, theme_color, locked, lifecycle, created_at, updated_at, last_opened_at, deleted_at FROM profiles")?;
+        conn.prepare("SELECT profile_id, generation_id, pid, process_created_at, executable_path, windows_session_id, cdp_port, last_known_state, updated_at FROM sessions")?;
+        conn.prepare("SELECT operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error FROM pending_operations")?;
+        conn.prepare("SELECT key, value FROM settings")?;
+        if version >= 3 {
+            conn.prepare("SELECT profile_id, label, label_key, created_at FROM profile_accounts")?;
+        }
+        if version >= 4 {
+            conn.prepare("SELECT id, source, action, profile_id, profile_name, success, detail, created_at FROM activity_logs")?;
+            conn.prepare("SELECT pinned FROM profiles")?;
+        }
+        if version >= 2 { conn.prepare("SELECT notes FROM profiles")?; }
+        if version >= 5 { conn.prepare("SELECT trash_dir_name FROM profiles")?; }
+        if version >= 8 { conn.prepare("SELECT search_notes_key FROM profiles")?; }
+        Ok(())
+    }
+
+    pub(crate) fn read_setting(conn: &Connection, key: &str) -> CoreResult<Option<String>> {
+        Ok(conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| row.get(0)).optional()?)
     }
 
     /// 纯只读模式打开已有数据库查看活动/未删除环境（不建表、不执行 schema 升级、绝不写盘，Bug 14）
@@ -704,21 +786,10 @@ impl Database {
                     next_cursor: None,
                 });
             }
-            if ids.len() > 500 {
-                return Err(CoreError::new(
-                    ErrorCode::InvalidArgument,
-                    "ids_filter 一次最多指定 500 个 UUID。",
-                ));
-            }
-            let mut norm_ids = Vec::with_capacity(ids.len());
-            for raw_id in ids {
-                norm_ids.push(validate_uuid(raw_id)?);
-            }
-            let placeholders = vec!["?"; norm_ids.len()].join(", ");
-            filter_clauses.push(format!("id IN ({placeholders})"));
-            for nid in norm_ids {
-                filter_params.push(SqlValue::Text(nid));
-            }
+            let norm_ids = ids.iter().map(|id| validate_uuid(id)).collect::<CoreResult<Vec<_>>>()?;
+            // 运行环境集合通过单个 JSON 参数绑定，避免 SQLite 占位符数量约束。
+            filter_clauses.push("id IN (SELECT value FROM json_each(?))".to_string());
+            filter_params.push(SqlValue::Text(serde_json::to_string(&norm_ids)?));
         }
 
         if let Some(ref raw_search) = validated_search {
@@ -1429,6 +1500,61 @@ impl Database {
              ) VALUES (?1, ?2, 'swap_snapshot', 'swapping_snapshot', ?3, ?4, ?4, NULL)",
             params![operation_id, profile_id, journal_payload, now],
         )?;
+        Ok(())
+    }
+
+    /// 阶段 1（彻底清理）：先持久化清理意图（target_path 为回收站内相对目录名），目录分离暂存与删除均以此为依据
+    pub(crate) fn begin_purge_operation(&self, profile_id: &str, operation_id: &str, kind: &str, target_name: &str) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let conn = self.connect()?;
+        conn.execute(
+            "INSERT INTO pending_operations (
+                operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+             ) VALUES (?1, ?2, ?3, 'purge_intent_recorded', ?4, ?5, ?5, NULL)",
+            params![operation_id, profile_id, kind, target_name, now],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_data_replacement(
+        &self, profile_id: &str, operation_id: &str, kind: &str, journal: &str,
+    ) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        self.connect()?.execute(
+            "INSERT INTO pending_operations (
+                operation_id, profile_id, kind, phase, target_path, created_at, updated_at, last_error
+             ) VALUES (?1, ?2, ?3, 'replacement_ready', ?4, ?5, ?5, NULL)",
+            params![operation_id, profile_id, kind, journal, now],
+        )?;
+        Ok(())
+    }
+
+    /// 完成彻底清理事务：转为不可逆终态 `purged`、清空 `trash_dir_name` 并原子移除意图与孤立账号标签
+    pub fn commit_purge_trash(&self, profile_id: &str, operation_id: &str) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE profiles SET lifecycle = 'purged', trash_dir_name = NULL, updated_at = ?1 WHERE id = ?2 AND lifecycle = 'deleted'",
+            params![now, profile_id],
+        )?;
+        tx.execute("DELETE FROM pending_operations WHERE operation_id = ?1", params![operation_id])?;
+        tx.execute("DELETE FROM profile_accounts WHERE profile_id = ?1", params![profile_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 完成冷备份恢复事务：故障环境恢复 active 并移除意图（目录切换已生效后的终态提交）
+    pub(crate) fn commit_data_replacement(&self, profile_id: &str, operation_id: &str) -> CoreResult<()> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE profiles SET lifecycle = 'active', updated_at = ?1 WHERE id = ?2 AND lifecycle = 'error'",
+            params![now, profile_id],
+        )?;
+        tx.execute("DELETE FROM pending_operations WHERE operation_id = ?1", params![operation_id])?;
+        tx.commit()?;
         Ok(())
     }
 

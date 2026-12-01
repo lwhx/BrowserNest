@@ -50,6 +50,98 @@ pub fn find_available_cdp_port_avoiding(
     fallback
 }
 
+const CDP_PORT_COOLDOWN: Duration = Duration::from_secs(30);
+pub(crate) const CDP_PORT_OFFSETS: u16 = 20;
+
+/// 记录本实例正在启动或刚释放的端口。已运行进程的端口由实时枚举提供。
+#[derive(Default)]
+pub(crate) struct CdpPortPool {
+    // None 表示启动中预留，Some 表示冷却截止时间。
+    ports: std::sync::Mutex<std::collections::HashMap<u16, Option<Instant>>>,
+    observed: std::sync::Mutex<std::collections::HashMap<u16, (u32, u64)>>,
+}
+
+impl CdpPortPool {
+    /// 实时枚举确认一个曾使用端口的进程退出后，冷却该端口。
+    pub(crate) fn observe(&self, current: impl IntoIterator<Item = (u16, (u32, u64))>) {
+        if let Ok(mut observed) = self.observed.lock() {
+            let current: std::collections::HashMap<_, _> = current.into_iter().collect();
+            for (port, identity) in observed.iter() {
+                if current.get(port) != Some(identity) {
+                    self.cool_down(*port);
+                }
+            }
+            *observed = current;
+        }
+    }
+
+    pub(crate) fn record_running(&self, port: u16, pid: u32, created: Option<u64>) {
+        if let (Some(created), Ok(mut observed)) = (created, self.observed.lock()) {
+            observed.insert(port, (pid, created));
+        }
+    }
+
+    pub(crate) fn record_closed(&self, port: u16) {
+        if let Ok(mut observed) = self.observed.lock() {
+            observed.remove(&port);
+        }
+        self.cool_down(port);
+    }
+    pub(crate) fn find(&self, preferred: u16, occupied: &[u16], is_busy: impl FnMut(u16) -> bool) -> Option<u16> {
+        self.select(preferred, occupied, is_busy, false)
+    }
+
+    pub(crate) fn reserve(&self, preferred: u16, occupied: &[u16], is_busy: impl FnMut(u16) -> bool) -> Option<CdpPortReservation<'_>> {
+        let port = self.select(preferred, occupied, is_busy, true)?;
+        Some(CdpPortReservation { pool: self, port, launched: false })
+    }
+
+    fn select(&self, preferred: u16, occupied: &[u16], mut is_busy: impl FnMut(u16) -> bool, reserve: bool) -> Option<u16> {
+        let mut ports = self.ports.lock().ok()?;
+        let now = Instant::now();
+        ports.retain(|_, until| until.is_none_or(|until| now < until));
+        let end = preferred.saturating_add(CDP_PORT_OFFSETS);
+        let port = (preferred.max(1024)..=end)
+            .find(|port| !ports.contains_key(port) && !occupied.contains(port) && !is_busy(*port))?;
+        if reserve {
+            ports.insert(port, None);
+        }
+        Some(port)
+    }
+
+    pub(crate) fn cool_down(&self, port: u16) {
+        if let Ok(mut ports) = self.ports.lock() {
+            ports.insert(port, Some(Instant::now() + CDP_PORT_COOLDOWN));
+        }
+    }
+}
+
+pub(crate) struct CdpPortReservation<'a> {
+    pool: &'a CdpPortPool,
+    port: u16,
+    launched: bool,
+}
+
+impl CdpPortReservation<'_> {
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub(crate) fn mark_launched(&mut self) {
+        self.launched = true;
+    }
+}
+
+impl Drop for CdpPortReservation<'_> {
+    fn drop(&mut self) {
+        if self.launched {
+            self.pool.cool_down(self.port);
+        } else if let Ok(mut ports) = self.pool.ports.lock() {
+            ports.remove(&self.port);
+        }
+    }
+}
+
 // Windows TCP owner table: IPv4 listener rows are six DWORDs (state, local
 // address/port, remote address/port, owning PID). Use a bounded aligned buffer.
 #[link(name = "iphlpapi")]
@@ -199,32 +291,40 @@ pub fn probe_cdp_version(port: u16, timeout: Duration) -> Option<CdpVersionInfo>
 }
 
 /// 经由已核验 PID 归属的本地受控 CDP WebSocket 发送 `Browser.close` 命令实现无窗口后台进程优雅退出（Bug 05）
-pub fn send_cdp_browser_close(port: u16, pid: u32, timeout: Duration) -> bool {
+pub(crate) fn send_cdp_browser_close(
+    port: u16,
+    pid: u32,
+    timeout: Duration,
+    still_alive: impl Fn() -> bool,
+) -> Result<(), &'static str> {
+    if timeout.is_zero() || !still_alive() {
+        return Err("process_exited_or_deadline_elapsed");
+    }
     let deadline = Instant::now() + timeout;
     let Some(info) = probe_verified_cdp_version(port, pid, timeout.min(Duration::from_secs(2)))
     else {
-        return false;
+        return Err("endpoint_not_verified");
     };
     let Some(ws_url) = info.web_socket_debugger_url else {
-        return false;
+        return Err("endpoint_missing");
     };
     let prefix = format!("ws://{CDP_LOOPBACK_HOST}:{port}");
     let Some(ws_path) = ws_url.strip_prefix(&prefix) else {
-        return false;
+        return Err("endpoint_invalid");
     };
     if !ws_path.starts_with("/devtools/browser/") || !listener_owned_by(port, pid) {
-        return false;
+        return Err("listener_changed");
     }
 
     let Ok(addr) = format!("{CDP_LOOPBACK_HOST}:{port}").parse::<SocketAddr>() else {
-        return false;
+        return Err("address_invalid");
     };
     let remain = deadline.saturating_duration_since(Instant::now());
     if remain.is_zero() {
-        return false;
+        return Err("deadline_elapsed");
     }
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, remain) else {
-        return false;
+        return Err("connection_failed");
     };
     let _ = stream.set_read_timeout(Some(remain.min(Duration::from_secs(2))));
     let _ = stream.set_write_timeout(Some(remain.min(Duration::from_secs(2))));
@@ -239,7 +339,7 @@ pub fn send_cdp_browser_close(port: u16, pid: u32, timeout: Duration) -> bool {
          Sec-WebSocket-Version: 13\r\n\r\n"
     );
     if stream.write_all(handshake.as_bytes()).is_err() {
-        return false;
+        return Err("handshake_write_failed");
     }
 
     let mut hdr_buf = Vec::with_capacity(512);
@@ -247,27 +347,35 @@ pub fn send_cdp_browser_close(port: u16, pid: u32, timeout: Duration) -> bool {
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            return false;
+            return Err("handshake_timeout");
         }
         let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(1))));
         match stream.read(&mut tmp) {
-            Ok(0) => return false,
+            Ok(0) => return Err("peer_disconnected"),
             Ok(n) => {
                 hdr_buf.extend_from_slice(&tmp[..n]);
                 if find_header_end(&hdr_buf).is_some() {
                     break;
                 }
                 if hdr_buf.len() > 8192 {
-                    return false;
+                    return Err("handshake_too_large");
                 }
             }
-            Err(_) => return false,
+            Err(_) => return Err("handshake_read_failed"),
         }
     }
     let hdr_str = String::from_utf8_lossy(&hdr_buf);
-    if !hdr_str.starts_with("HTTP/1.1 101") {
-        return false;
+    if !hdr_str.starts_with("HTTP/1.1 101 ") {
+        return Err("upgrade_not_accepted");
     }
+    if !still_alive() || !listener_owned_by(port, pid) {
+        return Err("listener_or_process_changed");
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("deadline_elapsed");
+    }
+    stream.set_write_timeout(Some(remaining)).map_err(|_| "socket_timeout_failed")?;
 
     // 2. 发送带客户端掩码的文本帧（FIN=1, opcode=0x1, MASK=1）执行 Browser.close
     let payload = br#"{"id":1,"method":"Browser.close"}"#;
@@ -280,10 +388,10 @@ pub fn send_cdp_browser_close(port: u16, pid: u32, timeout: Duration) -> bool {
         frame.push(b ^ mask[i % 4]);
     }
     if stream.write_all(&frame).is_err() {
-        return false;
+        return Err("frame_write_failed");
     }
-    let _ = stream.flush();
-    true
+    // Delivery only. The caller must check the original process handle for exit.
+    Ok(())
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -326,6 +434,29 @@ fn parse_cdp_http_response(raw: &[u8]) -> Option<CdpVersionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cdp_port_pool_skips_reserved_occupied_and_cooling_ports() {
+        let pool = CdpPortPool::default();
+        let first = pool.reserve(61000, &[61000], |_| false).unwrap();
+        assert_eq!(first.port(), 61001);
+        let second = pool.reserve(61000, &[61000], |port| port == 61002).unwrap();
+        assert_eq!(second.port(), 61003);
+        let mut first = first;
+        first.mark_launched();
+        drop(first);
+        pool.cool_down(61004);
+        assert_eq!(pool.find(61000, &[61000], |port| port == 61002), Some(61005));
+        assert_eq!(pool.find(61000, &[], |_| true), None);
+        pool.ports.lock().unwrap().insert(61001, Some(Instant::now() - CDP_PORT_COOLDOWN));
+        assert_eq!(pool.find(61000, &[61000], |_| false), Some(61001));
+        assert_eq!(pool.find(u16::MAX, &[u16::MAX], |_| false), None);
+        drop(second);
+        assert_eq!(pool.find(61003, &[], |_| false), Some(61003));
+        pool.record_running(61003, 7, Some(12));
+        pool.observe([]);
+        assert_eq!(pool.find(61003, &[], |_| false), Some(61005));
+    }
 
     #[test]
     fn test_websocket_endpoint_is_bound_to_expected_port() {

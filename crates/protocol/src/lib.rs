@@ -234,9 +234,12 @@ pub struct ProfileDetailPage {
     pub locked_count: usize,
     /// 运行中/后台环境总数
     pub running_count: usize,
-    /// 当前全局运行中/后台的活跃环境（跨页保持顶部单开横幅与切号提示准确）
+    /// 兼容旧客户端。恰好一个运行中或后台环境时返回。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_running: Option<ProfileDetail>,
+    /// 跨页的运行中、后台及启动中环境。
+    #[serde(default)]
+    pub active_profiles: Vec<ProfileDetail>,
 }
 
 /// 回收站中的已删除环境项（含独立健康状态，单条异常不再拖垮整个回收站列表，Bug 04）

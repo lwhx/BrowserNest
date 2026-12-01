@@ -16,18 +16,7 @@
     }
   },
   "bundle": {
-    "active": true,
-    "targets": ["nsis"],
-    "icon": ["icons/icon.ico", "icons/icon.png"],
-    "resources": {
-      "../target/release/browsernest-cli.exe": "browsernest-cli.exe"
-    },
-    "windows": {
-      "nsis": {
-        "installMode": "both",
-        "languages": ["SimpChinese", "English"],
-        "displayLanguageSelector": false
-      }
-    }
+    "active": false,
+    "icon": ["icons/icon.ico", "icons/icon.png"]
   }
 }

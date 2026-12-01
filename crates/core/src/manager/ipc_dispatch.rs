@@ -26,7 +26,8 @@ impl CoreManager {
             );
         }
 
-        // 查询历史/进行中 request_id 执行状态（区分 in_progress / completed / failed / not_found）
+        // 查询历史/进行中 request_id 执行状态（区分 in_progress / completed / failed / interrupted / not_found）
+        // 公开历史永远只返回脱敏副本：绝不暴露 lease_id 等租约凭证
         if req.method == "request.status" {
             let target_id = req
                 .params
@@ -40,22 +41,54 @@ impl CoreManager {
                         .to_payload(),
                 );
             }
-            return IpcResponse::ok(req.request_id, self.ipc_registry.query_status(target_id));
+            let mut status = match self.ipc_registry.query_status(&self.db, target_id) {
+                Ok(status) => status,
+                Err(e) => return IpcResponse::err(req.request_id, e.to_payload()),
+            };
+            // 仅当同进程内仍持有原始打开响应且端点实时核验通过时，才附带连接信息
+            if status["method"] == "profile.open" && status["state"] == "completed" {
+                let live = self.ipc_registry.cached_open(target_id);
+                match live {
+                    Some(cached) if cached.error.is_none()
+                        && cached.result.as_ref().is_some_and(|v| self.cached_open_endpoint_is_current(v)) =>
+                    {
+                        status["cached_response"]["result"] = cached.result.unwrap_or(Value::Null);
+                        status["connection_expired"] = json!(false);
+                    }
+                    _ => {
+                        if let Some(fields) = status["cached_response"]["result"].as_object_mut() {
+                            fields.remove("cdp_url");
+                            fields.remove("ws_endpoint");
+                            fields.remove("cdp_host");
+                            fields.remove("cdp_port");
+                        }
+                        status["connection_expired"] = json!(true);
+                    }
+                }
+            }
+            return IpcResponse::ok(req.request_id, status);
         }
 
-        // Bug 02 & 09：执行前原子占位 `in_progress` 并比对 method + canonical(params) 指纹
+        // Bug 02 & 09：执行前原子占位并比对 method + canonical(params) 指纹（同时落盘，供重启后判定 interrupted）
         let should_track = matches!(
             req.method.as_str(),
             "profile.open" | "profile.close" | "lease.acquire" | "lease.heartbeat" | "lease.release"
         );
         if should_track {
-            match self
-                .ipc_registry
-                .begin_or_replay(&req.request_id, &req.method, &req.params)
-            {
-                BeginDecision::Proceed => {}
-                BeginDecision::Replay(cached) => return cached,
-                BeginDecision::Reject(err) => return IpcResponse::err(req.request_id, err),
+            match self.ipc_registry.begin(&self.db, &req) {
+                Ok(BeginDecision::Proceed) => {}
+                Ok(BeginDecision::Replay(cached)) => {
+                    if req.method == "profile.open" && cached.error.is_none()
+                        && !cached.result.as_ref().is_some_and(|v| self.cached_open_endpoint_is_current(v))
+                    {
+                        return IpcResponse::err(req.request_id, CoreError::new(
+                            ErrorCode::StateUnknown,
+                            "原打开请求已完成，但原会话的 CDP 连接已经失效。请按 UUID 重新核验。",
+                        ).with_details(json!({"original_request_completed": true})).to_payload());
+                    }
+                    return cached;
+                }
+                Err(e) => return IpcResponse::err(req.request_id, e.to_payload()),
             }
         }
 
@@ -91,24 +124,34 @@ impl CoreManager {
                     .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
             }
 
-            "profile.active" => self.get_active_profile(),
+            "profile.active" => (|| -> CoreResult<Value> {
+                let all = parse_optional_bool_param(&req.params, "all")?.unwrap_or(false);
+                let page = parse_optional_usize_param(&req.params, "page")?;
+                let limit = parse_optional_usize_param(&req.params, "limit")?;
+                if all {
+                    self.get_active_profiles(page, limit)
+                } else if page.is_some() || limit.is_some() {
+                    Err(CoreError::new(
+                        ErrorCode::InvalidArgument,
+                        "参数 `page` 和 `limit` 仅可在 `all` 为 true 时使用。",
+                    ))
+                } else {
+                    self.get_active_profile()
+                }
+            })(),
 
             "system.doctor" => self.run_doctor(),
 
-            "profile.open" => {
+            "profile.open" => (|| -> CoreResult<Value> {
                 let switch = req
                     .params
                     .get("switch")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let expected_running_id = req
-                    .params
-                    .get("expected_running_id")
-                    .and_then(|v| v.as_str());
-                let expected_running_generation_id = req
-                    .params
-                    .get("expected_running_generation_id")
-                    .and_then(|v| v.as_str());
+                let expected_running_id =
+                    parse_optional_str_param(&req.params, "expected_running_id")?;
+                let expected_running_generation_id =
+                    parse_optional_str_param(&req.params, "expected_running_generation_id")?;
                 let lease_id = req.params.get("lease_id").and_then(|v| v.as_str());
                 if let Some(name) = req
                     .params
@@ -137,7 +180,7 @@ impl CoreManager {
                     )
                     .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
                 }
-            }
+            })(),
 
             "profile.close" => {
                 let current = req
@@ -147,8 +190,11 @@ impl CoreManager {
                     .unwrap_or(false);
                 let lease_id = req.params.get("lease_id").and_then(|v| v.as_str());
                 if current {
-                    self.close_current_running_profile_guarded(lease_id, "cli")
-                        .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
+                    // `--current` 的目标在 op_lock 内解析后立即固定到请求日志：重放绝不重新选择目标
+                    self.close_current_running_profile_pinned(lease_id, "cli", |target| {
+                        self.ipc_registry.pin_target(&self.db, &req.request_id, target)
+                    })
+                    .and_then(|v| serde_json::to_value(v).map_err(CoreError::from))
                 } else if let Some(name) = req
                     .params
                     .get("name")
@@ -208,13 +254,27 @@ impl CoreManager {
                 self.release_lease(lease_id)
             }
 
-            "lease.status" => self.get_lease_status().map(|opt| {
-                json!({
-                    "ok": true,
-                    "active": opt.is_some(),
-                    "lease": opt,
-                })
-            }),
+            "lease.status" => (|| -> CoreResult<Value> {
+                let all = parse_optional_bool_param(&req.params, "all")?.unwrap_or(false);
+                if all {
+                    let items = self.get_lease_statuses()?;
+                    let result = json!({ "ok": true, "total": items.len(), "items": items });
+                    check_json_byte_limit(&result, MAX_FRAME_SIZE - 32 * 1024).map_err(|err| {
+                        if err.code == ErrorCode::ResponseTooLarge {
+                            CoreError::new(
+                                ErrorCode::ResponseTooLarge,
+                                "活动租约列表超过 1 MiB 协议帧安全上限。",
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                    Ok(result)
+                } else {
+                    let lease = self.get_lease_status()?;
+                    Ok(json!({ "ok": true, "active": lease.is_some(), "lease": lease }))
+                }
+            })(),
 
             "ui.activate" => {
                 let activated = on_ui_activate();
@@ -232,9 +292,46 @@ impl CoreManager {
             Err(e) => IpcResponse::err(req.request_id.clone(), e.to_payload()),
         };
         if should_track {
-            self.ipc_registry.finish(&req.request_id, &response);
+            if let Err(e) = self.ipc_registry.finish(&self.db, &req, &response) {
+                tracing::error!("持久化 IPC 请求终态失败: {}", e.message);
+                return IpcResponse::err(req.request_id, CoreError::new(
+                    ErrorCode::StateUnknown, "请求结果无法写入日志，实际效果未知。请通过 request-status 查询。",
+                ).to_payload());
+            }
         }
         response
+    }
+
+    /// 历史打开请求仍保持幂等。仅在原代次和端点实时核验通过时重放连接信息。
+    fn cached_open_endpoint_is_current(&self, value: &Value) -> bool {
+        let verify = || -> Option<()> {
+            let opened: OpenResult = serde_json::from_value(value.clone()).ok()?;
+            let _guard = self.op_lock.lock().ok()?;
+            self.ensure_storage_online().ok()?;
+            let row = self.db.get_profile(&opened.id).ok()??;
+            if row.lifecycle != ProfileLifecycle::Active {
+                return None;
+            }
+            let directory = self.storage.profile_user_data_dir(&row.id);
+            check_no_reparse_points_in_ancestors(&directory).ok()?;
+            let all = enumerate_current_session_brave_processes().ok()?;
+            let identity = self.process_identity();
+            let occupants = all.iter().filter(|proc| process_uses_profile_dir(proc, &directory));
+            let proc = unique_profile_main(occupants, &directory, &identity)?;
+            let handle = BraveExitHandle::open(proc).ok()?;
+            if handle.exited().ok()? || proc.cdp_port != Some(opened.cdp_port)
+                || opened.generation_id.as_deref() != Some(&self.verified_running_generation(&row.id, proc).ok()?)
+            {
+                return None;
+            }
+            let endpoint = probe_verified_cdp_version(opened.cdp_port, proc.pid, Duration::from_millis(500))?
+                .web_socket_debugger_url?;
+            if handle.exited().ok()? {
+                return None;
+            }
+            (endpoint == opened.ws_endpoint).then_some(())
+        };
+        verify().is_some()
     }
 
     pub(super) fn require_brave_exe(&self) -> CoreResult<String> {
@@ -253,17 +350,12 @@ impl CoreManager {
         proc: &BraveProcessInfo,
         cdp_port: u16,
         state: ProfileStatus,
+        generation_id: &str,
     ) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        let created = proc.creation_filetime.map(|v| v.to_string());
-        let gen_id = self.db.get_session(uuid)?
-            .filter(|s| (s.pid.is_none() && s.last_known_state == ProfileStatus::Starting)
-                || (s.pid == Some(proc.pid) && s.process_created_at == created))
-            .map(|s| s.generation_id)
-            .unwrap_or_else(|| Uuid::new_v4().hyphenated().to_string());
         self.db.upsert_session(&SessionRow {
             profile_id: uuid.to_string(),
-            generation_id: gen_id,
+            generation_id: generation_id.to_string(),
             pid: Some(proc.pid),
             process_created_at: proc.creation_filetime.map(|v| v.to_string()),
             executable_path: proc.exe_path.clone(),
@@ -271,7 +363,9 @@ impl CoreManager {
             cdp_port: Some(cdp_port),
             last_known_state: state,
             updated_at: now,
-        })
+        })?;
+        self.cdp_ports.record_running(cdp_port, proc.pid, proc.creation_filetime);
+        Ok(())
     }
 }
 

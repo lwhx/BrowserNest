@@ -80,7 +80,7 @@ onUnmounted(() => {
             <span class="brand-badge">BN</span>
             <div>
               <div class="brand-title">BrowserNest</div>
-              <div class="brand-sub">非 C 盘独立 Brave 账号 · 单开受控 AI 协作</div>
+              <div class="brand-sub">非 C 盘独立 Brave 账号 · 多环境受控 AI 协作</div>
             </div>
           </div>
 

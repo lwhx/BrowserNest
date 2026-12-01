@@ -1,6 +1,18 @@
     use super::*;
 
     #[test]
+    fn storage_audit_missing_database_does_not_create_empty_metadata() {
+        let base = std::env::temp_dir().join(format!("bn-missing-db-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "inst-missing");
+        crate::storage::commit_storage_locator(&storage).unwrap();
+        fs::remove_file(storage.db_path()).ok();
+        let result = CoreManager::new(storage.clone());
+        assert!(matches!(result, Err(error) if error.code == ErrorCode::StorageUnavailable));
+        assert!(!storage.db_path().exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn test_offline_read_existing_data_db_without_storage_config() {
         let app_data = std::env::temp_dir().join(format!("bn-offline-read-{}", Uuid::new_v4()));
         fs::create_dir_all(&app_data).unwrap();
@@ -72,6 +84,10 @@
             serde_json::to_string_pretty(&marker).unwrap(),
         )
         .unwrap();
+        let db_path = app_data.join("browsernest.sqlite3");
+        if !db_path.exists() {
+            Database::open(&db_path).unwrap();
+        }
         let vol = inspect_volume_for_path(data_root).unwrap();
         VerifiedStorage {
             app_data_dir: app_data.to_path_buf(),
@@ -133,13 +149,11 @@
             .unwrap()
             .to_string();
 
-        // 同一 request_id 重放直接命中缓存，不会报 ProfileBusy
+        // 请求编号可公开查询，重复申请只报告原申请已完成。
         let resp1_dup = mgr.dispatch_ipc_request(req1, || false);
-        assert!(resp1_dup.error.is_none());
-        assert_eq!(
-            resp1_dup.result.as_ref().unwrap()["lease_id"].as_str().unwrap(),
-            lease_id
-        );
+        let replay_error = resp1_dup.error.unwrap();
+        assert_eq!(replay_error.code, ErrorCode::StateUnknown);
+        assert_eq!(replay_error.details.unwrap()["credential_available"], false);
 
         // request.status 可查回已缓存响应
         let status_resp = mgr.dispatch_ipc_request(
@@ -151,7 +165,10 @@
             },
             || false,
         );
-        assert_eq!(status_resp.result.unwrap()["found"], json!(true));
+        let status = status_resp.result.unwrap();
+        assert_eq!(status["state"], "completed");
+        assert!(status["cached_response"]["result"].get("lease_id").is_none());
+        assert!(!status.to_string().contains(&lease_id));
 
         // 租约有效期内，另一个任务无法抢占租约或未带 lease_id 删除
         let err_lease2 = mgr
@@ -223,7 +240,7 @@
             .create_profile("账号B", &["抖音-B".into()], Some("备注B"), None, false)
             .unwrap();
 
-        // Bug 01 & 07 & 10：申请 A 租约（不启动浏览器），任务 B 企图打开 B 必须被拦；status 绝不泄露 lease_id；改标签被拦
+        // 申请 A 租约后，只保护 A 的打开和元数据操作，公开状态不暴露凭证。
         let lease = mgr
             .acquire_lease((&p_a.id, false), "agent-alpha", Some(120))
             .unwrap();
@@ -239,13 +256,11 @@
         let pub_str = serde_json::to_string(&pub_status).unwrap();
         assert!(!pub_str.contains(&lease.lease_id));
 
-        let err_open_b = mgr.open_profile(&p_b.id).unwrap_err();
-        assert_eq!(err_open_b.code, ErrorCode::ProfileBusy);
-        assert!(
-            !serde_json::to_string(&err_open_b.details)
-                .unwrap()
-                .contains(&lease.lease_id)
-        );
+        let err_open_a = mgr.open_profile(&p_a.id).unwrap_err();
+        assert_eq!(err_open_a.code, ErrorCode::ProfileBusy);
+        assert!(!serde_json::to_string(&err_open_a.details).unwrap().contains(&lease.lease_id));
+        let lease_b = mgr.acquire_lease((&p_b.id, false), "agent-beta", Some(120)).unwrap();
+        mgr.release_lease(&lease_b.lease_id).unwrap();
 
         let err_edit_a = mgr
             .update_profile(&p_a.id, "账号A改", &["抖音-A2".into()], None, None, false)
@@ -256,12 +271,12 @@
         drop(mgr);
         let mgr = CoreManager::new(storage.clone()).unwrap();
         assert!(mgr.get_lease_status().unwrap().is_some());
-        assert_eq!(mgr.open_profile(&p_b.id).unwrap_err().code, ErrorCode::ProfileBusy);
+        assert_eq!(mgr.open_profile(&p_a.id).unwrap_err().code, ErrorCode::ProfileBusy);
         mgr.release_lease(&lease.lease_id).unwrap();
 
         // Bug 09：同 request_id 发不同方法必须被拒绝
         let rid = Uuid::new_v4().hyphenated().to_string();
-        let _ = mgr.dispatch_ipc_request(
+        let acquired = mgr.dispatch_ipc_request(
             IpcRequest {
                 version: PROTOCOL_VERSION,
                 request_id: rid.clone(),
@@ -290,13 +305,9 @@
             || false,
         );
         assert_eq!(st.result.unwrap()["state"], json!("completed"));
-        // 清理 agent-c 租约
-        let cur_lease_raw = mgr.db.get_setting("active_task_lease_v1").unwrap().unwrap();
-        let cur_lease_id = serde_json::from_str::<Value>(&cur_lease_raw).unwrap()["lease_id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        mgr.release_lease(&cur_lease_id).unwrap();
+        // 使用初次申请返回的持有者凭证清理租约。
+        let result = acquired.result.unwrap();
+        mgr.release_lease(result["lease_id"].as_str().unwrap()).unwrap();
 
         // Bug 12 & 13 & 23：备份 → 删除原 user-data → 从备份重建恢复 → 原子上锁 → 禁止清快照
         let backup = mgr.backup_profile(&p_a.id).unwrap();
@@ -847,7 +858,7 @@
         let app_data = base.join("app_data");
         let data_root = base.join("data_root");
         let storage = make_real_test_storage(&app_data, &data_root, "inst-t2-1");
-        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let mut mgr = CoreManager::new(storage.clone()).unwrap();
         let p_a = mgr.create_profile("监控-A", &["抖音-T2A".into()], None, None, false).unwrap();
         let p_b = mgr.create_profile("监控-B", &["抖音-T2B".into()], None, None, false).unwrap();
         let ud_a = storage.profile_user_data_dir(&p_a.id).to_string_lossy().to_string();
@@ -885,6 +896,7 @@
             match cur {
                 MockMode::SingleA { pid, ctime, port } => Ok(vec![BraveProcessInfo {
                     pid,
+                    parent_pid: 0,
                     creation_filetime: Some(ctime),
                     exe_path: Some("C:\\brave.exe".into()),
                     session_id: 1,
@@ -896,6 +908,7 @@
                 }]),
                 MockMode::SingleBReusedPort { pid, ctime, port } => Ok(vec![BraveProcessInfo {
                     pid,
+                    parent_pid: 0,
                     creation_filetime: Some(ctime),
                     exe_path: Some("C:\\brave.exe".into()),
                     session_id: 1,
@@ -908,6 +921,7 @@
                 MockMode::BothActive => Ok(vec![
                     BraveProcessInfo {
                         pid: 2001,
+                        parent_pid: 0,
                         creation_filetime: Some(300),
                         exe_path: Some("C:\\brave.exe".into()),
                         session_id: 1,
@@ -919,6 +933,7 @@
                     },
                     BraveProcessInfo {
                         pid: 2002,
+                        parent_pid: 0,
                         creation_filetime: Some(301),
                         exe_path: Some("C:\\brave.exe".into()),
                         session_id: 1,
@@ -931,6 +946,7 @@
                 ]),
                 MockMode::AccessDenied => Ok(vec![BraveProcessInfo {
                     pid: 9999,
+                    parent_pid: 0,
                     creation_filetime: None,
                     exe_path: None,
                     session_id: 1,
@@ -1036,10 +1052,32 @@
         let t_denied = mon.refresh_now();
         assert_eq!(t_denied.by_profile.get(&p_a.id).unwrap().status, ProfileStatus::Unknown);
 
-        // 7. 检测到多个受管环境同时运行：active_profile_ids 反映全部 2 个，绝不隐藏异常
+        // 多开是正常状态。旧查询拒绝歧义，新查询稳定分页，GUI 概览跨页列出两个环境。
         *mode.lock().unwrap() = MockMode::BothActive;
         let t_both = mon.refresh_now();
         assert_eq!(t_both.active_profile_ids.len(), 2);
+        mgr.replace_runtime_monitor_for_test(Arc::clone(&mon));
+        let active = |params| mgr.dispatch_ipc_request(IpcRequest {
+            version: PROTOCOL_VERSION,
+            request_id: Uuid::new_v4().to_string(),
+            method: "profile.active".into(),
+            params,
+        }, || false);
+        assert_eq!(active(json!({})).error.unwrap().code, ErrorCode::AnotherProfileRunning);
+        assert_eq!(active(json!({"page": 1})).error.unwrap().code, ErrorCode::InvalidArgument);
+        let first = active(json!({"all": true, "page": 1, "limit": 1})).result.unwrap();
+        let second = active(json!({"all": true, "page": 2, "limit": 1})).result.unwrap();
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["has_more"], true);
+        assert_eq!(second["has_more"], false);
+        assert!(first["items"][0]["id"].as_str() < second["items"][0]["id"].as_str());
+        let gui = mgr.list_profiles_gui_page(1, 1, None, Some("all"), false, false).unwrap();
+        assert_eq!(gui.active_profiles.len(), 2);
+        assert_eq!(gui.running_count, 2);
+        assert!(gui.active_running.is_none());
+        let doctor = mgr.run_doctor().unwrap();
+        assert_eq!(doctor["active_count"], 2);
+        assert!(doctor["active_error"].is_null());
 
         // 8. 连续极速创建 + 立即 shutdown，验证监控线程优雅退出无死锁
         mon.shutdown();
@@ -1057,7 +1095,7 @@
     fn test_task2_review_regressions_transition_panic_unknown_causality_and_cdp() {
         use crate::manager::runtime_monitor::RuntimeMonitor;
         use crate::process::BraveProcessInfo;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         use std::thread;
         use std::time::Duration;
@@ -1134,6 +1172,7 @@
                 Ok(vec![
                     BraveProcessInfo {
                         pid: 3101,
+                        parent_pid: 0,
                         creation_filetime: Some(500),
                         exe_path: Some("C:\\brave.exe".into()),
                         session_id: 1,
@@ -1145,6 +1184,7 @@
                     },
                     BraveProcessInfo {
                         pid: 3199,
+                        parent_pid: 0,
                         creation_filetime: None,
                         exe_path: None,
                         session_id: 1,
@@ -1178,27 +1218,27 @@
 
         // 回归 4：Single-Flight 因果一致性续跑：旧航班进行中途环境关闭，显式 refresh_now 必须返回关闭后的 Stopped
         let is_running = Arc::new(AtomicBool::new(true));
-        let entered_first = Arc::new(AtomicBool::new(false));
-        let call_idx = Arc::new(AtomicUsize::new(0));
+        let hold_next = Arc::new(AtomicBool::new(false));
+        let armed = Arc::clone(&hold_next);
         let running_e = Arc::clone(&is_running);
-        let entered_e = Arc::clone(&entered_first);
-        let idx_e = Arc::clone(&call_idx);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
         let ud_a_c = ud_a.clone();
         let mon_causal = Arc::new(RuntimeMonitor::with_providers(
             storage.clone(),
             Arc::clone(&mgr.db),
             "inst-causal".into(),
             Arc::new(move || {
-                let n = idx_e.fetch_add(1, Ordering::SeqCst);
                 let snap_running = running_e.load(Ordering::SeqCst);
-                if n == 1 {
-                    // 标记慢航班已读取完“关闭前”的状态，正在耗时执行
-                    entered_e.store(true, Ordering::SeqCst);
-                    thread::sleep(Duration::from_millis(80));
+                if armed.swap(false, Ordering::SeqCst) {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
                 }
                 if snap_running {
                     Ok(vec![BraveProcessInfo {
                         pid: 4101,
+                        parent_pid: 0,
                         creation_filetime: Some(600),
                         exe_path: Some("C:\\brave.exe".into()),
                         session_id: 1,
@@ -1215,23 +1255,26 @@
             Arc::new(|_| true),
             Arc::new(|_, _| None),
         ));
-        // 先跑完第 0 轮初始采集
-        let _ = mon_causal.refresh_now();
-        // 线程 1 启动第 1 轮慢采集（此时 is_running == true）
+        let _ = mon_causal.snapshot(Duration::from_secs(10));
+        hold_next.store(true, Ordering::SeqCst);
         let m1 = Arc::clone(&mon_causal);
-        let t1 = thread::spawn(move || m1.snapshot(Duration::ZERO));
-        // 等待第 1 轮慢采集已进入并读到旧状态
-        for _ in 0..100 {
-            if entered_first.load(Ordering::SeqCst) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        assert!(entered_first.load(Ordering::SeqCst));
-        // 模拟此时 close_profile 完成，进程已停止，随后立即调用 refresh_now()
+        let old_flight = thread::spawn(move || m1.snapshot(Duration::ZERO));
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
         is_running.store(false, Ordering::SeqCst);
-        let after_close = mon_causal.refresh_now();
-        let _ = t1.join().unwrap();
+        let waiters_before = mon_causal.metrics().coalesced_waits;
+        let m2 = Arc::clone(&mon_causal);
+        let fresh_flight = thread::spawn(move || m2.refresh_now());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while mon_causal.metrics().coalesced_waits == waiters_before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let queued = mon_causal.metrics().coalesced_waits > waiters_before;
+        // Always release the captured flight before joining or asserting.
+        drop(release_tx);
+        let _ = old_flight.join().unwrap();
+        let after_close = fresh_flight.join().unwrap();
+        entered.expect("旧采集轮次未进入进程枚举");
+        assert!(queued, "显式刷新未等待进行中的旧采集轮次");
         assert_eq!(
             after_close.by_profile.get(&p_a.id).unwrap().status,
             ProfileStatus::Stopped,
@@ -1251,6 +1294,7 @@
             Arc::new(move || {
                 Ok(vec![BraveProcessInfo {
                     pid: 5101,
+                    parent_pid: 0,
                     creation_filetime: Some(700),
                     exe_path: Some("C:\\brave.exe".into()),
                     session_id: 1,
@@ -1319,6 +1363,7 @@
             Arc::new(move || {
                 Ok(vec![BraveProcessInfo {
                     pid: 6101,
+                    parent_pid: 0,
                     creation_filetime: None,
                     exe_path: Some("C:\\brave.exe".into()),
                     session_id: 1,
@@ -1334,11 +1379,10 @@
         );
         let t_no_ct_1 = mon_no_ctime.refresh_now();
         let snap_no_ct = t_no_ct_1.by_profile.get(&p_a.id).unwrap();
-        assert_ne!(
-            snap_no_ct.generation_id.as_deref(),
-            Some("gen-strict-1"),
-            "缺少进程创建时间时不得冒认原会话 generation_id"
-        );
+        assert_eq!(snap_no_ct.status, ProfileStatus::Unknown);
+        assert!(snap_no_ct.generation_id.is_none());
+        assert!(snap_no_ct.ws_endpoint.is_none());
+        assert!(!snap_no_ct.cdp_ready);
         let hits_before = mon_no_ctime.metrics().cdp_cache_hits;
         let _ = mon_no_ctime.refresh_now();
         assert_eq!(
@@ -1784,6 +1828,7 @@
             Arc::new(move || {
                 Ok(vec![BraveProcessInfo {
                     pid: 7105,
+                    parent_pid: 0,
                     creation_filetime: Some(888),
                     exe_path: Some("C:\\brave.exe".into()),
                     session_id: 1,
@@ -1964,4 +2009,525 @@
         mgr.shutdown_background_services();
         drop(mgr);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_close_fallback_uses_verified_exit_in_both_directions() {
+        use std::cell::{Cell, RefCell};
+        for (first_cdp_sent, exit_after, expected) in [
+            (true, 1, vec!["CDP"]),
+            (true, 2, vec!["CDP", "WM_CLOSE"]),
+            (false, 3, vec!["CDP", "WM_CLOSE", "CDP"]),
+            (true, 3, vec!["CDP", "WM_CLOSE", "CDP"]),
+        ] {
+            let calls = RefCell::new(Vec::new());
+            let cdp_count = Cell::new(0);
+            let (exited, _) = request_brave_exit(
+                Some(9228),
+                |port| {
+                    assert_eq!(port, 9228);
+                    calls.borrow_mut().push("CDP");
+                    let first = cdp_count.replace(cdp_count.get() + 1) == 0;
+                    !first || first_cdp_sent
+                },
+                || {
+                    calls.borrow_mut().push("WM_CLOSE");
+                    true
+                },
+                |wait| Ok(!wait.is_zero() && calls.borrow().len() >= exit_after),
+            ).unwrap();
+            assert!(exited);
+            assert_eq!(calls.into_inner(), expected);
+        }
+        assert_eq!(request_brave_exit(None, |_| false, || false, |_| Ok(false)).unwrap(), (false, false));
+        assert_eq!(request_brave_exit(None, |_| false, || true, |_| Ok(false)).unwrap(), (false, true));
+    }
+
+    /// 使用标准 HTTP 响应在隔离环境设置或验证测试 Cookie。
+    fn visit_cookie_test_page(
+        mgr: &CoreManager,
+        id: &str,
+        listener: &std::net::TcpListener,
+        set_cookie: bool,
+    ) -> bool {
+        use std::io::{ErrorKind, Read, Write};
+        let route = if set_cookie { "/set" } else { "/verify" };
+        let url = format!("http://{}{route}", listener.local_addr().unwrap());
+        let directory = mgr.storage.profile_user_data_dir(id);
+        let exe = mgr.require_brave_exe().unwrap();
+        spawn_detached_no_inherit(Path::new(&exe), &[
+            format!("--user-data-dir={}", directory.display()),
+            url,
+        ]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let mut stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(e) => panic!("本地测试 HTTP 连接失败：{e}"),
+            };
+            stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0; 1024];
+            while request.len() < 8192 && !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => request.extend_from_slice(&buf[..n]),
+                }
+            }
+            let request = String::from_utf8_lossy(&request);
+            let matched = request.lines().next().is_some_and(|line| line.starts_with(&format!("GET {route} ")));
+            let cookie = if matched && set_cookie { "Set-Cookie: bn_smoke=retained; Max-Age=3600; Path=/\r\n" } else { "" };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\n{cookie}Content-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK");
+            if matched {
+                return set_cookie || request.lines().any(|line| {
+                    line.split_once(':').is_some_and(|(name, value)| {
+                        name.eq_ignore_ascii_case("cookie") && value.split(';').any(|item| item.trim() == "bn_smoke=retained")
+                    })
+                });
+            }
+        }
+        panic!("Brave 未访问测试 HTTP 路径 {route}");
+    }
+
+    #[test]
+    #[ignore = "需要 Windows 桌面会话和本机 Brave"]
+    fn test_multi_profile_brave_smoke() {
+        let base = std::env::temp_dir().join(format!("bn-live-{}", Uuid::new_v4()));
+        // Snapshot assertions allow brief Unknown while a disposable Brave helper starts or exits.
+        let active = |mgr: &CoreManager| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                mgr.refresh_runtime_snapshot();
+                match mgr.get_active_profiles(None, None) {
+                    Err(error) if error.code == ErrorCode::StateUnknown && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(75));
+                    }
+                    result => break result.unwrap(),
+                }
+            }
+        };
+        let storage = make_real_test_storage(&base.join("app_data"), &base.join("browser_root"), "multi-smoke");
+        let mut mgr = CoreManager::new(storage.clone()).unwrap();
+        let a = mgr.create_profile("联调环境 A", &["测试-A".into()], None, None, false).unwrap();
+        let b = mgr.create_profile("联调环境 B", &["测试-B".into()], None, None, false).unwrap();
+        let c = mgr.create_profile("联调环境 C", &["测试-C".into()], None, None, false).unwrap();
+        let mut lease_a_id = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let lease_a = mgr.acquire_lease((&a.id, false), "smoke-a", Some(120)).unwrap();
+            lease_a_id = Some(lease_a.lease_id.clone());
+            let first = mgr.open_profile_guarded(&a.id, false, None, None, Some(&lease_a.lease_id), "test").unwrap();
+            let request = IpcRequest {
+                version: PROTOCOL_VERSION,
+                request_id: Uuid::new_v4().to_string(),
+                method: "profile.open".into(),
+                params: json!({"id": b.id}),
+            };
+            let dispatch = |request: &IpcRequest| -> Value {
+                let response = mgr.dispatch_ipc_request(request.clone(), || false);
+                match (response.result, response.error) {
+                    (Some(result), None) => result,
+                    (result, error) => panic!(
+                        "IPC {} 失败：error={error:?} result={result:?}",
+                        request.method
+                    ),
+                }
+            };
+            let opened_b = dispatch(&request);
+            let replay_b = dispatch(&request);
+            assert_eq!(opened_b, replay_b);
+            let second: OpenResult = serde_json::from_value(opened_b).unwrap();
+            assert_ne!(first.cdp_port, second.cdp_port);
+            assert_ne!(first.ws_endpoint, second.ws_endpoint);
+            let reused = mgr.open_profile_guarded(&a.id, false, None, None, Some(&lease_a.lease_id), "test").unwrap();
+            assert_eq!(first.generation_id, reused.generation_id);
+            assert_eq!(first.ws_endpoint, reused.ws_endpoint);
+            assert_eq!(mgr.close_current_running_profile("test").unwrap_err().code, ErrorCode::AnotherProfileRunning);
+            let stale = mgr.open_profile_guarded(&b.id, true, Some(&a.id), Some("stale"), None, "test");
+            assert_eq!(stale.unwrap_err().code, ErrorCode::AnotherProfileRunning);
+            let leased = mgr.open_profile_guarded(&b.id, true, Some(&a.id), first.generation_id.as_deref(), None, "test");
+            assert_eq!(leased.unwrap_err().code, ErrorCode::ProfileBusy);
+            assert_eq!(mgr.open_profile_with_options(&c.id, true, "test").unwrap_err().code, ErrorCode::AnotherProfileRunning);
+            let switched = mgr.open_profile_guarded(&c.id, true, Some(&b.id), second.generation_id.as_deref(), None, "test").unwrap();
+            assert_ne!(switched.cdp_port, second.cdp_port);
+            assert_ne!(switched.cdp_port, first.cdp_port);
+            let expired = mgr.dispatch_ipc_request(request.clone(), || false).error.unwrap();
+            assert_eq!(expired.code, ErrorCode::StateUnknown);
+            let historical = mgr.dispatch_ipc_request(IpcRequest {
+                version: PROTOCOL_VERSION,
+                request_id: Uuid::new_v4().to_string(),
+                method: "request.status".into(),
+                params: json!({"request_id": request.request_id}),
+            }, || false).result.unwrap();
+            assert_eq!(historical["state"], "completed");
+            assert_eq!(historical["connection_expired"], true);
+            assert!(historical["cached_response"]["result"]["cdp_url"].is_null());
+            assert!(historical["cached_response"]["result"]["ws_endpoint"].is_null());
+            assert_eq!(active(&mgr)["total"], 2);
+            assert!(mgr.has_any_active_runtime_profiles().unwrap());
+            assert!(CoreManager::has_live_profile_processes_for_rebind(&storage.app_data_dir).unwrap());
+            mgr = CoreManager::new(storage.clone()).unwrap();
+            assert_eq!(active(&mgr)["total"], 2);
+            let listener = std::net::TcpListener::bind((CDP_LOOPBACK_HOST, 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(visit_cookie_test_page(&mgr, &a.id, &listener, true));
+            assert!(visit_cookie_test_page(&mgr, &a.id, &listener, false), "关闭前 Brave 应已接收测试 Cookie");
+            mgr.close_profile_guarded(&a.id, Some(&lease_a.lease_id), "test").unwrap();
+            assert_eq!(active(&mgr)["items"][0]["id"], c.id);
+            let remaining = mgr.open_profile(&c.id).unwrap();
+            assert_eq!(remaining.ws_endpoint, switched.ws_endpoint);
+            mgr.release_lease(&lease_a.lease_id).unwrap();
+            let reopened = mgr.open_profile(&a.id).unwrap();
+            assert_ne!(reopened.generation_id, first.generation_id);
+            assert!(visit_cookie_test_page(&mgr, &a.id, &listener, false), "重启后应向本地测试站点发送持久 Cookie");
+            let other = mgr.open_profile(&b.id).unwrap();
+            let ambiguous = mgr.open_profile_with_options(&c.id, true, "test").unwrap_err();
+            assert_eq!(ambiguous.code, ErrorCode::AnotherProfileRunning);
+            let reused_c = mgr.open_profile_guarded(&c.id, true, Some(&a.id), reopened.generation_id.as_deref(), None, "test").unwrap();
+            assert_eq!(reused_c.action, OpenAction::Reused);
+            assert_eq!(reused_c.generation_id, switched.generation_id);
+            assert_eq!(reused_c.ws_endpoint, switched.ws_endpoint);
+            assert!(mgr.close_profile(&a.id).unwrap().already_stopped);
+            assert_eq!(mgr.open_profile(&b.id).unwrap().ws_endpoint, other.ws_endpoint);
+            mgr.close_profile(&b.id).unwrap();
+            mgr.close_profile(&c.id).unwrap();
+            assert!(!mgr.has_any_active_runtime_profiles().unwrap());
+
+            // 三个环境的关闭都走完整退出流程。网站是否认可旧会话需由站点端验证。
+            for id in [&a.id, &b.id, &c.id] {
+                let prefs: Value = serde_json::from_str(
+                    &fs::read_to_string(storage.profile_user_data_dir(id).join("Default").join("Preferences")).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(prefs["profile"]["exit_type"], "Normal", "环境 {id} 关闭后应记录正常退出");
+            }
+        }));
+        if result.is_err() {
+            if let Some(id) = lease_a_id {
+                let _ = mgr.release_lease(&id);
+            }
+            for id in [&a.id, &b.id, &c.id] {
+                if let Err(error) = mgr.close_profile(id) {
+                    eprintln!("清理测试环境 {id} 失败：{:?}", error.code);
+                }
+            }
+            eprintln!("联调失败，保留测试目录 {} 供检查。", base.display());
+        }
+        drop(mgr);
+        if result.is_ok() {
+            let _ = fs::remove_dir_all(&base);
+        } else if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    /// 存储审计回归：彻底清理使用持久化意图 + 分离暂存目录，部分删除/数据库失败后可收敛，且中断条目不再显示为健康
+    #[test]
+    fn storage_audit_purge_uses_durable_intent_and_converges_after_failures() {
+        let base = std::env::temp_dir().join(format!("bn-purge-audit-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app_data"), &base.join("data_root"), "inst-purge-audit");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let created = mgr.create_profile("清理审计", &[], None, None, false).unwrap();
+        let uuid = created.id.clone();
+        let _ = mgr.delete_profile(&uuid, true).unwrap();
+        let trash_dir = storage.trash_dir().join(&uuid);
+        assert!(trash_dir.is_dir());
+
+        // 1. 模拟清理在“已记录意图、目录已暂存、尚未删除”时崩溃：重启后条目不得显示为健康，且自动收敛到 purged
+        let op = Uuid::new_v4().to_string();
+        mgr.db.begin_purge_operation(&uuid, &op, "purge_trash", &uuid).unwrap();
+        let staged = storage.trash_dir().join(format!(".purging-{op}"));
+        fs::rename(&trash_dir, &staged).unwrap();
+        mgr.db.update_operation_phase(&op, "purge_staged", None).unwrap();
+        fs::remove_dir_all(staged.join("downloads")).unwrap();
+        let partial = mgr.list_trash_profiles().unwrap();
+        assert!(partial.iter().any(|t| t.id == uuid && !t.healthy && t.error_message.is_some()));
+        drop(mgr);
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        assert!(!staged.exists(), "重启后应完成分离暂存目录的删除");
+        assert_eq!(mgr.db.get_profile(&uuid).unwrap().unwrap().lifecycle, ProfileLifecycle::Purged);
+        assert!(mgr.db.list_pending_operations_for_profile(&uuid).unwrap().is_empty());
+
+        // 2. 正常清理：意图先落库，目录先分离暂存再删除，最终状态 purged 且无残留
+        let second = mgr.create_profile("清理审计二", &[], None, None, false).unwrap();
+        let _ = mgr.delete_profile(&second.id, true).unwrap();
+        mgr.db.connect().unwrap().execute_batch(
+            "CREATE TRIGGER fail_purge_commit BEFORE UPDATE OF lifecycle ON profiles
+             WHEN NEW.lifecycle = 'purged' BEGIN SELECT RAISE(ABORT, 'forced purge failure'); END;",
+        ).unwrap();
+        assert!(mgr.purge_trashed_profile(&second.id, true).unwrap_err().message.contains("forced purge failure"));
+        assert!(mgr.list_trash_profiles().unwrap().iter().any(|entry| entry.id == second.id && !entry.healthy));
+        mgr.db.connect().unwrap().execute_batch("DROP TRIGGER fail_purge_commit").unwrap();
+        assert!(mgr.purge_trashed_profile(&second.id, true).unwrap().ok);
+        assert!(!storage.trash_dir().join(&second.id).exists());
+        assert_eq!(mgr.db.get_profile(&second.id).unwrap().unwrap().lifecycle, ProfileLifecycle::Purged);
+        let leftovers: Vec<String> = fs::read_dir(storage.trash_dir()).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(leftovers.is_empty(), "回收目录不应残留暂存条目：{leftovers:?}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn storage_audit_zip_restore_journals_post_swap_db_failure_and_converges() {
+        let base = std::env::temp_dir().join(format!("bn-restore-audit-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app_data"), &base.join("data_root"), "inst-restore-audit");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let created = mgr.create_profile("恢复审计", &[], None, None, false).unwrap();
+        let uuid = created.id;
+        let user_data = storage.profile_user_data_dir(&uuid);
+        let backup = mgr.backup_profile(&uuid).unwrap();
+        let archive = Path::new(&backup.backup_path);
+        fs::write(user_data.join("original-only"), b"retained").unwrap();
+        mgr.db.mark_profile_error(&uuid, None, "模拟故障环境").unwrap();
+        mgr.db.connect().unwrap().execute_batch(
+            "CREATE TRIGGER fail_restore_commit BEFORE DELETE ON pending_operations
+             WHEN OLD.kind = 'restore_backup' BEGIN SELECT RAISE(ABORT, 'forced restore failure'); END;",
+        ).unwrap();
+        let err = mgr.restore_profile_from_backup(&uuid, archive).unwrap_err();
+        assert!(err.message.contains("forced restore failure"));
+        let ops = mgr.db.list_pending_operations_for_profile(&uuid).unwrap();
+        assert_eq!(ops[0].phase, "replacement_ready");
+        assert!(!user_data.join("original-only").exists());
+        let prefs: Value = serde_json::from_slice(&fs::read(user_data.join("Default").join("Preferences")).unwrap()).unwrap();
+        assert_eq!(prefs["download"]["default_directory"], json!(storage.profile_downloads_dir(&uuid)));
+        let snaps = mgr.list_profile_rollback_snapshots(&uuid).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert!(Path::new(&snaps[0].full_path).join("original-only").is_file());
+        mgr.db.connect().unwrap().execute_batch("DROP TRIGGER fail_restore_commit").unwrap();
+        assert!(mgr.restore_profile_from_backup(&uuid, archive).unwrap().restored_files >= 1);
+        assert_eq!(mgr.db.get_profile(&uuid).unwrap().unwrap().lifecycle, ProfileLifecycle::Active);
+        assert_eq!(mgr.list_profile_rollback_snapshots(&uuid).unwrap().len(), 1);
+        assert!(mgr.db.list_pending_operations_for_profile(&uuid).unwrap().is_empty());
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn storage_audit_snapshot_swap_preserves_old_data_and_retries_terminal_commit() {
+        let base = std::env::temp_dir().join(format!("bn-snapshot-audit-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app_data"), &base.join("data_root"), "inst-snapshot-audit");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let uuid = mgr.create_profile("快照审计", &[], None, None, false).unwrap().id;
+        let user_data = storage.profile_user_data_dir(&uuid);
+        let name = format!(".user-data-rollback-{}", Uuid::new_v4());
+        let snapshot = storage.profile_dir(&uuid).join(&name);
+        fs::create_dir_all(snapshot.join("Default")).unwrap();
+        fs::write(snapshot.join("Default").join("Preferences"), b"broken").unwrap();
+        fs::write(user_data.join("old"), b"keep").unwrap();
+        assert!(mgr.restore_profile_rollback_snapshot(&uuid, &name).is_err());
+        assert!(mgr.db.list_pending_operations_for_profile(&uuid).unwrap().is_empty());
+        assert!(user_data.join("old").is_file());
+        fs::write(snapshot.join("Default").join("Preferences"), b"{}").unwrap();
+        mgr.db.connect().unwrap().execute_batch(
+            "CREATE TRIGGER fail_swap_commit BEFORE DELETE ON pending_operations
+             WHEN OLD.kind = 'swap_snapshot' BEGIN SELECT RAISE(ABORT, 'forced swap failure'); END;",
+        ).unwrap();
+        assert!(mgr.restore_profile_rollback_snapshot(&uuid, &name).unwrap_err().message.contains("forced swap failure"));
+        assert!(!snapshot.exists());
+        let snaps = mgr.list_profile_rollback_snapshots(&uuid).unwrap();
+        assert_eq!(snaps.len(), 1);
+        assert!(Path::new(&snaps[0].full_path).join("old").is_file());
+        mgr.db.connect().unwrap().execute_batch("DROP TRIGGER fail_swap_commit").unwrap();
+        mgr.restore_profile_rollback_snapshot(&uuid, &name).unwrap();
+        assert!(mgr.db.list_pending_operations_for_profile(&uuid).unwrap().is_empty());
+        assert_eq!(mgr.list_profile_rollback_snapshots(&uuid).unwrap().len(), 1);
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+
+    #[test]
+    fn ipc_restart_keeps_close_current_target_and_interrupted_effect() {
+        let base = std::env::temp_dir().join(format!("bn-ipc-restart-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "ipc-restart");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let a = mgr.create_profile("IPC A", &[], None, None, false).unwrap();
+        let b = mgr.create_profile("IPC B", &[], None, None, false).unwrap();
+        let request = |id: &str, method: &str, params: Value| IpcRequest {
+            version: PROTOCOL_VERSION, request_id: id.into(), method: method.into(), params,
+        };
+        let done = request("close-done", "profile.close", json!({"current": true}));
+        assert!(matches!(mgr.ipc_registry.begin(&mgr.db, &done).unwrap(), BeginDecision::Proceed));
+        // Record a previously closed profile without starting a real browser.
+        mgr.ipc_registry.pin_target(&mgr.db, &done.request_id, &a.id).unwrap();
+        let result = json!({"id": a.id, "name": a.name, "ok": true, "status": "stopped", "already_stopped": false});
+        mgr.ipc_registry.finish(&mgr.db, &done, &IpcResponse::ok(done.request_id.clone(), result.clone())).unwrap();
+        let pending = request("acquire-pending", "lease.acquire", json!({"id": b.id, "owner": "pending task"}));
+        assert!(matches!(mgr.ipc_registry.begin(&mgr.db, &pending).unwrap(), BeginDecision::Proceed));
+        drop(mgr);
+
+        let mgr = CoreManager::new(storage).unwrap();
+        let status = |id| mgr.dispatch_ipc_request(request("status", "request.status", json!({"request_id": id})), || false).result.unwrap();
+        assert_eq!(status("close-done")["target_profile_id"], a.id);
+        assert_eq!(mgr.dispatch_ipc_request(done, || false).result.unwrap(), result);
+        assert_eq!(status("acquire-pending")["state"], "interrupted");
+        assert_eq!(mgr.dispatch_ipc_request(pending, || false).error.unwrap().code, ErrorCode::StateUnknown);
+        assert!(mgr.get_lease_statuses().unwrap().is_empty());
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ipc_status_and_replay_never_return_lease_credentials() {
+        let base = std::env::temp_dir().join(format!("bn-ipc-cred-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "ipc-cred");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let profile = mgr.create_profile("IPC 凭证", &[], None, None, false).unwrap();
+        let request = |id: &str, method: &str, params: Value| IpcRequest {
+            version: PROTOCOL_VERSION, request_id: id.into(), method: method.into(), params,
+        };
+        let acquired = mgr.dispatch_ipc_request(
+            request("lease-1", "lease.acquire", json!({"id": profile.id, "owner": "agent", "ttl_secs": 120})),
+            || false,
+        );
+        assert!(acquired.error.is_none());
+        let credential = acquired.result.as_ref().unwrap()["lease_id"].as_str().unwrap().to_string();
+        assert!(!credential.is_empty());
+
+        // The public history never carries the credential.
+        let status = mgr.dispatch_ipc_request(request("status-1", "request.status", json!({"request_id": "lease-1"})), || false);
+        let text = serde_json::to_string(&status).unwrap();
+        assert!(!text.contains(&credential), "request.status leaked the lease credential");
+        let status = status.result.unwrap();
+        assert_eq!(status["state"], "completed");
+        assert!(status["cached_response"]["result"].get("lease_id").is_none());
+
+        // Replaying the acquisition never re-issues the credential and never acquires twice.
+        let replay = mgr.dispatch_ipc_request(
+            request("lease-1", "lease.acquire", json!({"id": profile.id, "owner": "agent", "ttl_secs": 120})),
+            || false,
+        );
+        assert!(!serde_json::to_string(&replay).unwrap().contains(&credential));
+        let error = replay.error.unwrap();
+        assert_eq!(error.code, ErrorCode::StateUnknown);
+        assert_eq!(error.details.unwrap()["credential_available"], false);
+        assert_eq!(mgr.get_lease_statuses().unwrap().len(), 1);
+
+        // A conflicting task sees a redacted conflict, not the credential.
+        let conflict = mgr.dispatch_ipc_request(
+            request("lease-2", "lease.acquire", json!({"id": profile.id, "owner": "other", "ttl_secs": 60})),
+            || false,
+        );
+        assert_eq!(conflict.error.as_ref().unwrap().code, ErrorCode::ProfileBusy);
+        assert!(!serde_json::to_string(&conflict).unwrap().contains(&credential));
+
+        mgr.release_lease(&credential).unwrap();
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ipc_replay_after_restart_is_durable_and_never_reexecutes() {
+        let base = std::env::temp_dir().join(format!("bn-ipc-durable-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "ipc-durable");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let profile = mgr.create_profile("IPC 持久", &[], None, None, false).unwrap();
+        let request = |id: &str, method: &str, params: Value| IpcRequest {
+            version: PROTOCOL_VERSION, request_id: id.into(), method: method.into(), params,
+        };
+        let acquired = mgr.dispatch_ipc_request(
+            request("lease-d", "lease.acquire", json!({"id": profile.id, "owner": "agent", "ttl_secs": 300})),
+            || false,
+        );
+        let credential = acquired.result.as_ref().unwrap()["lease_id"].as_str().unwrap().to_string();
+        drop(mgr);
+
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        assert!(mgr.get_lease_status().unwrap().is_some(), "the lease survives the core restart");
+        let replay = mgr.dispatch_ipc_request(
+            request("lease-d", "lease.acquire", json!({"id": profile.id, "owner": "agent", "ttl_secs": 300})),
+            || false,
+        );
+        assert!(!serde_json::to_string(&replay).unwrap().contains(&credential));
+        assert_eq!(replay.error.unwrap().code, ErrorCode::StateUnknown);
+        assert_eq!(mgr.get_lease_statuses().unwrap().len(), 1, "the replay must not acquire a second lease");
+        let status = mgr.dispatch_ipc_request(request("status-d", "request.status", json!({"request_id": "lease-d"})), || false);
+        let status = status.result.unwrap();
+        assert_eq!(status["state"], "completed");
+        assert!(!status.to_string().contains(&credential));
+        mgr.release_lease(&credential).unwrap();
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ipc_close_current_pins_the_target_and_replays_it() {
+        let base = std::env::temp_dir().join(format!("bn-ipc-pin-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "ipc-pin");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let first = mgr.create_profile("IPC 目标", &[], None, None, false).unwrap();
+        let second = mgr.create_profile("IPC 其他", &[], None, None, false).unwrap();
+        let request = |id: &str, method: &str, params: Value| IpcRequest {
+            version: PROTOCOL_VERSION, request_id: id.into(), method: method.into(), params,
+        };
+        let close = request("close-1", "profile.close", json!({"current": true}));
+        // The resolved target is fixed before the request completes.
+        assert!(matches!(mgr.ipc_registry.begin(&mgr.db, &close).unwrap(), BeginDecision::Proceed));
+        mgr.ipc_registry.pin_target(&mgr.db, &close.request_id, &first.id).unwrap();
+        let result = json!({"id": first.id, "name": first.name, "ok": true, "status": "stopped", "already_stopped": false});
+        mgr.ipc_registry.finish(&mgr.db, &close, &IpcResponse::ok(close.request_id.clone(), result.clone())).unwrap();
+        drop(mgr);
+
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let status = mgr.dispatch_ipc_request(request("status-1", "request.status", json!({"request_id": "close-1"})), || false);
+        let status = status.result.unwrap();
+        assert_eq!(status["target_profile_id"], first.id);
+        // The replay returns the pinned target and never selects another profile.
+        let replay = mgr.dispatch_ipc_request(close, || false);
+        assert_eq!(replay.result.unwrap(), result);
+        assert_ne!(status["target_profile_id"], second.id);
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ipc_interrupted_request_stays_unknown_and_is_not_reexecuted() {
+        let base = std::env::temp_dir().join(format!("bn-ipc-unknown-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "ipc-unknown");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let profile = mgr.create_profile("IPC 中断", &[], None, None, false).unwrap();
+        let request = |id: &str, method: &str, params: Value| IpcRequest {
+            version: PROTOCOL_VERSION, request_id: id.into(), method: method.into(), params,
+        };
+        let pending = request("int-1", "lease.acquire", json!({"id": profile.id, "owner": "agent", "ttl_secs": 120}));
+        // The core dies while the request is still running: the record stays pending.
+        assert!(matches!(mgr.ipc_registry.begin(&mgr.db, &pending).unwrap(), BeginDecision::Proceed));
+        drop(mgr);
+
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let replay = mgr.dispatch_ipc_request(pending, || false);
+        let error = replay.error.expect("an interrupted request must not be executed again");
+        assert_eq!(error.code, ErrorCode::StateUnknown);
+        assert_eq!(error.details.unwrap()["interrupted"], true);
+        assert!(mgr.get_lease_status().unwrap().is_none(), "the interrupted request must not acquire a lease");
+        let status = mgr.dispatch_ipc_request(request("status-1", "request.status", json!({"request_id": "int-1"})), || false);
+        let status = status.result.unwrap();
+        assert_eq!(status["state"], "interrupted");
+        assert_eq!(status["effect_unknown"], true);
+        assert!(status.get("cached_response").is_none());
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn lease_bound_operations_reject_a_foreign_credential() {
+        let base = std::env::temp_dir().join(format!("bn-lease-bound-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "lease-bound");
+        let mgr = CoreManager::new(storage.clone()).unwrap();
+        let profile = mgr.create_profile("租约边界", &[], None, None, false).unwrap();
+        let lease = mgr.acquire_lease((&profile.id, false), "owner-a", Some(120)).unwrap();
+        let foreign = mgr.acquire_lease((&profile.id, false), "owner-b", Some(60));
+        assert!(foreign.is_err(), "a second task cannot take the same profile");
+        // Another task without the credential cannot operate on the leased profile.
+        let denied = mgr.close_profile_guarded(&profile.id, None, "test").unwrap_err();
+        assert_eq!(denied.code, ErrorCode::ProfileBusy);
+        // The holder can operate with its own credential.
+        assert!(mgr.close_profile_guarded(&profile.id, Some(&lease.lease_id), "test").is_ok());
+        mgr.release_lease(&lease.lease_id).unwrap();
+        drop(mgr);
+        fs::remove_dir_all(base).unwrap();
     }

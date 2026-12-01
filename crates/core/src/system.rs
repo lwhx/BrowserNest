@@ -891,7 +891,9 @@ pub fn build_backup_filename(profile_name: &str) -> String {
     format!("{safe}-{ts}-{}.zip", Uuid::new_v4())
 }
 
-/// 按环境 UUID 自动滚动清理超出保留上限的旧冷备份（仅清理含匹配 `profile_id` 清单的 ZIP，绝不误删其他环境或无清单手工文件）
+/// 按环境 UUID 自动滚动清理超出保留上限的旧冷备份：
+/// 只统计完整读取校验通过的归档（清单可解析、条目数一致、关键文件摘要匹配），损坏归档不计入保留额度也不删除；
+/// 最新一份通过校验的归档始终受保护。
 pub fn prune_old_backups_for_profile(
     backups_dir: &Path,
     profile_id: &str,
@@ -922,26 +924,11 @@ pub fn prune_old_backups_for_profile(
         if !meta.is_file() || (meta.file_attributes() & 0x400) != 0 {
             continue;
         }
-        let Ok(file) = fs::File::open(to_extended_path(&path)) else {
-            continue;
-        };
-        let Ok(mut archive) = zip::ZipArchive::new(file) else {
-            continue;
-        };
-        let Ok(manifest_entry) = archive.by_name(BACKUP_MANIFEST) else {
-            continue;
-        };
-        if manifest_entry.size() > 16384 {
+        if !is_validated_backup_archive(&path, profile_id) {
             continue;
         }
-        let Ok(manifest) = serde_json::from_reader::<_, BackupManifest>(manifest_entry.take(16384))
-        else {
-            continue;
-        };
-        if manifest.profile_id == profile_id {
-            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            owned.push((mtime, path));
-        }
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        owned.push((mtime, path));
     }
     if owned.len() <= keep_latest {
         return 0;
@@ -954,6 +941,74 @@ pub fn prune_old_backups_for_profile(
         }
     }
     removed
+}
+
+/// 完整读取归档并核对清单、条目数量与关键文件摘要，确认备份真正可恢复
+fn is_validated_backup_archive(path: &Path, profile_id: &str) -> bool {
+    let Ok(file) = fs::File::open(to_extended_path(path)) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let mut manifest: Option<BackupManifest> = None;
+    for index in 0..archive.len() {
+        let Ok(mut entry) = archive.by_index(index) else {
+            return false;
+        };
+        let Some(rel) = entry.enclosed_name() else {
+            return false;
+        };
+        if rel.to_string_lossy().eq_ignore_ascii_case(BACKUP_MANIFEST) {
+            if entry.size() > 16384 {
+                return false;
+            }
+            let Ok(parsed) = serde_json::from_reader::<_, BackupManifest>(entry.take(16384)) else {
+                return false;
+            };
+            manifest = Some(parsed);
+            continue;
+        }
+        if std::io::copy(&mut entry, &mut std::io::sink()).is_err() {
+            return false;
+        }
+    }
+    let Some(manifest) = manifest else {
+        return false;
+    };
+    if manifest.profile_id != profile_id || !matches!(manifest.version, 1 | 2) {
+        return false;
+    }
+    if archive.len() != manifest.file_count + 1 {
+        return false;
+    }
+    for (rel_key, expected_hash) in &manifest.key_sha256 {
+        let mut bytes = Vec::new();
+        if !read_archive_entry(&mut archive, rel_key, &mut bytes) {
+            return false;
+        }
+        if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_hash) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 按规范化相对路径读取归档条目（大小写无关，与备份清单登记的键一致）
+fn read_archive_entry(archive: &mut zip::ZipArchive<std::fs::File>, rel_key: &str, out: &mut Vec<u8>) -> bool {
+    let count = archive.len();
+    for index in 0..count {
+        let Ok(mut entry) = archive.by_index(index) else {
+            return false;
+        };
+        let matches = entry.enclosed_name().is_some_and(|name| {
+            name.to_string_lossy().replace('\\', "/").to_ascii_lowercase() == rel_key
+        });
+        if matches {
+            return std::io::copy(&mut entry, out).is_ok();
+        }
+    }
+    false
 }
 
 /// Recover a restore interrupted between the two directory renames. Never
@@ -996,20 +1051,13 @@ pub fn recover_interrupted_restore(user_data_dir: &Path) -> CoreResult<()> {
 ///
 /// 当 `allow_legacy_without_manifest = true` 时，在人工显式确认的前提下兼容导入旧版无 `.browsernest-backup.json` 清单的合法 Brave 备份，
 /// 但仍强制校验路径安全、防 Zip Slip、必含 `Default/Preferences`、大小与磁盘空间上限。
-pub fn restore_user_data_from_zip(
-    zip_path: &Path,
-    user_data_dir: &Path,
-    profile_id: &str,
-) -> CoreResult<usize> {
-    restore_user_data_from_zip_with_options(zip_path, user_data_dir, profile_id, false)
-}
-
-pub fn restore_user_data_from_zip_with_options(
+/// 解压并校验冷备份 ZIP，返回同卷暂存目录标识与文件数；不触碰现有环境目录。
+pub(crate) fn stage_zip_for_restore(
     zip_path: &Path,
     user_data_dir: &Path,
     profile_id: &str,
     allow_legacy_without_manifest: bool,
-) -> CoreResult<usize> {
+) -> CoreResult<(Uuid, usize)> {
     let parent = user_data_dir.parent().ok_or_else(|| {
         CoreError::new(ErrorCode::UnsafePath, "无法解析环境目录父路径。")
     })?;
@@ -1128,7 +1176,6 @@ pub fn restore_user_data_from_zip_with_options(
     // 2. 解压至同卷同级暂存目录
     let txid = Uuid::new_v4();
     let staging_dir = parent.join(format!(".restore-staging-{txid}"));
-    let rollback_dir = parent.join(format!(".user-data-rollback-{txid}"));
     let ext_staging = to_extended_path(&staging_dir);
     fs::create_dir(&ext_staging)?;
 
@@ -1229,7 +1276,30 @@ pub fn restore_user_data_from_zip_with_options(
         return Err(e);
     }
 
-    // 3. 安全切换：原 user-data 改名保底 → staging 改名生效 → 清理保底副本（失败自动回滚）
+    Ok((txid, restored_files))
+}
+
+pub fn restore_user_data_from_zip(
+    zip_path: &Path,
+    user_data_dir: &Path,
+    profile_id: &str,
+) -> CoreResult<usize> {
+    restore_user_data_from_zip_with_options(zip_path, user_data_dir, profile_id, false)
+}
+
+/// 从冷备份 ZIP 安全还原 `user-data`（先解压暂存再原子替换，失败回滚原数据）
+pub fn restore_user_data_from_zip_with_options(
+    zip_path: &Path,
+    user_data_dir: &Path,
+    profile_id: &str,
+    allow_legacy_without_manifest: bool,
+) -> CoreResult<usize> {
+    let (txid, restored_files) = stage_zip_for_restore(zip_path, user_data_dir, profile_id, allow_legacy_without_manifest)?;
+    let parent = user_data_dir.parent().ok_or_else(|| {
+        CoreError::new(ErrorCode::UnsafePath, "无法解析环境目录父路径。")
+    })?;
+    let ext_staging = to_extended_path(&parent.join(format!(".restore-staging-{txid}")));
+    let rollback_dir = parent.join(format!(".user-data-rollback-{txid}"));
     let ext_user_data = to_extended_path(user_data_dir);
     let ext_rollback = to_extended_path(&rollback_dir);
     let had_old = ext_user_data.exists();
@@ -1242,9 +1312,7 @@ pub fn restore_user_data_from_zip_with_options(
             ));
         }
     }
-
     if let Err(e) = fs::rename(&ext_staging, &ext_user_data) {
-        // 切换失败立即回滚原目录
         if had_old {
             if let Err(rollback_error) = fs::rename(&ext_rollback, &ext_user_data) {
                 return Err(CoreError::new(ErrorCode::StorageError, format!("恢复失败且回滚失败：{rollback_error}。原数据保留在 {}，请勿启动该环境。原错误：{e}", rollback_dir.display())));
@@ -1253,13 +1321,12 @@ pub fn restore_user_data_from_zip_with_options(
         let _ = fs::remove_dir_all(&ext_staging);
         return Err(CoreError::new(ErrorCode::StorageError, format!("启用恢复目录失败，已回滚原数据：{e}")));
     }
-
-    // Keep the old data as a recoverable snapshot; never silently delete it.
     Ok(restored_files)
 }
 
+
 /// 校验并解析受控的恢复前保底快照目录（仅允许 `.user-data-rollback-<uuid>`）
-fn resolve_validated_rollback_snapshot(profile_dir: &Path, snapshot_name: &str) -> CoreResult<PathBuf> {
+pub(crate) fn resolve_validated_rollback_snapshot(profile_dir: &Path, snapshot_name: &str) -> CoreResult<PathBuf> {
     let trimmed = snapshot_name.trim();
     let Some(id) = trimmed.strip_prefix(".user-data-rollback-") else {
         return Err(CoreError::new(ErrorCode::UnsafePath, "非法快照目录名。"));
@@ -1405,6 +1472,8 @@ mod tests {
     use std::io::Write;
     use uuid::Uuid;
 
+    const BACKUP_MANIFEST: &str = ".browsernest-backup.json";
+
     #[test]
     fn test_restore_rejects_non_brave_zip_and_restores_valid_backup() {
         let base = std::env::temp_dir().join(format!("bn_zip_test_{}", Uuid::new_v4()));
@@ -1523,3 +1592,77 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+    /// 存储审计回归：滚动清理只统计通过完整性校验的归档，损坏归档不占用保留额度也不被删除，最新有效备份受保护
+    #[test]
+    fn storage_audit_backup_prune_counts_only_validated_archives_and_protects_latest() {
+        let base = std::env::temp_dir().join(format!("bn-prune-audit-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let profile_id = "00000000-0000-4000-8000-0000000000aa";
+        let mut valid_paths = Vec::new();
+        for index in 0..3 {
+            let path = base.join(format!("valid-{index}.zip"));
+            {
+                let file = fs::File::create(&path).unwrap();
+                let mut zip = zip::ZipWriter::new(file);
+                let options = zip::write::SimpleFileOptions::default();
+                zip.start_file("Default/Preferences", options).unwrap();
+                zip.write_all(b"{\"profile\":{}}").unwrap();
+                zip.start_file(BACKUP_MANIFEST, options).unwrap();
+                zip.write_all(
+                    format!(
+                        "{{\"version\":2,\"profile_id\":\"{profile_id}\",\"file_count\":1,\"key_sha256\":{{\"default/preferences\":\"{}\"}}}}",
+                        sha256_hex(b"{\"profile\":{}}")
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                zip.finish().unwrap();
+            }
+            valid_paths.push(path);
+        }
+        // 损坏归档：清单可解析但内容被截断，完整读取时校验失败
+        let broken = base.join("broken.zip");
+        {
+            let file = fs::File::create(&broken).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("Default/Preferences", options).unwrap();
+            zip.write_all(b"{\"profile\":{\"tampered\":true}}").unwrap();
+            zip.start_file(BACKUP_MANIFEST, options).unwrap();
+            zip.write_all(
+                format!(
+                    "{{\"version\":2,\"profile_id\":\"{profile_id}\",\"file_count\":1,\"key_sha256\":{{\"default/preferences\":\"{}\"}}}}",
+                    sha256_hex(b"{}")
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            zip.finish().unwrap();
+        }
+        // 无关归档：属于其他环境
+        let foreign = base.join("foreign.zip");
+        {
+            let file = fs::File::create(&foreign).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("Default/Preferences", options).unwrap();
+            zip.write_all(b"{}").unwrap();
+            zip.start_file(BACKUP_MANIFEST, options).unwrap();
+            zip.write_all(br#"{"version":2,"profile_id":"other","file_count":1}"#).unwrap();
+            zip.finish().unwrap();
+        }
+        let removed = prune_old_backups_for_profile(&base, profile_id, 2);
+        assert_eq!(removed, 1, "只应清理超出额度的有效归档");
+        assert!(broken.exists(), "损坏归档必须保留给人工核验");
+        assert!(foreign.exists(), "其他环境的归档绝不能被清理");
+        assert_eq!(valid_paths.iter().filter(|path| path.exists()).count(), 2);
+        // 最新有效备份始终受保护
+        let newest = valid_paths.iter().filter(|path| path.exists()).max_by_key(|path| {
+            fs::metadata(path).unwrap().modified().unwrap()
+        }).unwrap();
+        assert!(newest.exists());
+        assert_eq!(prune_old_backups_for_profile(&base, profile_id, 2), 0);
+
+        fs::remove_dir_all(base).unwrap();
+    }

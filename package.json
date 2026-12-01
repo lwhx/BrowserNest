@@ -7,7 +7,11 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:windows": "npm run build && cargo build --locked --release -p browsernest-cli && cargo build --locked --release -p browsernest",
+    "package:portable": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-portable.ps1",
+    "package:nsis": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-nsis.ps1",
+    "test:packaging": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test-package-portable.ps1"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",

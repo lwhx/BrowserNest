@@ -1,295 +1,310 @@
-//! IPC 请求幂等去重与执行状态注册表。
-//!
-//! 解决两类并发/重放缺陷：
-//! 1. 两个相同 `request_id` 并发进入时，先原子登记 `in_progress` 占位，拦截并发重复执行；
-//! 2. 绑定 `method + canonical(params)` 指纹，若同一 `request_id` 被误用于不同命令或不同参数，立即拒绝；
-//! 3. `request.status` 明确区分 `in_progress` / `completed` / `failed` / `not_found`。
+//! Durable deduplication for IPC operations with side effects.
 
-use browsernest_protocol::{ErrorCode, ErrorPayload, IpcResponse};
+use crate::db::Database;
+use crate::error::{CoreError, CoreResult};
+use crate::system::sha256_hex;
+use crate::validation::validate_ipc_request_id;
+use browsernest_protocol::{ErrorCode, IpcRequest, IpcResponse, MAX_FRAME_SIZE};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use uuid::Uuid;
 
-const IPC_DEDUP_TTL: Duration = Duration::from_secs(180);
-const IPC_DEDUP_MAX_ENTRIES: usize = 256;
+const OPEN_CACHE_CAPACITY: usize = 256;
+const MAX_HISTORY_RESPONSE: usize = MAX_FRAME_SIZE - 4096;
 
-#[derive(Debug, Clone)]
-enum RequestState {
-    InProgress,
-    Completed(IpcResponse),
-    Failed(IpcResponse),
+pub(crate) enum BeginDecision {
+    Proceed,
+    Replay(IpcResponse),
 }
 
-#[derive(Debug, Clone)]
-struct RequestRecord {
+pub struct IpcRequestRegistry {
+    epoch: Uuid,
+    open_responses: Mutex<VecDeque<IpcResponse>>,
+}
+
+struct JournalEntry {
     fingerprint: String,
     method: String,
-    state: RequestState,
-    updated_at: Instant,
-}
-
-/// 原子入口判定结果
-pub enum BeginDecision {
-    /// 首次进入，已原子占位 `in_progress`，调用方可执行业务逻辑并在结束后调用 `finish`
-    Proceed,
-    /// 命中已完成/已失败的同指纹历史响应，可直接重放
-    Replay(IpcResponse),
-    /// 拒绝（并发执行中，或同 `request_id` 被复用到不同方法/参数）
-    Reject(ErrorPayload),
-}
-
-/// 线程安全有界 IPC 请求注册表
-pub struct IpcRequestRegistry {
-    inner: Mutex<(HashMap<String, RequestRecord>, VecDeque<String>)>,
-}
-
-impl Default for IpcRequestRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
+    epoch: String,
+    state: String,
+    response: Option<String>,
+    target_profile_id: Option<String>,
 }
 
 impl IpcRequestRegistry {
-    pub fn new() -> Self {
-        Self {
-            inner: Mutex::new((HashMap::new(), VecDeque::new())),
+    pub fn load_from_db(db: &Database) -> CoreResult<Self> {
+        db.connect()?.execute_batch(
+            "CREATE TABLE IF NOT EXISTS ipc_request_journal (
+                request_key TEXT PRIMARY KEY NOT NULL,
+                fingerprint TEXT NOT NULL,
+                method TEXT NOT NULL,
+                epoch TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'completed', 'failed')),
+                response_json TEXT,
+                target_profile_id TEXT
+            );",
+        )?;
+        Ok(Self {
+            epoch: Uuid::new_v4(),
+            open_responses: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub(crate) fn begin(&self, db: &Database, req: &IpcRequest) -> CoreResult<BeginDecision> {
+        if req.request_id.is_empty() {
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "此操作必须提供 request_id。"));
         }
-    }
-
-    /// 计算 `method + 键排序后的规范 JSON 参数` 的确定性指纹
-    pub fn compute_fingerprint(method: &str, params: &Value) -> String {
-        let canonical = canonicalize_json(params);
-        let serialized = serde_json::to_string(&canonical).unwrap_or_default();
-        format!("{method}::{serialized}")
-    }
-
-    /// 全表扫描清理已过期条目（保留仍在 `InProgress` 的活跃条目，消除队头阻塞）
-    fn evict_expired(
-        map: &mut HashMap<String, RequestRecord>,
-        order: &mut VecDeque<String>,
-    ) {
-        let now = Instant::now();
-        order.retain(|id| {
-            let keep = match map.get(id) {
-                None => false,
-                Some(rec) => {
-                    matches!(rec.state, RequestState::InProgress)
-                        || now.saturating_duration_since(rec.updated_at) < IPC_DEDUP_TTL
-                }
-            };
-            if !keep {
-                map.remove(id);
+        validate_ipc_request_id(&req.request_id)?;
+        // Value objects serialize in key order with the workspace's serde_json configuration.
+        let fingerprint = sha256_hex(&serde_json::to_vec(&(&req.method, &req.params))?);
+        let key = request_key(&req.request_id);
+        let conn = db.connect()?;
+        let inserted = conn.execute(
+            "INSERT INTO ipc_request_journal (request_key, fingerprint, method, epoch, state)
+             VALUES (?1, ?2, ?3, ?4, 'pending') ON CONFLICT(request_key) DO NOTHING",
+            params![key, fingerprint, req.method, self.epoch.to_string()],
+        )?;
+        if inserted == 1 {
+            return Ok(BeginDecision::Proceed);
+        }
+        let entry = read_entry(&conn, &key)?.ok_or_else(journal_error)?;
+        drop(conn);
+        if entry.fingerprint != fingerprint {
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "request_id 已用于其他方法或参数。"));
+        }
+        match self.state(&entry) {
+            "in_progress" => Err(CoreError::new(ErrorCode::ProfileBusy, "此请求正在执行，请通过 request-status 查询。")),
+            "interrupted" => Err(CoreError::new(ErrorCode::StateUnknown, "原请求执行中断，实际效果未知。请通过 request-status 核验。")
+                .with_details(json!({"interrupted": true, "effect_unknown": true}))),
+            "completed" if entry.method == "lease.acquire" => {
+                Err(CoreError::new(ErrorCode::StateUnknown,
+                    "原租约申请已完成，凭证无法通过请求历史恢复。请使用已有凭证或等待租约到期。")
+                    .with_details(json!({"original_request_completed": true, "credential_available": false})))
             }
-            keep
-        });
-    }
-
-    /// 执行前原子占位或重放判定（严格拒绝含首尾空白的非法 request_id，防止客户端与服务端匹配不一致，Bug 07）
-    pub fn begin_or_replay(
-        &self,
-        request_id: &str,
-        method: &str,
-        params: &Value,
-    ) -> BeginDecision {
-        if request_id.is_empty() {
-            return BeginDecision::Proceed;
-        }
-        if request_id != request_id.trim() || request_id.chars().any(char::is_control) {
-            return BeginDecision::Reject(ErrorPayload::new(
-                ErrorCode::InvalidArgument,
-                "request_id 不能包含首尾空白字符或控制字符。",
-            ));
-        }
-        let id = request_id;
-        let fp = Self::compute_fingerprint(method, params);
-        let Ok(mut guard) = self.inner.lock() else {
-            return BeginDecision::Proceed;
-        };
-        let (map, order) = &mut *guard;
-        Self::evict_expired(map, order);
-
-        if let Some(existing) = map.get(id) {
-            if existing.fingerprint != fp {
-                return BeginDecision::Reject(ErrorPayload::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "request_id `{id}` 已被其他请求（{}）占用，禁止在不同方法或不同参数间复用同一 request_id。",
-                        existing.method
-                    ),
-                ));
-            }
-            return match &existing.state {
-                RequestState::InProgress => BeginDecision::Reject(ErrorPayload::new(
-                    ErrorCode::ProfileBusy,
-                    format!(
-                        "相同 request_id `{id}` 正在执行中，已拦截并发重复执行；请稍后通过 request-status 查询最终结果。"
-                    ),
-                )),
-                RequestState::Completed(resp) | RequestState::Failed(resp) => {
-                    BeginDecision::Replay(resp.clone())
-                }
-            };
-        }
-
-        order.push_back(id.to_string());
-        map.insert(
-            id.to_string(),
-            RequestRecord {
-                fingerprint: fp,
-                method: method.to_string(),
-                state: RequestState::InProgress,
-                updated_at: Instant::now(),
-            },
-        );
-        while order.len() > IPC_DEDUP_MAX_ENTRIES {
-            // 优先淘汰最早的已完成记录，不淘汰仍在执行中的占位记录
-            if let Some(pos) = order.iter().position(|k| {
-                map.get(k)
-                    .map(|r| !matches!(r.state, RequestState::InProgress))
-                    .unwrap_or(true)
-            }) {
-                if let Some(evicted) = order.remove(pos) {
-                    map.remove(&evicted);
-                }
-            } else {
-                break;
+            _ => {
+                let response = self.cached_open(&req.request_id).or(entry.response(&req.request_id)?)
+                    .ok_or_else(journal_error)?;
+                Ok(BeginDecision::Replay(response))
             }
         }
-        BeginDecision::Proceed
     }
 
-    /// 将占位的 `request_id` 更新为已完成或已失败并缓存最终响应
-    pub fn finish(&self, request_id: &str, resp: &IpcResponse) {
-        let id = request_id.trim();
-        if id.is_empty() {
-            return;
+    pub(crate) fn finish(&self, db: &Database, req: &IpcRequest, response: &IpcResponse) -> CoreResult<()> {
+        let state = if response.error.is_some() { "failed" } else { "completed" };
+        let mut saved = response.clone();
+        saved.request_id.clear();
+        if let Some(error) = saved.error.as_mut() {
+            // Diagnostics can contain arbitrary input. Persist the code and a fixed message.
+            error.message = "原请求失败。".into();
+            error.id = None;
+            error.details = None;
         }
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
+        if let Some(result) = saved.result.as_mut() {
+            redact_result(result, req.params.get("lease_id").and_then(Value::as_str));
+        }
+        let mut raw = serde_json::to_string(&saved)?;
+        if raw.len() > MAX_HISTORY_RESPONSE {
+            raw = serde_json::to_string(&IpcResponse::err(String::new(), CoreError::new(
+                ErrorCode::ResponseTooLarge, "原请求响应超过历史记录上限。",
+            ).to_payload()))?;
+        }
+        let updated = db.connect()?.execute(
+            "UPDATE ipc_request_journal SET state = ?2, response_json = ?3
+             WHERE request_key = ?1 AND epoch = ?4 AND state = 'pending'",
+            params![request_key(&req.request_id), state, raw, self.epoch.to_string()],
+        )?;
+        if updated != 1 {
+            return Err(journal_error());
+        }
+        if req.method == "profile.open" && response.error.is_none() {
+            if let Ok(mut cache) = self.open_responses.lock() {
+                if cache.len() >= OPEN_CACHE_CAPACITY {
+                    cache.pop_front();
+                }
+                cache.push_back(response.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn query_status(&self, db: &Database, request_id: &str) -> CoreResult<Value> {
+        validate_ipc_request_id(request_id)?;
+        let entry = {
+            let conn = db.connect()?;
+            read_entry(&conn, &request_key(request_id))?
         };
-        let (map, _) = &mut *guard;
-        if let Some(rec) = map.get_mut(id) {
-            rec.state = if resp.error.is_none() {
-                RequestState::Completed(resp.clone())
-            } else {
-                RequestState::Failed(resp.clone())
-            };
-            rec.updated_at = Instant::now();
+        let Some(entry) = entry else {
+            return Ok(json!({"ok": true, "found": false, "state": "not_found"}));
+        };
+        let state = self.state(&entry);
+        let mut status = json!({"ok": true, "found": true, "state": state, "method": entry.method});
+        if let Some(target) = &entry.target_profile_id {
+            status["target_profile_id"] = json!(target);
+        }
+        if let Some(response) = entry.response(request_id)? {
+            status["cached_response"] = serde_json::to_value(response)?;
+        }
+        if state == "interrupted" {
+            status["effect_unknown"] = json!(true);
+        }
+        Ok(status)
+    }
+
+    fn state<'a>(&self, entry: &'a JournalEntry) -> &'a str {
+        if entry.state != "pending" {
+            &entry.state
+        } else if entry.epoch == self.epoch.to_string() {
+            "in_progress"
+        } else {
+            "interrupted"
         }
     }
 
-    /// 按 `request_id` 查询当前状态（明确区分 `in_progress` / `completed` / `failed` / `not_found`）
-    pub fn query_status(&self, request_id: &str) -> Value {
-        let id = request_id.trim();
-        let Ok(mut guard) = self.inner.lock() else {
-            return json!({ "ok": true, "found": false, "state": "not_found" });
-        };
-        let (map, order) = &mut *guard;
-        Self::evict_expired(map, order);
-
-        match map.get(id) {
-            None => json!({
-                "ok": true,
-                "found": false,
-                "state": "not_found",
-            }),
-            Some(rec) => match &rec.state {
-                RequestState::InProgress => json!({
-                    "ok": true,
-                    "found": true,
-                    "state": "in_progress",
-                    "method": rec.method,
-                }),
-                RequestState::Completed(resp) => json!({
-                    "ok": true,
-                    "found": true,
-                    "state": "completed",
-                    "method": rec.method,
-                    "cached_response": resp,
-                }),
-                RequestState::Failed(resp) => json!({
-                    "ok": true,
-                    "found": true,
-                    "state": "failed",
-                    "method": rec.method,
-                    "cached_response": resp,
-                }),
-            },
+    /// Fix the resolved target of `close --current` before acting; replays and status reuse it and never re-resolve.
+    pub(crate) fn pin_target(&self, db: &Database, request_id: &str, profile_id: &str) -> CoreResult<()> {
+        let updated = db.connect()?.execute(
+            "UPDATE ipc_request_journal SET target_profile_id = ?2
+             WHERE request_key = ?1 AND epoch = ?3 AND state = 'pending'",
+            params![request_key(request_id), profile_id, self.epoch.to_string()],
+        )?;
+        if updated != 1 {
+            return Err(journal_error());
         }
+        Ok(())
+    }
+
+    pub(crate) fn cached_open(&self, request_id: &str) -> Option<IpcResponse> {
+        self.open_responses.lock().ok()?.iter().find(|response| response.request_id == request_id).cloned()
     }
 }
 
-/// 递归排序 JSON 对象键名，确保参数顺序不同但语义等价的请求产出一致指纹
-fn canonicalize_json(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => {
-            let sorted: BTreeMap<String, Value> = map
-                .iter()
-                .map(|(k, val)| (k.clone(), canonicalize_json(val)))
-                .collect();
-            let mut out = serde_json::Map::new();
-            for (k, val) in sorted {
-                out.insert(k, val);
+impl JournalEntry {
+    fn response(&self, request_id: &str) -> CoreResult<Option<IpcResponse>> {
+        self.response.as_ref().map(|raw| {
+            let mut response: IpcResponse = serde_json::from_str(raw)?;
+            response.request_id = request_id.to_owned();
+            Ok(response)
+        }).transpose()
+    }
+}
+
+fn request_key(id: &str) -> String {
+    sha256_hex(id.as_bytes())
+}
+
+fn read_entry(conn: &Connection, key: &str) -> CoreResult<Option<JournalEntry>> {
+    Ok(conn.query_row(
+        "SELECT fingerprint, method, epoch, state, response_json, target_profile_id
+         FROM ipc_request_journal WHERE request_key = ?1",
+        [key],
+        |row| Ok(JournalEntry {
+            fingerprint: row.get(0)?, method: row.get(1)?, epoch: row.get(2)?,
+            state: row.get(3)?, response: row.get(4)?, target_profile_id: row.get(5)?,
+        }),
+    ).optional()?)
+}
+
+fn journal_error() -> CoreError {
+    CoreError::new(ErrorCode::StateUnknown, "无法核验原请求的日志，请通过 request-status 查询结果。")
+}
+
+fn redact_result(value: &mut Value, credential: Option<&str>) {
+    match value {
+        Value::Object(fields) => {
+            for key in ["lease_id", "cdp_host", "cdp_port", "cdp_url", "ws_endpoint"] {
+                fields.remove(key);
             }
-            Value::Object(out)
+            for child in fields.values_mut() {
+                redact_result(child, credential);
+            }
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(canonicalize_json).collect()),
-        other => other.clone(),
+        Value::Array(items) => items.iter_mut().for_each(|item| redact_result(item, credential)),
+        Value::String(text) => {
+            if let Some(secret) = credential.map(str::trim).filter(|secret| !secret.is_empty()) {
+                *text = text.replace(secret, "[redacted]");
+            }
+        }
+        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use browsernest_protocol::PROTOCOL_VERSION;
+    use std::path::Path;
+
+    fn request(id: &str, method: &str, params: Value) -> IpcRequest {
+        IpcRequest { version: PROTOCOL_VERSION, request_id: id.into(), method: method.into(), params }
+    }
 
     #[test]
-    fn test_in_progress_blocks_concurrent_duplicate_and_checks_fingerprint() {
-        let reg = IpcRequestRegistry::new();
-        let p1 = json!({ "name": "抖音-01", "switch": true });
-        let p1_reordered = json!({ "switch": true, "name": "抖音-01" });
-        let p2 = json!({ "name": "小红书-01", "switch": true });
-
-        // 1. 首次进入占位 InProgress
-        assert!(matches!(
-            reg.begin_or_replay("req-1", "profile.open", &p1),
-            BeginDecision::Proceed
-        ));
-        assert_eq!(reg.query_status("req-1")["state"], json!("in_progress"));
-
-        // 2. 并发相同请求（键顺序不同但语义一致）应被拦截为 ProfileBusy
-        match reg.begin_or_replay("req-1", "profile.open", &p1_reordered) {
-            BeginDecision::Reject(err) => assert_eq!(err.code, ErrorCode::ProfileBusy),
-            _ => panic!("expected ProfileBusy reject"),
+    fn completed_and_pending_ids_survive_database_reopen() {
+        let path = std::env::temp_dir().join(format!("bn-ipc-{}.sqlite", Uuid::new_v4()));
+        let done = request("done", "profile.close", json!({"current": true}));
+        let pending = request("pending", "profile.close", json!({"current": true}));
+        let db = Database::open(&path).unwrap();
+        let journal = IpcRequestRegistry::load_from_db(&db).unwrap();
+        for req in [&done, &pending] {
+            assert!(matches!(journal.begin(&db, req).unwrap(), BeginDecision::Proceed));
+            assert_eq!(journal.begin(&db, req).err().unwrap().code, ErrorCode::ProfileBusy);
         }
+        let response = IpcResponse::ok(done.request_id.clone(), json!({"id": "original-profile"}));
+        journal.finish(&db, &done, &response).unwrap();
+        drop(db);
 
-        // 3. 同一 request_id 用于不同方法或不同参数，应被拒绝为 InvalidArgument
-        match reg.begin_or_replay("req-1", "profile.close", &p1) {
-            BeginDecision::Reject(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
-            _ => panic!("expected InvalidArgument reject for method mismatch"),
-        }
-        match reg.begin_or_replay("req-1", "profile.open", &p2) {
-            BeginDecision::Reject(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
-            _ => panic!("expected InvalidArgument reject for params mismatch"),
-        }
+        let db = Database::open(&path).unwrap();
+        let journal = IpcRequestRegistry::load_from_db(&db).unwrap();
+        let BeginDecision::Replay(replay) = journal.begin(&db, &done).unwrap() else { panic!("expected replay") };
+        assert_eq!(replay.result, response.result);
+        assert_eq!(journal.query_status(&db, "pending").unwrap()["state"], "interrupted");
+        assert_eq!(journal.begin(&db, &pending).err().unwrap().code, ErrorCode::StateUnknown);
+        let changed = request("done", "profile.close", json!({"id": "different-profile"}));
+        assert_eq!(journal.begin(&db, &changed).err().unwrap().code, ErrorCode::InvalidArgument);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
 
-        // 4. 完成后可重放且 query_status 报告 completed
-        let ok_resp = IpcResponse::ok("req-1".into(), json!({ "ok": true }));
-        reg.finish("req-1", &ok_resp);
-        assert_eq!(reg.query_status("req-1")["state"], json!("completed"));
-        assert!(matches!(
-            reg.begin_or_replay("req-1", "profile.open", &p1_reordered),
-            BeginDecision::Replay(_)
-        ));
+    #[test]
+    fn status_and_journal_omit_lease_credentials() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let journal = IpcRequestRegistry::load_from_db(&db).unwrap();
+        let req = request("renew", "lease.heartbeat", json!({"lease_id": "synthetic-credential", "ttl_secs": 30}));
+        assert!(matches!(journal.begin(&db, &req).unwrap(), BeginDecision::Proceed));
+        let reordered = request("renew", "lease.heartbeat", json!({"ttl_secs": 30, "lease_id": "synthetic-credential"}));
+        assert_eq!(journal.begin(&db, &reordered).err().unwrap().code, ErrorCode::ProfileBusy);
+        journal.finish(&db, &req, &IpcResponse::ok(req.request_id.clone(), json!({
+            "lease_id": "synthetic-credential", "profile_id": "profile-a",
+        }))).unwrap();
+        let status = journal.query_status(&db, &req.request_id).unwrap();
+        assert_eq!(status["state"], "completed");
+        assert!(!status.to_string().contains("lease_id"));
+        let conn = db.connect().unwrap();
+        let entry = read_entry(&conn, &request_key(&req.request_id)).unwrap().unwrap();
+        assert!(!entry.fingerprint.contains("synthetic-credential"));
+        assert!(!entry.response.unwrap().contains("synthetic-credential"));
+        drop(conn);
+        let BeginDecision::Replay(response) = journal.begin(&db, &reordered).unwrap() else { panic!("expected replay") };
+        assert!(response.result.unwrap().get("lease_id").is_none());
+    }
 
-        // 5. Bug 07：含首尾空白或控制字符的 request_id 必须拒绝（InvalidArgument），禁止 trim 后静默归一碰撞
-        match reg.begin_or_replay(" req-1 ", "profile.open", &p1) {
-            BeginDecision::Reject(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
-            _ => panic!("expected InvalidArgument for padded request_id"),
+    #[test]
+    fn open_response_eviction_keeps_the_durable_record() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let journal = IpcRequestRegistry::load_from_db(&db).unwrap();
+        for index in 0..=OPEN_CACHE_CAPACITY {
+            let id = format!("open-{index}");
+            let req = request(&id, "profile.open", json!({"name": "A"}));
+            assert!(matches!(journal.begin(&db, &req).unwrap(), BeginDecision::Proceed));
+            journal.finish(&db, &req, &IpcResponse::ok(id, json!({"id": "profile-a", "ws_endpoint": "transient"}))).unwrap();
         }
-        match reg.begin_or_replay("req\tbad", "profile.open", &p1) {
-            BeginDecision::Reject(err) => assert_eq!(err.code, ErrorCode::InvalidArgument),
-            _ => panic!("expected InvalidArgument for control char request_id"),
-        }
+        assert!(journal.cached_open("open-0").is_none());
+        let req = request("open-0", "profile.open", json!({"name": "A"}));
+        let BeginDecision::Replay(response) = journal.begin(&db, &req).unwrap() else { panic!("expected replay") };
+        let result = response.result.unwrap();
+        assert_eq!(result["id"], "profile-a");
+        assert!(result.get("ws_endpoint").is_none());
     }
 }

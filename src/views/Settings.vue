@@ -43,6 +43,7 @@ const minimizeToTray = ref<boolean>(true);
 const autoStart = ref<boolean>(false);
 const savingPort = ref(false);
 const configuringRoot = ref(false);
+const managingMetadataBackup = ref(false);
 const togglingPath = ref(false);
 const busyTrashId = ref<string | null>(null);
 
@@ -118,6 +119,36 @@ async function handleConfigureRoot(suggestedPath?: string) {
   }
 }
 
+async function handleBackupMetadata() {
+  managingMetadataBackup.value = true;
+  try {
+    const path = await api.backupMetadataDatabase();
+    message.success(`元数据库备份已保存：${path}`);
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    managingMetadataBackup.value = false;
+  }
+}
+
+async function handleRestoreMetadata() {
+  managingMetadataBackup.value = true;
+  try {
+    const result = await api.restoreMissingMetadataDatabase();
+    if (result) {
+      storage.value = result;
+      initError.value = null;
+      message.success("元数据库已恢复");
+      emit("configured");
+      await loadAll();
+    }
+  } catch (err) {
+    message.error(parseError(err).message);
+  } finally {
+    managingMetadataBackup.value = false;
+  }
+}
+
 async function handlePickBrave() {
   try {
     const res = await api.pickBraveExecutable();
@@ -136,7 +167,7 @@ async function handleSavePort() {
     const saved = await api.setCdpPort(cdpPort.value);
     cdpPort.value = saved;
     if (storage.value) storage.value.cdp_port = saved;
-    message.success(`已保存受控本地 CDP 端口：127.0.0.1:${saved}`);
+    message.success(`已保存首选 CDP 端口 ${saved}`);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
@@ -283,6 +314,26 @@ onMounted(loadAll);
       <n-alert v-if="initError" type="error" :bordered="false" style="margin-bottom: 12px">
         上次配置的 Brave 用户数据目录不可用：{{ initError }}
       </n-alert>
+
+      <n-space v-if="storage?.configured || initError" style="margin-bottom: 12px">
+        <n-button
+          v-if="storage?.configured"
+          size="small"
+          :loading="managingMetadataBackup"
+          @click="handleBackupMetadata"
+        >
+          备份元数据库
+        </n-button>
+        <n-button
+          v-else
+          size="small"
+          :loading="managingMetadataBackup"
+          :disabled="configuringRoot"
+          @click="handleRestoreMetadata"
+        >
+          从备份恢复缺失的元数据库
+        </n-button>
+      </n-space>
 
       <template v-if="!storage?.configured">
         <n-alert type="warning" :bordered="false" style="margin-bottom: 12px">
@@ -432,10 +483,10 @@ onMounted(loadAll);
       </n-descriptions>
     </n-card>
 
-    <!-- 4. 受控本地 CDP 与 CLI 一步切号命令参考 -->
+    <!-- 4. 受控本地 CDP 与 CLI 命令参考 -->
     <n-card title="本地 AI 受控 CDP 接入（仅限 127.0.0.1 回环）" size="small">
       <div class="cdp-row">
-        <span>本地调试端口（1024–65535）：</span>
+        <span>首选调试端口（1024–65535）</span>
         <n-input-number v-model:value="cdpPort" :min="1024" :max="65535" style="width: 140px" />
         <n-button
           type="primary"
@@ -444,20 +495,20 @@ onMounted(loadAll);
           :loading="savingPort"
           @click="handleSavePort"
         >
-          保存端口
+          保存首选端口
         </n-button>
       </div>
 
       <n-alert type="info" :bordered="false" style="margin-top: 12px">
-        <div><strong>Skill 一步到位命令（按账号标签反查 + 自动优雅切号 + 返回 127.0.0.1:{{ cdpPort }}）：</strong></div>
-        <pre class="cli-example"># 推荐：一行命令直接打开“抖音-01”所在浏览器（若其他号开着自动优雅切号）
-browsernest-cli open --name "抖音-01" --switch --json
+        <div>各环境独立分配回环端口。新启动时从首选端口起查找可用端口，最多再查找后续 20 个端口。实际连接地址见运行概览或 CLI 返回值。</div>
+        <pre class="cli-example"># 按绑定账号打开指定环境，输出实际 CDP 地址
+browsernest-cli open --name "抖音-01" --json
 
-# 收尾：优雅关闭当前正在运行的浏览器（也可传 --name 或 --id）
-browsernest-cli close --current --json
+# 查看所有活动环境
+browsernest-cli active --all --json
 
-# 查看所有浏览器及绑定账号清单
-browsernest-cli list --json</pre>
+# 仅关闭指定环境，也可用 --id 指定 UUID
+browsernest-cli close --name "抖音-01" --json</pre>
       </n-alert>
     </n-card>
 

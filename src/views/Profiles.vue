@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   NAlert,
@@ -32,12 +32,11 @@ import {
   type RollbackSnapshot,
 } from "../api/client";
 import ProfileSnapshotsModal from "../components/ProfileSnapshotsModal.vue";
-import ProfileSwitchModal from "../components/ProfileSwitchModal.vue";
 
 const message = useMessage();
 
 const loading = ref(false);
-const busyId = ref<string | null>(null);
+const busyIds = ref(new Set<string>());
 const profiles = ref<ProfileDetail[]>([]);
 const searchQuery = ref("");
 
@@ -70,12 +69,6 @@ const snapshotsList = ref<RollbackSnapshot[]>([]);
 const loadingSnapshots = ref(false);
 const busySnapshotName = ref<string | null>(null);
 
-// 单开切号确认弹窗（同时记录运行环境 ID 与会话运行代次，Bug 11）
-const showSwitchModal = ref(false);
-const switchTarget = ref<ProfileDetail | null>(null);
-const blockingProfile = ref<{ id: string; name: string; generationId: string | null } | null>(null);
-const switching = ref(false);
-
 const quickTags = [
   { label: "小红书", color: "#E11D48" },
   { label: "视频号", color: "#059669" },
@@ -93,7 +86,12 @@ const totalAll = ref(0);
 const errorCount = ref(0);
 const lockedCount = ref(0);
 const runningCount = ref(0);
-const activeRunningProfile = ref<ProfileDetail | null>(null);
+const activeProfiles = ref<ProfileDetail[]>([]);
+const overviewExpanded = ref(false);
+const overviewPreviewCount = 3;
+const displayedActiveProfiles = computed(() =>
+  overviewExpanded.value ? activeProfiles.value : activeProfiles.value.slice(0, overviewPreviewCount)
+);
 const statusFilter = ref<"all" | "running" | "error" | "locked">("all");
 const filteredProfiles = computed(() => profiles.value);
 
@@ -103,6 +101,9 @@ let pollInFlight = false;
 let fetchSeq = 0;
 let manualLoadingCount = 0;
 let snapshotsReqSeq = 0;
+let locatingProfileId: string | null = null;
+let runtimeIdentity: string | null | undefined;
+const runtimeEvents = new Map<string, ProfileRuntimeChangedEvent>();
 
 /** 同 revision 内体积状态单调序（防止同代次晚到的 scanning 事件倒退覆盖 ready/error） */
 function sizeStatusRank(st?: string): number {
@@ -245,7 +246,7 @@ async function fetchProfiles(
   forceRuntimeRefresh = false,
   showError = !silent
 ) {
-  if (silent && !forceAfterAction && (document.hidden || pollInFlight || busyId.value !== null)) {
+  if (silent && !forceAfterAction && (document.hidden || pollInFlight || busyIds.value.size > 0)) {
     return;
   }
   const seq = ++fetchSeq;
@@ -255,41 +256,67 @@ async function fetchProfiles(
     loading.value = true;
   }
   try {
-    // 由后端 SQLite 统一执行 NFKC 搜索、状态筛选与分页，并复用 RuntimeMonitor 快照与异步 DiskUsageService
-    const pageData = await api.listProfilesPage({
+    const locateId = locatingProfileId;
+    const query = {
       page: currentPage.value,
       pageSize: pageSize.value,
       search: searchQuery.value,
       filter: statusFilter.value,
       refreshSizes: false,
       forceRuntimeRefresh,
-    });
-    if (seq === fetchSeq) {
-      const existingById = new Map(profiles.value.map((p) => [p.id, p]));
-      profiles.value = pageData.items.map((item) => {
-        const prev = existingById.get(item.id);
-        const mergedSize = mergeSizeFields(prev, item);
-        const mergedRt = mergeRuntimeFields(prev, item);
-        return { ...item, ...mergedSize, ...mergedRt };
-      });
-      currentPage.value = pageData.page;
-      totalMatched.value = pageData.total;
-      totalAll.value = pageData.total_all;
-      errorCount.value = pageData.error_count;
-      lockedCount.value = pageData.locked_count;
-      runningCount.value = pageData.running_count;
-      if (pageData.active_running) {
-        const prevAct =
-          activeRunningProfile.value?.id === pageData.active_running.id
-            ? activeRunningProfile.value
-            : existingById.get(pageData.active_running.id);
-        const mergedActRt = mergeRuntimeFields(prevAct, pageData.active_running);
-        activeRunningProfile.value = { ...pageData.active_running, ...mergedActRt };
+    };
+    let pageData = await api.listProfilesPage(query);
+    // UUID 搜索也会匹配备注等字段。必要时继续翻页，并按完整 UUID 找到卡片。
+    while (
+      locateId && locateId === locatingProfileId && seq === fetchSeq && pageData.has_more &&
+      pageData.page === query.page && !pageData.items.some((item) => item.id === locateId)
+    ) {
+      query.page += 1;
+      pageData = await api.listProfilesPage(query);
+    }
+    if (seq !== fetchSeq || isUnmounted) return;
+
+    const overview = pageData.active_profiles ?? [...new Map(
+      [...pageData.items, ...(pageData.active_running ? [pageData.active_running] : [])]
+        .filter(isActiveProfile)
+        .map((item) => [item.id, item])
+    ).values()];
+    const sample = pageData.items[0] ?? overview[0];
+    const nextIdentity = sample?.runtime_storage_identity ?? null;
+    const identityChanged = sample !== undefined && runtimeIdentity !== undefined && runtimeIdentity !== nextIdentity;
+    if (identityChanged) runtimeEvents.clear();
+    if (sample) runtimeIdentity = nextIdentity;
+
+    const existingById = new Map(profiles.value.map((item) => [item.id, item]));
+    const previousActiveById = new Map(activeProfiles.value.map((item) => [item.id, item]));
+    function mergeProfileRuntime(item: ProfileDetail): ProfileDetail {
+      const prev = existingById.get(item.id) ?? previousActiveById.get(item.id);
+      const updated = { ...item, ...mergeRuntimeFields(identityChanged ? undefined : prev, item) };
+      const event = runtimeEvents.get(item.id);
+      return event ? applyRuntimeEvent(updated, event) : updated;
+    }
+
+    profiles.value = pageData.items.map((item) =>
+      mergeProfileRuntime({ ...item, ...mergeSizeFields(existingById.get(item.id), item) })
+    );
+    activeProfiles.value = overview.map(mergeProfileRuntime).filter(isActiveProfile);
+    currentPage.value = pageData.page;
+    totalMatched.value = pageData.total;
+    totalAll.value = pageData.total_all;
+    errorCount.value = pageData.error_count;
+    lockedCount.value = pageData.locked_count;
+    runningCount.value = pageData.running_count;
+
+    if (locateId && locateId === locatingProfileId) {
+      locatingProfileId = null;
+      if (profiles.value.some((item) => item.id === locateId)) {
+        await focusProfileCard(locateId);
       } else {
-        activeRunningProfile.value = null;
+        message.warning("未找到该 UUID 对应的环境");
       }
     }
   } catch (err) {
+    if (seq === fetchSeq) locatingProfileId = null;
     if (showError && seq === fetchSeq) {
       message.error(parseError(err).message);
     }
@@ -314,16 +341,43 @@ function clearPendingSearchDebounce() {
 }
 
 watch(searchQuery, () => {
+  if (locatingProfileId === searchQuery.value) return;
+  locatingProfileId = null;
   clearPendingSearchDebounce();
   searchDebounceTimer = window.setTimeout(() => {
     searchDebounceTimer = null;
     currentPage.value = 1;
     fetchProfiles(true, true, false, true);
   }, 220);
-});
+}, { flush: "sync" });
+
+function profileCardId(id: string) {
+  return "profile-" + id;
+}
+
+async function focusProfileCard(id: string) {
+  await nextTick();
+  const card = document.getElementById(profileCardId(id));
+  card?.focus({ preventScroll: true });
+  card?.scrollIntoView({ block: "nearest" });
+}
+
+async function locateProfile(id: string) {
+  if (profiles.value.some((item) => item.id === id)) {
+    await focusProfileCard(id);
+    return;
+  }
+  clearPendingSearchDebounce();
+  locatingProfileId = id;
+  searchQuery.value = id;
+  statusFilter.value = "all";
+  currentPage.value = 1;
+  await fetchProfiles(true, true, false, true);
+}
 
 function selectStatusFilter(next: "all" | "running" | "error" | "locked") {
   if (statusFilter.value === next) return;
+  locatingProfileId = null;
   clearPendingSearchDebounce();
   statusFilter.value = next;
   currentPage.value = 1;
@@ -331,12 +385,14 @@ function selectStatusFilter(next: "all" | "running" | "error" | "locked") {
 }
 
 function handlePageChange(page: number) {
+  locatingProfileId = null;
   clearPendingSearchDebounce();
   currentPage.value = page;
   fetchProfiles(true, true, false, true);
 }
 
 function handlePageSizeChange(size: number) {
+  locatingProfileId = null;
   clearPendingSearchDebounce();
   pageSize.value = size;
   currentPage.value = 1;
@@ -347,6 +403,37 @@ function handleVisibilityChange() {
   if (!document.hidden) {
     fetchProfiles(true);
   }
+}
+
+function isRunningStatus(status?: ProfileStatus): boolean {
+  return status === "running" || status === "background";
+}
+
+function isActiveStatus(status?: ProfileStatus): boolean {
+  return status === "starting" || isRunningStatus(status);
+}
+
+function isActiveProfile(profile: ProfileDetail): boolean {
+  return profile.lifecycle === "active" && isActiveStatus(profile.status);
+}
+
+function applyRuntimeEvent(profile: ProfileDetail, event: ProfileRuntimeChangedEvent): ProfileDetail {
+  if (event.storage_identity && runtimeIdentity !== undefined && event.storage_identity !== runtimeIdentity) {
+    return profile;
+  }
+  return {
+    ...profile,
+    ...mergeRuntimeFields(profile, {
+      status: event.status,
+      cdp_port: event.cdp_port,
+      cdp_url: event.cdp_url,
+      ws_endpoint: event.ws_endpoint,
+      generation_id: event.generation_id,
+      runtime_revision: event.revision,
+      runtime_storage_identity: event.storage_identity,
+      last_error: profile.lifecycle === "error" ? profile.last_error : event.last_error,
+    }),
+  };
 }
 
 function statusMeta(status: ProfileStatus): {
@@ -517,77 +604,31 @@ async function handleSubmitForm() {
   }
 }
 
+function startProfileAction(id: string): boolean {
+  if (busyIds.value.has(id)) return false;
+  busyIds.value.add(id);
+  return true;
+}
+
 async function handleOpen(p: ProfileDetail) {
-  busyId.value = p.id;
+  if (!startProfileAction(p.id)) return;
   try {
-    const res = await api.openProfile(p.id, false);
+    const res = await api.openProfile(p.id);
     if (res.action === "reused") {
       message.success(`已前置「${res.name}」（CDP: ${res.cdp_url}）`);
     } else {
-      message.success(`已精准打开「${res.name}」，受控 CDP 就绪：${res.cdp_url}`);
+      message.success(`已打开「${res.name}」，受控 CDP 就绪：${res.cdp_url}`);
     }
-    await fetchProfiles(true, true);
   } catch (err) {
-    const parsed = parseError(err);
-    if (parsed.code === "ANOTHER_PROFILE_RUNNING" && parsed.details) {
-      const runningId = String(parsed.details.running_id || "");
-      const runningName = String(parsed.details.running_name || "另一环境");
-      const runningGen = parsed.details.running_generation_id
-        ? String(parsed.details.running_generation_id)
-        : null;
-      if (runningId) {
-        switchTarget.value = p;
-        blockingProfile.value = { id: runningId, name: runningName, generationId: runningGen };
-        showSwitchModal.value = true;
-        return;
-      }
-    }
-    message.error(parsed.message);
+    message.error(parseError(err).message);
   } finally {
-    busyId.value = null;
-  }
-}
-
-async function handleConfirmSwitch() {
-  if (!switchTarget.value) return;
-  const targetId = switchTarget.value.id;
-  switching.value = true;
-  busyId.value = targetId;
-  try {
-    const res = await api.openProfile(
-      targetId,
-      true,
-      blockingProfile.value?.id || null,
-      blockingProfile.value?.generationId || null
-    );
-    message.success(`已优雅切换至「${res.name}」（CDP: ${res.cdp_url}）`);
-    showSwitchModal.value = false;
     await fetchProfiles(true, true);
-  } catch (err) {
-    const parsed = parseError(err);
-    // 若确认期间后台已切到另一环境或运行代次变化，刷新弹窗对象并要求用户重新确认，防止误关新环境
-    if (parsed.code === "ANOTHER_PROFILE_RUNNING" && parsed.details) {
-      const runningId = String(parsed.details.running_id || "");
-      const runningName = String(parsed.details.running_name || "另一环境");
-      const runningGen = parsed.details.running_generation_id
-        ? String(parsed.details.running_generation_id)
-        : null;
-      if (runningId) {
-        blockingProfile.value = { id: runningId, name: runningName, generationId: runningGen };
-        message.warning(parsed.message);
-        await fetchProfiles(true, true);
-        return;
-      }
-    }
-    message.error(parsed.message);
-  } finally {
-    switching.value = false;
-    busyId.value = null;
+    busyIds.value.delete(p.id);
   }
 }
 
 async function handleClose(p: ProfileDetail) {
-  busyId.value = p.id;
+  if (!startProfileAction(p.id)) return;
   try {
     const res = await api.closeProfile(p.id);
     message.success(res.already_stopped ? `「${p.name}」已处于停止状态` : `已优雅关闭「${p.name}」`);
@@ -595,7 +636,7 @@ async function handleClose(p: ProfileDetail) {
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
-    busyId.value = null;
+    busyIds.value.delete(p.id);
   }
 }
 
@@ -631,7 +672,7 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
   }
 
   if (key === "clear_cache") {
-    busyId.value = p.id;
+    if (!startProfileAction(p.id)) return;
     try {
       const res = await api.clearProfileCache(p.id);
       message.success(
@@ -641,13 +682,13 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
     } catch (err) {
       message.error(parseError(err).message);
     } finally {
-      busyId.value = null;
+      busyIds.value.delete(p.id);
     }
     return;
   }
 
   if (key === "backup") {
-    busyId.value = p.id;
+    if (!startProfileAction(p.id)) return;
     try {
       const res = await api.backupProfile(p.id);
       message.success(
@@ -656,7 +697,7 @@ async function handleMoreAction(p: ProfileDetail, key: string) {
     } catch (err) {
       message.error(parseError(err).message);
     } finally {
-      busyId.value = null;
+      busyIds.value.delete(p.id);
     }
     return;
   }
@@ -718,9 +759,9 @@ async function openSnapshotsDialog(p: ProfileDetail) {
 async function handleRestoreSnapshot(snap: RollbackSnapshot) {
   const targetId = snapshotsTargetId.value;
   if (!targetId) return;
+  if (!startProfileAction(targetId)) return;
   const reqSeq = ++snapshotsReqSeq;
   busySnapshotName.value = snap.snapshot_name;
-  busyId.value = targetId;
   try {
     await api.restoreRollbackSnapshot(targetId, snap.snapshot_name);
     message.success(`已回退至历史快照 ${snap.snapshot_name}`);
@@ -733,16 +774,16 @@ async function handleRestoreSnapshot(snap: RollbackSnapshot) {
     message.error(parseError(err).message);
   } finally {
     busySnapshotName.value = null;
-    busyId.value = null;
+    busyIds.value.delete(targetId);
   }
 }
 
 async function handlePurgeSnapshot(snap: RollbackSnapshot) {
   const targetId = snapshotsTargetId.value;
   if (!targetId) return;
+  if (!startProfileAction(targetId)) return;
   const reqSeq = ++snapshotsReqSeq;
   busySnapshotName.value = snap.snapshot_name;
-  busyId.value = targetId;
   try {
     const res = await api.purgeRollbackSnapshot(targetId, snap.snapshot_name, true);
     message.success(`已清理历史快照，释放 ${formatBytes(res.freed_bytes)}`);
@@ -755,7 +796,7 @@ async function handlePurgeSnapshot(snap: RollbackSnapshot) {
     message.error(parseError(err).message);
   } finally {
     busySnapshotName.value = null;
-    busyId.value = null;
+    busyIds.value.delete(targetId);
   }
 }
 
@@ -763,8 +804,8 @@ async function handleConfirmRestoreBackup() {
   if (!restoreBackupTarget.value) return;
   const target = restoreBackupTarget.value;
   const allowLegacy = allowLegacyBackup.value;
+  if (!startProfileAction(target.id)) return;
   showRestoreBackupModal.value = false;
-  busyId.value = target.id;
   try {
     const res = await api.pickAndRestoreBackup(target.id, allowLegacy);
     if (res) {
@@ -774,27 +815,27 @@ async function handleConfirmRestoreBackup() {
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
-    busyId.value = null;
+    busyIds.value.delete(target.id);
   }
 }
 
 async function handleConfirmDelete() {
-  if (!deleteTarget.value) return;
-  busyId.value = deleteTarget.value.id;
+  const target = deleteTarget.value;
+  if (!target || !startProfileAction(target.id)) return;
   try {
-    await api.deleteProfile(deleteTarget.value.id, true);
+    await api.deleteProfile(target.id, true);
     message.success("已移入本地回收站，可在「设置与 AI 接入」中随时恢复或彻底清理");
     showDeleteModal.value = false;
     await fetchProfiles(true, true);
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
-    busyId.value = null;
+    busyIds.value.delete(target.id);
   }
 }
 
 async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") {
-  busyId.value = p.id;
+  if (!startProfileAction(p.id)) return;
   try {
     await api.resolveErrorProfile(p.id, action, true);
     message.success(action === "retry" ? "故障环境已修复为可用状态" : "故障环境已移入回收站");
@@ -802,7 +843,7 @@ async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") 
   } catch (err) {
     message.error(parseError(err).message);
   } finally {
-    busyId.value = null;
+    busyIds.value.delete(p.id);
   }
 }
 
@@ -876,52 +917,41 @@ onMounted(async () => {
 
   const u3 = await listen<ProfileRuntimeChangedEvent>("profile-runtime-changed", (event) => {
     const ev = event.payload;
-    const isNowActive = ev.status === "running" || ev.status === "background";
-    const idx = profiles.value.findIndex((item) => item.id === ev.profile_id);
-    if (idx !== -1) {
-      const current = profiles.value[idx];
-      // 严格丢弃来自旧核心实例的运行态事件，并校验 revision 单调防乱序覆盖
-      if (
-        ev.storage_identity &&
-        current.runtime_storage_identity &&
-        ev.storage_identity !== current.runtime_storage_identity
-      ) {
-        return;
+    if (ev.storage_identity && runtimeIdentity !== undefined && ev.storage_identity !== runtimeIdentity) return;
+
+    const pageIndex = profiles.value.findIndex((item) => item.id === ev.profile_id);
+    const overviewIndex = activeProfiles.value.findIndex((item) => item.id === ev.profile_id);
+    const pageProfile = profiles.value[pageIndex];
+    const overviewProfile = activeProfiles.value[overviewIndex];
+    const previousEvent = runtimeEvents.get(ev.profile_id);
+    const knownRevision = Math.max(
+      pageProfile?.runtime_revision ?? 0,
+      overviewProfile?.runtime_revision ?? 0,
+      previousEvent?.revision ?? 0
+    );
+    if (ev.revision < knownRevision) return;
+    // 保留跨页 UUID 的停止事件，避免迟到的旧运行事件或分页响应恢复已停止的环境。
+    runtimeEvents.set(ev.profile_id, ev);
+
+    const current = pageProfile ?? overviewProfile;
+    if (pageProfile) profiles.value[pageIndex] = applyRuntimeEvent(pageProfile, ev);
+    if (current) {
+      const updated = applyRuntimeEvent(current, ev);
+      if (isActiveProfile(updated)) {
+        if (overviewIndex === -1) activeProfiles.value.push(updated);
+        else activeProfiles.value[overviewIndex] = updated;
+      } else if (overviewIndex !== -1) {
+        activeProfiles.value.splice(overviewIndex, 1);
       }
-      if (ev.revision < (current.runtime_revision ?? 0)) {
-        return;
-      }
-      const wasActive = current.status === "running" || current.status === "background";
-      const updated: ProfileDetail = {
-        ...current,
-        status: ev.status,
-        cdp_port: ev.cdp_port ?? null,
-        cdp_url: ev.cdp_url ?? null,
-        ws_endpoint: ev.ws_endpoint ?? null,
-        generation_id: ev.generation_id ?? null,
-        runtime_revision: ev.revision,
-        runtime_storage_identity: ev.storage_identity ?? current.runtime_storage_identity ?? null,
-        last_error: current.lifecycle === "error" ? current.last_error : (ev.last_error ?? null),
-      };
-      profiles.value[idx] = updated;
-      if (activeRunningProfile.value?.id === ev.profile_id) {
-        activeRunningProfile.value = isNowActive ? updated : null;
-      } else if (isNowActive) {
-        activeRunningProfile.value = updated;
-      }
-      if (wasActive !== isNowActive) {
-        fetchProfiles(true, true, false);
-      }
-    } else if (isNowActive || activeRunningProfile.value?.id === ev.profile_id) {
-      // 跨页活跃事件先校验核心实例身份，过滤旧核心尾帧后再静默同步顶部横幅与计数
-      const knownIdentity =
-        activeRunningProfile.value?.runtime_storage_identity ||
-        profiles.value[0]?.runtime_storage_identity ||
-        "";
-      if (ev.storage_identity && knownIdentity && ev.storage_identity !== knownIdentity) {
-        return;
-      }
-      fetchProfiles(true, true, false);
+    }
+
+    const previousStatus = current?.status ?? previousEvent?.status;
+    if (
+      (isActiveStatus(ev.status) && !current) ||
+      isActiveStatus(previousStatus) !== isActiveStatus(ev.status) ||
+      isRunningStatus(previousStatus) !== isRunningStatus(ev.status)
+    ) {
+      fetchProfiles(true, true);
     }
   });
   if (isUnmounted) {
@@ -964,44 +994,58 @@ onUnmounted(() => {
 
 <template>
   <div class="profiles-page">
-    <!-- 顶部活跃单开与 CDP 状态横幅 -->
-    <n-alert
-      v-if="activeRunningProfile"
-      type="success"
-      :bordered="false"
-      class="active-banner"
-    >
+    <n-card v-if="activeProfiles.length" size="small" class="active-overview">
       <template #header>
-        <div class="banner-header">
-          <span>
-            当前活跃浏览器：<strong>{{ activeRunningProfile.name }}</strong>
-            <n-tag size="small" type="success" round style="margin-left: 8px">
-              {{ activeRunningProfile.cdp_url || "受控本地 CDP" }}
+        <h2 class="overview-title">运行概览（{{ activeProfiles.length }}）</h2>
+      </template>
+      <template v-if="activeProfiles.length > overviewPreviewCount" #header-extra>
+        <n-button
+          size="tiny"
+          secondary
+          :aria-expanded="overviewExpanded"
+          aria-controls="active-profiles"
+          @click="overviewExpanded = !overviewExpanded"
+        >
+          {{ overviewExpanded ? "收起" : `展开全部 ${activeProfiles.length} 个环境` }}
+        </n-button>
+      </template>
+      <ul id="active-profiles" class="overview-list">
+        <li v-for="profile in displayedActiveProfiles" :key="profile.id" class="overview-row">
+          <div class="overview-profile">
+            <strong class="overview-name">{{ profile.name }}</strong>
+            <n-tag size="small" :type="statusMeta(profile.status).type" round>
+              {{ statusMeta(profile.status).text }}
             </n-tag>
-          </span>
+            <code v-if="profile.cdp_url" class="cdp-text">{{ profile.cdp_url }}</code>
+          </div>
           <n-space size="small">
+            <n-button size="tiny" secondary :aria-label="`定位环境 ${profile.name}`" @click="locateProfile(profile.id)">
+              定位环境
+            </n-button>
             <n-button
-              v-if="activeRunningProfile.cdp_url"
+              v-if="profile.cdp_url"
               size="tiny"
               secondary
-              @click="copyText(activeRunningProfile.cdp_url!, 'CDP 地址')"
+              :aria-label="`复制 ${profile.name} 的 CDP 地址`"
+              @click="copyText(profile.cdp_url, 'CDP 地址')"
             >
               复制 CDP 地址
             </n-button>
             <n-button
+              v-if="isRunningStatus(profile.status)"
               size="tiny"
               type="warning"
               secondary
-              :loading="busyId === activeRunningProfile.id"
-              @click="handleClose(activeRunningProfile)"
+              :loading="busyIds.has(profile.id)"
+              :aria-label="`关闭环境 ${profile.name}`"
+              @click="handleClose(profile)"
             >
               优雅关闭
             </n-button>
           </n-space>
-        </div>
-      </template>
-      本地 AI / 自定义 Skill 可直接连接上述回环 CDP 地址控制当前 Brave 浏览器；切号可使用 <code>--switch</code> 自动切换。
-    </n-alert>
+        </li>
+      </ul>
+    </n-card>
 
     <!-- 工具栏 -->
     <div class="toolbar">
@@ -1076,6 +1120,8 @@ onUnmounted(() => {
       <n-card
         v-for="p in filteredProfiles"
         :key="p.id"
+        :id="profileCardId(p.id)"
+        tabindex="-1"
         size="small"
         class="profile-card"
         :class="{ 'is-running': p.status === 'running', 'is-pinned': p.pinned }"
@@ -1156,17 +1202,18 @@ onUnmounted(() => {
             <n-button
               type="primary"
               size="small"
-              :loading="busyId === p.id"
+              :loading="busyIds.has(p.id)"
+              :disabled="p.status === 'starting'"
               @click="handleOpen(p)"
             >
-              {{ p.status === "running" ? "前置窗口" : "打开环境" }}
+              {{ p.status === "running" ? "前置窗口" : p.status === "starting" ? "启动中" : "打开环境" }}
             </n-button>
             <n-button
-              v-if="p.status === 'running' || p.status === 'background'"
+              v-if="isRunningStatus(p.status)"
               size="small"
               type="warning"
               secondary
-              :loading="busyId === p.id"
+              :loading="busyIds.has(p.id)"
               @click="handleClose(p)"
             >
               优雅关闭
@@ -1182,7 +1229,7 @@ onUnmounted(() => {
             :options="buildMoreOptions(p)"
             @select="(k: string) => handleMoreAction(p, k)"
           >
-            <n-button size="small" secondary :loading="busyId === p.id">
+            <n-button size="small" secondary :loading="busyIds.has(p.id)">
               ··· 更多
             </n-button>
           </n-dropdown>
@@ -1194,7 +1241,7 @@ onUnmounted(() => {
             <n-button
               size="small"
               type="warning"
-              :loading="busyId === p.id"
+              :loading="busyIds.has(p.id)"
               @click="handleResolveError(p, 'retry')"
             >
               重试修复
@@ -1204,7 +1251,7 @@ onUnmounted(() => {
               type="primary"
               secondary
               :disabled="p.locked"
-              :loading="busyId === p.id"
+              :loading="busyIds.has(p.id)"
               @click="
                 restoreBackupTarget = p;
                 allowLegacyBackup = false;
@@ -1217,7 +1264,7 @@ onUnmounted(() => {
               size="small"
               type="error"
               secondary
-              :loading="busyId === p.id"
+              :loading="busyIds.has(p.id)"
               @click="handleResolveError(p, 'remove')"
             >
               移入回收并清除记录
@@ -1387,7 +1434,7 @@ onUnmounted(() => {
           <n-button @click="showDeleteModal = false">取消</n-button>
           <n-button
             type="error"
-            :loading="busyId === deleteTarget?.id"
+            :loading="deleteTarget !== null && busyIds.has(deleteTarget.id)"
             @click="handleConfirmDelete"
           >
             确认移入回收站
@@ -1396,14 +1443,6 @@ onUnmounted(() => {
       </template>
     </n-modal>
 
-    <!-- 单开切号引导弹窗（独立子组件） -->
-    <ProfileSwitchModal
-      v-model:show="showSwitchModal"
-      :switching="switching"
-      :blocking-profile="blockingProfile"
-      :switch-target="switchTarget"
-      @confirm="handleConfirmSwitch"
-    />
   </div>
 </template>
 
@@ -1414,16 +1453,43 @@ onUnmounted(() => {
   gap: 16px;
 }
 
-.active-banner {
+.active-overview {
   border-radius: 10px;
 }
 
-.banner-header {
+.overview-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.overview-list {
+  max-height: 280px;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.overview-row,
+.overview-profile {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
   flex-wrap: wrap;
+  gap: 8px;
+}
+
+.overview-row {
+  justify-content: space-between;
+  padding: 8px 2px;
+}
+
+.overview-row + .overview-row {
+  border-top: 1px solid #f1f5f9;
+}
+
+.overview-name {
+  overflow-wrap: anywhere;
 }
 
 .toolbar {
@@ -1446,6 +1512,11 @@ onUnmounted(() => {
 .profile-card {
   border-radius: 10px;
   transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.profile-card:focus {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
 
 .profile-card.is-pinned {

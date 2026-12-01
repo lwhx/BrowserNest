@@ -2,14 +2,20 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::process::{current_user_sid, current_windows_session_id, session_id_for_pid};
-use crate::storage::{instance_path_fingerprint, to_wide_null};
-use browsernest_protocol::{ErrorCode, IpcRequest, IpcResponse, MAX_FRAME_SIZE, PROTOCOL_VERSION};
+use crate::storage::{instance_path_fingerprint, paths_refer_same_target, to_wide_null};
+use browsernest_protocol::{
+    ErrorCode, IpcRequest, IpcResponse, MAX_FRAME_SIZE, PROTOCOL_VERSION,
+};
+use crate::validation::validate_ipc_request_id;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_PIPE_BUSY,
     ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Security::Authorization::{
@@ -18,19 +24,21 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX,
+    FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_SHARE_NONE, FILE_WRITE_DATA, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    GetNamedPipeServerSessionId,
     WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, ResetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, OpenProcess, QueryFullProcessImageNameW, ResetEvent,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
-/// 默认 CLI 等待单次 IPC 响应超时（45 秒，充分覆盖 `--switch` 关闭 10s + 启动 20s 及余量）
+/// 默认 CLI 等待单次 IPC 响应的上限，覆盖显式切换的关闭与启动等待。
 pub const CLI_IPC_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// CLI 拉起 `--background` 后等待管道就绪的独立超时
@@ -108,12 +116,17 @@ pub fn start_pipe_server(handler: IpcHandler) -> CoreResult<String> {
     let pipe_name = pipe_name_for_current_session()?;
     let user_sid = current_user_sid()?;
     let server_session = current_windows_session_id()?;
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
 
     // 首个管道实例在当前线程同步创建并带 FILE_FLAG_FIRST_PIPE_INSTANCE，防止管道抢注
     let first_pipe = create_pipe_instance(&pipe_name, &user_sid, true)?;
     let first_pipe_raw = first_pipe.0 as usize;
     let pipe_name_ret = pipe_name.clone();
 
+    let server_install_dir = install_dir.clone();
     thread::Builder::new()
         .name("browsernest-ipc-server".into())
         .spawn(move || {
@@ -141,10 +154,12 @@ pub fn start_pipe_server(handler: IpcHandler) -> CoreResult<String> {
                 }
 
                 let handler_clone = Arc::clone(&handler);
+                let install_dir = server_install_dir.clone();
                 let raw_handle = pipe.0 as usize;
+                let install_dir = install_dir.clone();
                 thread::spawn(move || {
                     let h = HANDLE(raw_handle as *mut std::ffi::c_void);
-                    handle_client_connection(h, server_session, handler_clone);
+                    handle_client_connection(h, server_session, install_dir, handler_clone);
                     unsafe {
                         // Closing the server handle lets the client consume buffered output.
                         // FlushFileBuffers would wait indefinitely for a stalled reader.
@@ -245,6 +260,25 @@ fn create_pipe_instance(pipe_name: &str, user_sid: &str, is_first: bool) -> Core
     Ok(handle)
 }
 
+/// 与核心同目录的可执行文件名白名单（核心自身与独立 CLI）
+const ALLOWED_CLIENT_EXE_NAMES: [&str; 3] = ["browsernest.exe", "browsernest-cli.exe", "browsernest-tauri.exe"];
+
+/// 判断调用方可执行文件是否属于当前安装目录的兄弟程序（比较规范化后的完整路径）
+pub fn is_sibling_client_exe(client_exe: &Path, install_dir: &Path) -> bool {
+    let Some(client_dir) = client_exe.parent() else {
+        return false;
+    };
+    if !paths_refer_same_target(client_dir, install_dir) {
+        return false;
+    }
+    let Some(name) = client_exe.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    ALLOWED_CLIENT_EXE_NAMES
+        .iter()
+        .any(|allowed| name.eq_ignore_ascii_case(allowed))
+}
+
 /// 核验管道调用方 PID 所在 Windows 会话与核心会话一致
 fn verify_client_session(pipe: HANDLE, expected_session: u32) -> CoreResult<()> {
     let mut client_pid = 0u32;
@@ -272,10 +306,53 @@ fn verify_client_session(pipe: HANDLE, expected_session: u32) -> CoreResult<()> 
     Ok(())
 }
 
-/// 处理单条客户端连接（核验会话 → 读取一帧请求 → 返回一帧响应）
-fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandler) {
+/// 核验调用方可执行文件身份：必须是当前安装目录的兄弟程序，且进程仍在运行
+fn verify_client_identity(pipe: HANDLE, install_dir: &Path) -> CoreResult<()> {
+    let mismatch = || {
+        CoreError::new(
+            ErrorCode::SessionMismatch,
+            "调用方不是当前安装目录的 BrowserNest 组件，已拒绝访问。",
+        )
+    };
+    let mut client_pid = 0u32;
+    unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid).map_err(|_| mismatch())? };
+    if client_pid == 0 {
+        return Err(mismatch());
+    }
+    let process = OwnedHandle(unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, client_pid)
+    }.map_err(|_| mismatch())?);
+    let mut image = vec![0u16; 32_768];
+    let mut length = image.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(image.as_mut_ptr()), &mut length)
+            .map_err(|_| mismatch())?;
+    }
+    if length == 0 {
+        return Err(mismatch());
+    }
+    let image = PathBuf::from(std::ffi::OsString::from_wide(&image[..length as usize]));
+    if !is_sibling_client_exe(&image, install_dir) {
+        return Err(mismatch());
+    }
+    if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// 处理单条客户端连接（核验会话与调用方身份 → 读取一帧请求 → 返回一帧响应）
+fn handle_client_connection(pipe: HANDLE, server_session: u32, install_dir: PathBuf, handler: IpcHandler) {
     let read_deadline = Instant::now() + Duration::from_secs(5);
     if let Err(e) = verify_client_session(pipe, server_session) {
+        let err_resp = IpcResponse::err(String::new(), e.to_payload());
+        if let Ok(bytes) = serde_json::to_vec(&err_resp) {
+            let _ = write_framed_overlapped(pipe, &bytes, Instant::now() + Duration::from_secs(5));
+        }
+        return;
+    }
+
+    if let Err(e) = verify_client_identity(pipe, &install_dir) {
         let err_resp = IpcResponse::err(String::new(), e.to_payload());
         if let Ok(bytes) = serde_json::to_vec(&err_resp) {
             let _ = write_framed_overlapped(pipe, &bytes, Instant::now() + Duration::from_secs(5));
@@ -296,11 +373,11 @@ fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandl
 
     let resp = match serde_json::from_slice::<IpcRequest>(&req_bytes) {
         Ok(req) => handler(req),
-        Err(e) => IpcResponse::err(
+        Err(_) => IpcResponse::err(
             String::new(),
             CoreError::new(
                 ErrorCode::InvalidArgument,
-                format!("IPC 请求格式无效或包含非法字段：{e}"),
+                "IPC 请求格式无效或包含非法字段。",
             )
             .to_payload(),
         ),
@@ -336,119 +413,157 @@ fn handle_client_connection(pipe: HANDLE, server_session: u32, handler: IpcHandl
     }
 }
 
-/// 客户端发送一次 Named Pipe 请求并在严格 Overlapped 超时内等待响应（严格校验 request_id 与响应协议版本，Bug 07 & 16）
-pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<IpcResponse> {
-    if !request.request_id.is_empty()
-        && (request.request_id.len() > 128
-            || request.request_id != request.request_id.trim()
-            || request.request_id.chars().any(char::is_control))
-    {
-        return Err(CoreError::new(
-            ErrorCode::InvalidArgument,
-            "request_id 无效：长度不能超过 128 字节，且不能包含首尾空白字符或控制字符。",
-        ));
+/// 解析与调用程序同目录的核心可执行文件。
+pub fn sibling_core_exe() -> CoreResult<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("browsernest.exe"))
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
     }
-    let pipe_name = pipe_name_for_current_session()?;
-    let pipe_w = to_wide_null(&pipe_name);
-    let deadline = Instant::now() + timeout;
+}
 
-    let handle = loop {
-        let h = unsafe {
-            CreateFileW(
-                PCWSTR(pipe_w.as_ptr()),
-                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                HANDLE::default(),
-            )
-        };
-
-        match h {
-            Ok(valid) if valid != INVALID_HANDLE_VALUE => break valid,
-            _ => {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_PIPE_BUSY {
-                    if Instant::now() >= deadline {
-                        return Err(CoreError::new(
-                            ErrorCode::IpcTimeout,
-                            "等待核心 Named Pipe 空闲超时。",
-                        ));
-                    }
-                    let remain = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .min(500) as u32;
-                    let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_w.as_ptr()), remain.max(50)) };
-                    continue;
-                }
-                return Err(CoreError::new(
-                    ErrorCode::CoreUnavailable,
-                    "无法连接到 BrowserNest 核心管道（核心未运行）。",
-                ));
-            }
-        }
-    };
-
-    let req_bytes = match serde_json::to_vec(request) {
-        Ok(b) => b,
-        Err(e) => {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-            return Err(CoreError::from(e));
-        }
-    };
-    let write_res = write_framed_overlapped(handle, &req_bytes, deadline);
-    if let Err(e) = write_res {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        // 请求已进入发送阶段，避免外层误判为核心未启动而盲目重试；标记为通信异常
-        return Err(CoreError::new(
-            ErrorCode::IpcTimeout,
-            format!("发送 IPC 请求至核心失败（结果未知，请勿盲目重复执行，可用 request_id={} 查询）：{}", request.request_id, e.message),
-        ));
-    }
-
-    let resp_bytes = read_framed_overlapped(handle, deadline);
+fn verify_server_identity(pipe: HANDLE, expected_exe: &Path, session: u32) -> CoreResult<()> {
+    let mismatch = || CoreError::new(ErrorCode::SessionMismatch, "无法核验核心管道的程序路径或 Windows 会话。");
+    let mut pid = 0;
+    let mut pipe_session = 0;
     unsafe {
-        let _ = CloseHandle(handle);
+        GetNamedPipeServerProcessId(pipe, &mut pid).map_err(|_| mismatch())?;
+        GetNamedPipeServerSessionId(pipe, &mut pipe_session).map_err(|_| mismatch())?;
     }
-    let resp_bytes = resp_bytes.map_err(|e| {
-        // 已成功发送请求，仅在等待或读取响应时断连：绝不返回 CoreUnavailable，防止 CLI 自动重发造成重复执行
-        CoreError::new(
+    if pid == 0 || pipe_session != session {
+        return Err(mismatch());
+    }
+    let process = OwnedHandle(unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid)
+    }.map_err(|_| mismatch())?);
+    let mut image = vec![0u16; 32_768];
+    let mut length = image.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, PWSTR(image.as_mut_ptr()), &mut length)
+            .map_err(|_| mismatch())?;
+    }
+    let image = PathBuf::from(std::ffi::OsString::from_wide(&image[..length as usize]));
+    let actual = std::fs::canonicalize(image).map_err(|_| mismatch())?;
+    let expected = std::fs::canonicalize(expected_exe).map_err(|_| mismatch())?;
+    if length == 0 || actual.as_os_str() != expected.as_os_str()
+        || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+/// A verified, single-request connection. Connecting never sends a request frame.
+pub struct PipeConnection(OwnedHandle);
+
+impl PipeConnection {
+    /// `wait_for_start` allows joining a core that has not yet created its pipe.
+    pub fn connect(deadline: Instant, wait_for_start: bool) -> CoreResult<Self> {
+        let name = to_wide_null(&pipe_name_for_current_session()?);
+        let expected_exe = sibling_core_exe()?;
+        let session = current_windows_session_id()?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CoreError::new(ErrorCode::IpcTimeout, "等待核心 Named Pipe 就绪超时。"));
+            }
+            let opened = unsafe {
+                CreateFileW(
+                    PCWSTR(name.as_ptr()),
+                    (FILE_GENERIC_READ | FILE_WRITE_DATA).0,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    HANDLE::default(),
+                )
+            };
+            match opened {
+                Ok(handle) => {
+                    let connection = Self(OwnedHandle(handle));
+                    verify_server_identity(connection.0.0, &expected_exe, session)?;
+                    if Instant::now() >= deadline {
+                        return Err(CoreError::new(ErrorCode::IpcTimeout, "核验核心 Named Pipe 就绪超时。"));
+                    }
+                    return Ok(connection);
+                }
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_PIPE_BUSY.0) => {
+                    let wait_ms = remaining.as_millis().clamp(1, 100) as u32;
+                    let _ = unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), wait_ms) };
+                }
+                Err(e) if e.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => {
+                    if !wait_for_start {
+                        return Err(CoreError::new(ErrorCode::CoreUnavailable, "核心 Named Pipe 尚未启动。"));
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                Err(_) => return Err(CoreError::new(ErrorCode::SessionMismatch, "无法安全连接核心 Named Pipe。")),
+            }
+        }
+    }
+
+    pub fn send(self, request: &IpcRequest, timeout: Duration) -> CoreResult<IpcResponse> {
+        self.send_before(request, Instant::now() + timeout)
+    }
+
+    /// Sends one request over this connection without taking ownership of it.
+    pub fn request(&self, request: &IpcRequest, timeout: Duration) -> CoreResult<IpcResponse> {
+        self.send_before(request, Instant::now() + timeout)
+    }
+
+    fn send_before(&self, request: &IpcRequest, deadline: Instant) -> CoreResult<IpcResponse> {
+        validate_ipc_request_id(&request.request_id)?;
+        let bytes = serde_json::to_vec(request)?;
+        if bytes.len() > MAX_FRAME_SIZE {
+            return Err(CoreError::new(ErrorCode::ResponseTooLarge, "IPC 消息超过 1 MiB 协议限制。"));
+        }
+        if Instant::now() >= deadline {
+            return Err(CoreError::new(ErrorCode::IpcTimeout, "发送 IPC 请求前已超时。"));
+        }
+        let handle = self.0.0;
+        let interrupted = |e: CoreError| CoreError::new(
             ErrorCode::IpcTimeout,
-            format!("请求已发送至核心但读取响应中断（结果未知，request_id={}，可通过 request-status 查询）：{}", request.request_id, e.message),
-        )
-    })?;
-    let resp: IpcResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
-        CoreError::new(
-            ErrorCode::IncompatibleProtocol,
-            format!("无法解析核心返回的 IPC 响应：{e}"),
-        )
-    })?;
-
-    // Bug 16：客户端强制核验响应协议版本，防止 CLI 与核心版本不一致导致隐式解析错误
-    if resp.version != PROTOCOL_VERSION {
-        return Err(CoreError::new(
-            ErrorCode::IncompatibleProtocol,
-            format!(
-                "核心返回了不兼容的协议版本 {}（当前 CLI 要求版本 {}），请同步升级 CLI 与主程序。",
-                resp.version, PROTOCOL_VERSION
-            ),
-        ));
+            format!("IPC 传输中断，结果未知。请通过 request-status 查询 request_id={}。{}", request.request_id, e.message),
+        );
+        write_framed_overlapped(handle, &bytes, deadline).map_err(interrupted)?;
+        let bytes = read_framed_overlapped(handle, deadline).map_err(interrupted)?;
+        let response: IpcResponse = serde_json::from_slice(&bytes).map_err(|_| {
+            CoreError::new(ErrorCode::IncompatibleProtocol, "无法解析核心返回的 IPC 响应。")
+        })?;
+        validate_pipe_response(request, &response)?;
+        Ok(response)
     }
+}
 
-    if resp.request_id != request.request_id && !resp.request_id.is_empty() {
-        return Err(CoreError::new(
-            ErrorCode::IncompatibleProtocol,
-            "IPC 响应的 request_id 与请求不匹配。",
-        ));
+fn validate_pipe_response(request: &IpcRequest, response: &IpcResponse) -> CoreResult<()> {
+    if response.version != PROTOCOL_VERSION {
+        return Err(CoreError::new(ErrorCode::IncompatibleProtocol, "核心返回了不兼容的协议版本，请同步升级 CLI 与主程序。"));
     }
+    // Empty IDs are reserved for transport errors before the server can read a request.
+    let uncorrelated_error = response.request_id.is_empty() && response.error.is_some() && response.result.is_none();
+    if response.request_id != request.request_id && !uncorrelated_error {
+        return Err(CoreError::new(ErrorCode::IncompatibleProtocol, "IPC 响应的 request_id 与请求不匹配。"));
+    }
+    if response.result.is_some() == response.error.is_some() {
+        return Err(CoreError::new(ErrorCode::IncompatibleProtocol, "IPC 响应必须包含结果或错误之一。"));
+    }
+    Ok(())
+}
 
-    Ok(resp)
+/// 在已核验的连接上发送一条请求（不重新连接、不重复发送）。
+pub fn send_on(connection: &PipeConnection, request: &IpcRequest, timeout: Duration) -> CoreResult<IpcResponse> {
+    connection.request(request, timeout)
+}
+
+/// 连接已运行的核心并发送一条请求。连接与传输共用传入的超时。
+pub fn send_pipe_request(request: &IpcRequest, timeout: Duration) -> CoreResult<IpcResponse> {
+    validate_ipc_request_id(&request.request_id)?;
+    let deadline = Instant::now() + timeout;
+    PipeConnection::connect(deadline, false)?.send_before(request, deadline)
 }
 
 /// 客户端带严格截止时间的 Overlapped 读帧
@@ -480,6 +595,7 @@ fn write_framed_overlapped(handle: HANDLE, payload: &[u8], deadline: Instant) ->
     write_all_overlapped(handle, payload, deadline)?;
     Ok(())
 }
+
 
 fn read_exact_overlapped(handle: HANDLE, buf: &mut [u8], deadline: Instant) -> CoreResult<()> {
     let event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|_| {
@@ -627,4 +743,69 @@ fn wait_overlapped(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browsernest_protocol::ErrorPayload;
+    use serde_json::json;
+
+    fn request(id: &str) -> IpcRequest {
+        IpcRequest {
+            version: PROTOCOL_VERSION,
+            request_id: id.to_string(),
+            method: "profile.list".to_string(),
+            params: json!({}),
+        }
+    }
+
+    #[test]
+    fn only_sibling_executables_are_accepted_as_pipe_clients() {
+        let install = Path::new(r"C:\Program Files\BrowserNest");
+        assert!(is_sibling_client_exe(&install.join("browsernest-cli.exe"), install));
+        assert!(is_sibling_client_exe(&install.join("BrowserNest.exe"), install));
+        assert!(is_sibling_client_exe(&install.join("browsernest-tauri.exe"), install));
+        // Another executable in the same directory is not a BrowserNest component.
+        assert!(!is_sibling_client_exe(&install.join("notepad.exe"), install));
+        // The right executable name in another directory is a different installation.
+        assert!(!is_sibling_client_exe(Path::new(r"C:\Temp\browsernest-cli.exe"), install));
+        assert!(!is_sibling_client_exe(Path::new(r"C:\Temp\browsernest.exe"), install));
+    }
+
+    #[test]
+    fn responses_must_carry_the_exact_request_id() {
+        let req = request("req-1");
+        let matching = IpcResponse::ok("req-1".to_string(), json!({"ok": true}));
+        assert!(validate_pipe_response(&req, &matching).is_ok());
+
+        let other = IpcResponse::ok("req-2".to_string(), json!({"ok": true}));
+        assert_eq!(validate_pipe_response(&req, &other).unwrap_err().code, ErrorCode::IncompatibleProtocol);
+
+        let empty = IpcResponse::ok(String::new(), json!({"ok": true}));
+        assert_eq!(validate_pipe_response(&req, &empty).unwrap_err().code, ErrorCode::IncompatibleProtocol);
+
+        // A transport-level error may answer without a request id.
+        let transport_error = IpcResponse::err(String::new(), ErrorPayload::new(ErrorCode::IpcTimeout, "timeout"));
+        assert!(validate_pipe_response(&req, &transport_error).is_ok());
+
+        // A response with both a result and an error is ambiguous and rejected.
+        let mut ambiguous = matching.clone();
+        ambiguous.error = Some(ErrorPayload::new(ErrorCode::InternalError, "boom"));
+        assert_eq!(validate_pipe_response(&req, &ambiguous).unwrap_err().code, ErrorCode::IncompatibleProtocol);
+
+        // A protocol version mismatch is rejected.
+        let mut outdated = matching;
+        outdated.version = PROTOCOL_VERSION + 1;
+        assert_eq!(validate_pipe_response(&req, &outdated).unwrap_err().code, ErrorCode::IncompatibleProtocol);
+    }
+
+    #[test]
+    fn request_ids_are_validated_before_transport() {
+        assert!(validate_ipc_request_id("req-1").is_ok());
+        assert!(validate_ipc_request_id("").is_ok());
+        assert!(validate_ipc_request_id(" req-1 ").is_err());
+        assert!(validate_ipc_request_id("req\n1").is_err());
+        assert!(validate_ipc_request_id(&"x".repeat(129)).is_err());
+    }
 }

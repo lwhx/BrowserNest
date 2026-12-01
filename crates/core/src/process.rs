@@ -8,7 +8,7 @@ use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, BOOL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    FILETIME, HANDLE, HLOCAL, HWND, LPARAM, RECT, WPARAM,
+    FILETIME, HANDLE, HLOCAL, HWND, LPARAM, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
@@ -19,8 +19,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess,
     OpenProcessToken, QueryFullProcessImageNameW, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
-    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, STARTUPINFOW,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_VM_READ, STARTUPINFOW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -66,6 +66,8 @@ extern "system" {
 #[derive(Debug, Clone)]
 pub struct BraveProcessInfo {
     pub pid: u32,
+    /// 父进程 PID：用于把无法读取命令行的子进程归属到其主进程
+    pub parent_pid: u32,
     pub creation_filetime: Option<u64>,
     pub exe_path: Option<String>,
     pub session_id: u32,
@@ -82,6 +84,51 @@ pub struct ParsedBraveArgs {
     pub user_data_dir: Option<String>,
     pub cdp_port: Option<u16>,
     pub is_child_type: bool,
+}
+
+/// 持有已核验的主进程句柄，等待退出时不受 PID 重用影响。
+pub(crate) struct BraveExitHandle(HANDLE);
+
+impl BraveExitHandle {
+    pub(crate) fn open(proc: &BraveProcessInfo) -> CoreResult<Self> {
+        let changed = || CoreError::new(ErrorCode::StateUnknown, "无法核验待关闭的 Brave 主进程身份。");
+        let created = proc.creation_filetime.ok_or_else(changed)?;
+        let handle = unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, proc.pid)
+        }.map_err(|_| changed())?;
+        let handle = Self(handle);
+        if query_process_creation_time(handle.0) != Some(created)
+            || session_id_for_pid(proc.pid) != Some(proc.session_id)
+            || !query_process_exe_path(handle.0)
+                .as_deref()
+                .zip(proc.exe_path.as_deref())
+                .is_some_and(|(actual, expected)| {
+                    crate::storage::paths_refer_same_target(Path::new(actual), Path::new(expected))
+                })
+        {
+            return Err(changed());
+        }
+        Ok(handle)
+    }
+
+    pub(crate) fn exited(&self) -> CoreResult<bool> {
+        self.wait_for_exit(std::time::Duration::ZERO)
+    }
+
+    pub(crate) fn wait_for_exit(&self, timeout: std::time::Duration) -> CoreResult<bool> {
+        let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+        match unsafe { WaitForSingleObject(self.0, millis) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(CoreError::new(ErrorCode::StateUnknown, "无法核验 Brave 主进程是否已退出。")),
+        }
+    }
+}
+
+impl Drop for BraveExitHandle {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.0); }
+    }
 }
 
 /// 根据 PID 查询对应进程的 Windows 会话 ID
@@ -432,7 +479,7 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
             if sid_ok {
                 // inspect_brave_process 在进程已瞬时退出（ERROR_INVALID_PARAMETER）时返回 None，
                 // 仅在真实无权访问或无法读取命令行时置 access_denied = true，避免短命子进程误触发全量 STATE_UNKNOWN。
-                if let Some(info) = inspect_brave_process(pid, proc_sid) {
+                if let Some(info) = inspect_brave_process(pid, proc_sid, entry.th32ParentProcessID) {
                     list.push(info);
                 }
             } else {
@@ -440,6 +487,7 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
                 if err != ERROR_INVALID_PARAMETER {
                     list.push(BraveProcessInfo {
                         pid,
+                        parent_pid: entry.th32ParentProcessID,
                         creation_filetime: None,
                         exe_path: None,
                         session_id: u32::MAX,
@@ -471,14 +519,20 @@ pub fn enumerate_current_session_brave_processes() -> CoreResult<Vec<BraveProces
 }
 
 /// 检查单个 PID 的 Brave 进程信息；若该进程在快照后已瞬时退出（`ERROR_INVALID_PARAMETER`）则返回 `None`
-pub fn inspect_brave_process(pid: u32, session_id: u32) -> Option<BraveProcessInfo> {
-    match unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) } {
+pub fn inspect_brave_process(pid: u32, session_id: u32, parent_pid: u32) -> Option<BraveProcessInfo> {
+    match unsafe {
+        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_SYNCHRONIZE, false, pid)
+    } {
         Ok(handle) => {
             let creation_filetime = query_process_creation_time(handle);
             let exe_path = query_process_exe_path(handle);
             let command_line = read_process_command_line(handle);
+            let exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
             unsafe {
                 let _ = CloseHandle(handle);
+            }
+            if exited {
+                return None;
             }
             // A readable process handle does not guarantee a readable command line.
             // Treat an unreadable process as unknown rather than absent.
@@ -490,6 +544,7 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> Option<BraveProcessIn
 
             Some(BraveProcessInfo {
                 pid,
+                parent_pid,
                 creation_filetime,
                 exe_path,
                 session_id,
@@ -500,29 +555,31 @@ pub fn inspect_brave_process(pid: u32, session_id: u32) -> Option<BraveProcessIn
                 access_denied,
             })
         }
-        Err(_) => {
-            let last_err = unsafe { GetLastError() };
-            if last_err == ERROR_INVALID_PARAMETER {
+        Err(error) => {
+            if error.code() == ERROR_INVALID_PARAMETER.to_hresult() {
                 // 进程在快照后已退出，不再误判为权限拒绝
                 return None;
             }
-            let (creation_filetime, exe_path) =
-                if let Ok(limited) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            let (creation_filetime, exe_path) = match unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid)
+            } {
+                Ok(limited) => {
                     let ct = query_process_creation_time(limited);
                     let ep = query_process_exe_path(limited);
-                    unsafe {
-                        let _ = CloseHandle(limited);
-                    }
-                    (ct, ep)
-                } else {
-                    if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+                    let exited = unsafe { WaitForSingleObject(limited, 0) } == WAIT_OBJECT_0;
+                    unsafe { let _ = CloseHandle(limited); }
+                    if exited {
                         return None;
                     }
-                    (None, None)
-                };
+                    (ct, ep)
+                }
+                Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return None,
+                Err(_) => (None, None),
+            };
 
             Some(BraveProcessInfo {
                 pid,
+                parent_pid,
                 creation_filetime,
                 exe_path,
                 session_id,
@@ -561,6 +618,9 @@ pub fn find_main_processes_for_profile(
         }
     }
 
+    if !matched.is_empty() && crate::storage::check_no_reparse_points_in_ancestors(expected_user_data_dir).is_err() {
+        return (Vec::new(), true);
+    }
     (matched, any_access_denied)
 }
 
@@ -582,6 +642,110 @@ pub fn is_launched_brave_process_match(
         return false;
     };
     crate::storage::paths_refer_same_target(Path::new(exe), expected_brave_exe)
+}
+
+/// 进程身份判定策略。
+///
+/// - `Unverified`：仅按目录归属判定（调用方明确无法确定官方程序路径）；
+/// - `Verified`：必须运行在当前 Windows 会话，且可执行文件必须解析为官方 `brave.exe`。
+#[derive(Debug, Clone)]
+pub enum ProcessIdentity {
+    Unverified,
+    Verified {
+        official_exe: Option<std::path::PathBuf>,
+        windows_session_id: u32,
+    },
+}
+
+impl ProcessIdentity {
+    /// 依据官方程序路径与当前 Windows 会话构造严格判定策略
+    pub fn verified(official_exe: Option<std::path::PathBuf>) -> CoreResult<Self> {
+        Ok(Self::Verified {
+            official_exe,
+            windows_session_id: current_windows_session_id()?,
+        })
+    }
+}
+
+/// 只有身份完整的主进程才允许接收窗口命令与 CDP 请求。
+pub(crate) fn is_verified_brave_main(proc: &BraveProcessInfo, identity: &ProcessIdentity) -> bool {
+    if proc.access_denied || proc.is_child_type || proc.creation_filetime.is_none() {
+        return false;
+    }
+    match identity {
+        ProcessIdentity::Unverified => true,
+        ProcessIdentity::Verified {
+            official_exe,
+            windows_session_id,
+        } => {
+            if proc.session_id != *windows_session_id {
+                return false;
+            }
+            match official_exe {
+                Some(expected) => proc.exe_path.as_deref().is_some_and(|actual| {
+                    crate::storage::paths_refer_same_target(Path::new(actual), expected)
+                }),
+                None => false,
+            }
+        }
+    }
+}
+
+pub(crate) fn process_uses_profile_dir(proc: &BraveProcessInfo, dir: &Path) -> bool {
+    proc.user_data_dir.as_deref().is_some_and(|actual| {
+        crate::storage::paths_refer_same_target(Path::new(actual), dir)
+    })
+}
+
+/// 无法读取命令行的进程在能归属到某个已验证主进程后，不再是“身份不明”的全局未知进程。
+///
+/// 已验证主进程的子进程（Brave 的渲染器 / 崩溃处理器 / 工具进程）即使读不到命令行，
+/// 也只属于该主进程所属的环境，绝不影响无关环境的启动与关闭。
+pub(crate) fn has_unidentified_brave(
+    processes: &[BraveProcessInfo],
+    verified_mains: &[BraveProcessInfo],
+) -> bool {
+    let attributed = descendant_pids(processes, verified_mains);
+    processes
+        .iter()
+        .any(|proc| proc.access_denied && proc.user_data_dir.is_none() && !attributed.contains(&proc.pid))
+}
+
+/// 收集归属于给定主进程的全部 PID（直接子进程以及经由中间子进程的后代）。
+pub(crate) fn descendant_pids(
+    processes: &[BraveProcessInfo],
+    roots: &[BraveProcessInfo],
+) -> std::collections::HashSet<u32> {
+    let mut owned: std::collections::HashSet<u32> = roots.iter().map(|root| root.pid).collect();
+    loop {
+        let mut changed = false;
+        for proc in processes {
+            if owned.contains(&proc.pid) {
+                continue;
+            }
+            if owned.contains(&proc.parent_pid) {
+                owned.insert(proc.pid);
+                changed = true;
+            }
+        }
+        if !changed {
+            return owned;
+        }
+    }
+}
+
+/// A child can occupy a directory without being a main process we can operate on.
+pub(crate) fn unique_profile_main<'a>(
+    occupants: impl IntoIterator<Item = &'a BraveProcessInfo>,
+    dir: &Path,
+    identity: &ProcessIdentity,
+) -> Option<&'a BraveProcessInfo> {
+    let mut mains = occupants.into_iter().filter(|proc| !proc.is_child_type);
+    let main = mains.next()?;
+    (mains.next().is_none()
+        && is_verified_brave_main(main, identity)
+        && crate::storage::check_no_reparse_points_in_ancestors(dir).is_ok())
+        .then_some(main)
 }
 
 /// 判断窗口是否为真实可见的顶层主窗口（过滤无尺寸 0×0 辅助消息窗口）
@@ -759,6 +923,7 @@ pub fn spawn_detached_no_inherit(exe_path: &Path, args: &[String]) -> CoreResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn test_unicode_arguments_do_not_panic() {
@@ -821,6 +986,7 @@ mod tests {
         let junction_exe = junction_dir.join("brave.exe");
         let proc = BraveProcessInfo {
             pid: 48084,
+            parent_pid: 0,
             creation_filetime: Some(123456),
             exe_path: Some(real_exe.to_string_lossy().to_string()),
             session_id: 1,
@@ -845,8 +1011,101 @@ mod tests {
         proc_no_exe.exe_path = None;
         assert!(!is_launched_brave_process_match(&proc_no_exe, 9229, &junction_exe));
 
+        let proc_with_profile = BraveProcessInfo {
+            user_data_dir: Some(real_dir.to_string_lossy().to_string()),
+            ..proc
+        };
+        let processes = [proc_with_profile];
+        let (matches, unknown) = find_main_processes_for_profile(&processes, &real_dir);
+        assert_eq!(matches.len(), 1);
+        assert!(!unknown);
+        let (matches, unknown) = find_main_processes_for_profile(&processes, &junction_dir);
+        assert!(matches.is_empty());
+        assert!(unknown, "环境目录的联接不得被当成另一环境的进程归属");
+
         // 清理 Junction 与临时目录
         let _ = std::fs::remove_dir(&junction_dir);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_verified_main_requires_current_session_executable_and_creation_time() {
+        let dir = Path::new(r"D:\nest\profiles\aaa\user-data");
+        let exe = r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+        let official = BraveProcessInfo {
+            pid: 100,
+            parent_pid: 0,
+            creation_filetime: Some(1),
+            exe_path: Some(exe.into()),
+            session_id: 7,
+            command_line: Some(format!("brave.exe --user-data-dir={}", dir.display())),
+            user_data_dir: Some(dir.to_string_lossy().to_string()),
+            cdp_port: Some(9222),
+            is_child_type: false,
+            access_denied: false,
+        };
+        let strict = ProcessIdentity::Verified {
+            official_exe: Some(PathBuf::from(exe)),
+            windows_session_id: 7,
+        };
+        assert!(is_verified_brave_main(&official, &strict));
+        let other_session = ProcessIdentity::Verified {
+            official_exe: Some(PathBuf::from(exe)),
+            windows_session_id: 8,
+        };
+        assert!(!is_verified_brave_main(&official, &other_session), "其他 Windows 会话的进程不得被验证为本会话主进程");
+        let other_exe = ProcessIdentity::Verified {
+            official_exe: Some(PathBuf::from(r"C:\other\brave.exe")),
+            windows_session_id: 7,
+        };
+        assert!(!is_verified_brave_main(&official, &other_exe), "非官方 brave.exe 不得被验证为受管主进程");
+        let unknown_exe = ProcessIdentity::Verified {
+            official_exe: None,
+            windows_session_id: 7,
+        };
+        assert!(!is_verified_brave_main(&official, &unknown_exe), "无法确定官方路径时不得凭目录归属放行");
+        let no_ctime = BraveProcessInfo { creation_filetime: None, ..official.clone() };
+        assert!(!is_verified_brave_main(&no_ctime, &strict), "缺少启动时间的主进程无法防 PID 复用，必须拒绝");
+
+        // 目录中唯一且已验证的主进程才可操作；子进程不参与计数
+        let child = BraveProcessInfo { pid: 101, is_child_type: true, ..official.clone() };
+        let list = [child.clone(), official.clone()];
+        let picked = unique_profile_main(&list, dir, &strict).expect("唯一已验证主进程必须被选中");
+        assert_eq!(picked.pid, 100);
+
+        // 外部会话 / 非官方 exe 占用本环境目录：没有可操作主进程，且不得把该目录当成“已停止”
+        let foreign = BraveProcessInfo { session_id: 8, ..official.clone() };
+        assert!(unique_profile_main(std::slice::from_ref(&foreign), dir, &strict).is_none());
+        let unofficial = BraveProcessInfo { exe_path: Some(r"C:\other\brave.exe".into()), ..official.clone() };
+        assert!(unique_profile_main(std::slice::from_ref(&unofficial), dir, &strict).is_none());
+        assert!(process_uses_profile_dir(&foreign, dir), "外部会话进程仍占用本环境目录，调用方必须据此拒绝报告 Stopped");
+
+        // 两个已验证主进程指向同一目录：冲突，拒绝
+        let twin = BraveProcessInfo { pid: 102, creation_filetime: Some(2), ..official.clone() };
+        assert!(unique_profile_main(&[official.clone(), twin], dir, &strict).is_none());
+
+        // 无法读取命令行且不知道目录的进程才是“身份不明的全局未知”；已知目录的无权限进程只影响该目录
+        let ghost = BraveProcessInfo {
+            pid: 103,
+            parent_pid: 100,
+            creation_filetime: Some(133),
+            exe_path: None,
+            session_id: 7,
+            command_line: None,
+            user_data_dir: None,
+            cdp_port: None,
+            is_child_type: false,
+            access_denied: true,
+        };
+        assert!(has_unidentified_brave(std::slice::from_ref(&ghost), &[]), "无目录归属的无权限进程会让任何环境的归属无法排除");
+        assert!(!has_unidentified_brave(std::slice::from_ref(&ghost), std::slice::from_ref(&official)), "已验证主进程的子进程不是身份不明的进程");
+        let denied_known_dir = BraveProcessInfo { user_data_dir: Some(dir.to_string_lossy().to_string()), ..ghost.clone() };
+        assert!(!has_unidentified_brave(std::slice::from_ref(&denied_known_dir), &[]), "已知目录的无权限进程不应毒化无关环境");
+        assert!(unique_profile_main(&[denied_known_dir], dir, &strict).is_none(), "但该目录本身仍不可操作");
+        assert!(!has_unidentified_brave(&[child, official.clone()], &[]), "正常受管进程不是未知进程");
+
+        // 多层子进程也必须归属到主进程
+        let grandchild = BraveProcessInfo { pid: 104, parent_pid: 103, ..ghost.clone() };
+        assert!(!has_unidentified_brave(&[ghost, grandchild], std::slice::from_ref(&official)));
     }
 }

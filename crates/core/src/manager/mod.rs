@@ -5,29 +5,29 @@ use crate::brave::{
     update_stopped_profile_preferences, validate_brave_executable,
 };
 use crate::cdp::{
-    build_cdp_url, find_available_cdp_port, find_available_cdp_port_avoiding,
-    probe_verified_cdp_version, send_cdp_browser_close,
+    build_cdp_url, is_local_port_in_use, probe_verified_cdp_version, send_cdp_browser_close,
+    CdpPortPool, CdpPortReservation, CDP_PORT_OFFSETS,
 };
 use crate::db::{Database, ProfilePageQuery, ProfileRow, ProfileSortOrder, SessionRow};
 use crate::error::{CoreError, CoreResult};
 use crate::ipc_registry::{BeginDecision, IpcRequestRegistry};
-use crate::lease::TaskLeaseManager;
+use crate::lease::{RuntimeLeaseGuard, TaskLeaseManager};
 use crate::process::{
     activate_window, current_windows_session_id, enumerate_current_session_brave_processes,
     find_main_processes_for_profile, find_visible_top_level_windows,
-    is_launched_brave_process_match, send_graceful_close_to_pid, spawn_detached_no_inherit,
-    BraveProcessInfo,
+    is_verified_brave_main, send_graceful_close_to_pid, spawn_detached_no_inherit,
+    BraveExitHandle, BraveProcessInfo,
+    has_unidentified_brave, process_uses_profile_dir, unique_profile_main, ProcessIdentity,
 };
 use crate::storage::{
-    check_no_reparse_points_in_ancestors, get_free_space_bytes, normalize_path_for_compare,
-    paths_refer_same_target, to_extended_path, VerifiedStorage,
+    check_no_reparse_points_in_ancestors, get_free_space_bytes, normalize_path_for_compare, validate_trash_entry_name,
+    relative_trash_target, to_extended_path, VerifiedStorage,
 };
 use crate::system::{
     backup_user_data_to_zip, build_backup_filename, clear_brave_regenerable_cache,
     compute_dir_size_bytes, create_brave_desktop_shortcut, get_auto_start_enabled,
-    list_rollback_snapshots, prune_old_backups_for_profile, purge_rollback_snapshot,
-    recover_interrupted_restore, restore_user_data_from_zip_with_options, set_auto_start_enabled,
-    swap_rollback_snapshot_with_journal,
+    list_rollback_snapshots, prune_old_backups_for_profile, recover_interrupted_restore,
+    resolve_validated_rollback_snapshot, set_auto_start_enabled, stage_zip_for_restore,
 };
 use crate::validation::{
     validate_and_normalize_name, validate_cdp_port, validate_ipc_request_id,
@@ -52,6 +52,8 @@ use uuid::Uuid;
 
 pub mod disk_usage;
 pub mod runtime_monitor;
+mod storage_lifecycle;
+use storage_lifecycle::DataReplacement;
 pub use disk_usage::{DiskUsageMetrics, DiskUsageService, DiskUsageSnapshot, SizeEventSink};
 pub use runtime_monitor::{
     RuntimeEventSink, RuntimeMonitor, RuntimeMonitorMetrics, RuntimeSnapshot, RuntimeSnapshotTable,
@@ -106,8 +108,35 @@ fn check_json_byte_limit<T: serde::Serialize>(val: &T, max_bytes: usize) -> Core
     }
 }
 
-/// 优雅关闭等待进程退出上限（10 秒）
-const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 退出核验的总时间，包括发送关闭请求的时间。
+const CLOSE_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+const CLOSE_METHOD_GRACE: Duration = Duration::from_secs(2);
+
+/// Wait for the original process after each asynchronous request. CDP is also
+/// retried after WM_CLOSE, which may dismiss a window without exiting Brave.
+fn request_brave_exit(
+    port: Option<u16>,
+    mut send_cdp: impl FnMut(u16) -> bool,
+    close_windows: impl FnOnce() -> bool,
+    mut wait_for_exit: impl FnMut(Duration) -> CoreResult<bool>,
+) -> CoreResult<(bool, bool)> {
+    if wait_for_exit(Duration::ZERO)? {
+        return Ok((true, false));
+    }
+    let cdp_sent = port.is_some_and(&mut send_cdp);
+    if wait_for_exit(if cdp_sent { CLOSE_METHOD_GRACE } else { Duration::ZERO })? {
+        return Ok((true, cdp_sent));
+    }
+    let window_sent = close_windows();
+    if wait_for_exit(if window_sent { CLOSE_METHOD_GRACE } else { Duration::ZERO })? {
+        return Ok((true, cdp_sent || window_sent));
+    }
+    let retried_cdp = port.is_some_and(&mut send_cdp);
+    let sent = cdp_sent || window_sent || retried_cdp;
+    let exited = wait_for_exit(if sent { CLOSE_WAIT_TIMEOUT } else { Duration::ZERO })?;
+    Ok((exited, sent))
+}
 
 /// 关键操作专用的单次实时进程核验结果（绝不替代统一查询快照）
 #[derive(Debug, Clone)]
@@ -123,7 +152,7 @@ struct LocalRuntimeCheck {
 pub struct CoreManager {
     storage: VerifiedStorage,
     db: Arc<Database>,
-    /// 单开互斥与写操作串行锁，防止 GUI 与 CLI 并发操作冲突
+    /// 启停与写操作串行锁，防止 GUI 与 CLI 并发操作冲突
     op_lock: Mutex<()>,
     /// 独立环境磁盘体积后台统计与缓存服务（列表查询零同步扫盘）
     disk_usage: Arc<DiskUsageService>,
@@ -133,14 +162,27 @@ pub struct CoreManager {
     leases: TaskLeaseManager,
     /// 并发安全 IPC 请求去重与状态注册表
     ipc_registry: IpcRequestRegistry,
-    /// 最近一次分配给受管环境的 CDP 端口（切号时优先轮换避开，防旧 AI 自动重连串号，Bug 03）
-    last_cdp_port: Mutex<Option<u16>>,
+    cdp_ports: CdpPortPool,
 }
 
 impl CoreManager {
     /// 基于已核验的数据根目录创建核心管理器，并自动执行未决操作恢复
     pub fn new(storage: VerifiedStorage) -> CoreResult<Self> {
-        let db = Arc::new(Database::open(&storage.db_path())?);
+        let manager = Self::open_for_rebind(storage)?;
+        manager.recover_storage_operations()?;
+        Ok(manager)
+    }
+
+    /// Assemble the core before publishing a changed locator. Filesystem recovery starts after publication.
+    pub fn open_for_rebind(storage: VerifiedStorage) -> CoreResult<Self> {
+        {
+            let conn = Database::open_read_only(&storage.db_path())?;
+            Database::validate_metadata_schema(&conn)?;
+            if Database::read_setting(&conn, "storage_installation_id")?.is_some_and(|id| id != storage.locator.installation_id) {
+                return Err(CoreError::new(ErrorCode::StorageIdMismatch, "数据库与 Brave 数据根身份不一致。"));
+            }
+        }
+        let db = Arc::new(Database::open_existing(&storage.db_path())?);
         if let Some(bound) = db.get_setting("storage_installation_id")? {
             if bound != storage.locator.installation_id {
                 return Err(CoreError::new(ErrorCode::StorageIdMismatch, "数据库与 Brave 数据根身份不一致。"));
@@ -155,6 +197,7 @@ impl CoreManager {
             db.set_setting("storage_installation_id", &storage.locator.installation_id)?;
         }
         let leases = TaskLeaseManager::load_from_db(&db)?;
+        let ipc_registry = IpcRequestRegistry::load_from_db(&db)?;
         let custom_ttl = db
             .get_setting("disk_usage_ttl_secs")
             .ok()
@@ -169,24 +212,29 @@ impl CoreManager {
             Arc::clone(&db),
             storage_identity,
         ));
-        let mgr = Self {
+        Ok(Self {
             storage,
             db,
             op_lock: Mutex::new(()),
             disk_usage,
             runtime_monitor,
             leases,
-            ipc_registry: IpcRequestRegistry::new(),
-            last_cdp_port: Mutex::new(None),
-        };
-        mgr.recover_pending_operations()?;
-        mgr.sync_stopped_profiles_download_paths();
+            ipc_registry,
+            cdp_ports: CdpPortPool::default(),
+        })
+    }
+
+    pub fn recover_storage_operations(&self) -> CoreResult<()> {
+        self.ensure_storage_online()?;
+        self.recover_pending_operations()?;
+        self.create_scheduled_metadata_backup();
         // 启动自愈中断的冷备份恢复：覆盖 Active 与 Error 全部存活环境，且单条异常严格隔离绝不阻断核心启动
-        let all_brave_boot = enumerate_current_session_brave_processes().unwrap_or_default();
-        for row in mgr.db.list_live_profiles()? {
-            let dir = mgr.storage.profile_user_data_dir(&row.id);
-            if !dir.exists() {
-                let (running, unknown) = mgr.has_any_process_using_profile(&all_brave_boot, &dir);
+        let all_brave_boot = enumerate_current_session_brave_processes().ok();
+        for row in self.db.list_live_profiles()? {
+            if self.pending_data_replacement(&row.id)?.is_some() { continue; }
+            let dir = self.storage.profile_user_data_dir(&row.id);
+            if let Some(processes) = all_brave_boot.as_ref().filter(|_| !dir.exists()) {
+                let (running, unknown) = self.has_any_process_using_profile(processes, &dir);
                 if !running && !unknown {
                     if let Err(e) = recover_interrupted_restore(&dir) {
                         tracing::error!(
@@ -195,7 +243,7 @@ impl CoreManager {
                             row.id,
                             e.message
                         );
-                        let _ = mgr.db.mark_profile_error(
+                        let _ = self.db.mark_profile_error(
                             &row.id,
                             None,
                             &format!("启动自愈中断的冷备份目录失败，请人工核验：{}", e.message),
@@ -204,12 +252,38 @@ impl CoreManager {
                 }
             }
         }
+        self.sync_stopped_profiles_download_paths();
         tracing::info!(
             "BrowserNest 核心已就绪，app_data_dir={}, browser_root={}",
-            mgr.storage.app_data_dir.display(),
-            mgr.storage.data_root.display()
+            self.storage.app_data_dir.display(),
+            self.storage.data_root.display()
         );
-        Ok(mgr)
+        Ok(())
+    }
+
+    /// 每日一次通过 SQLite 一致性操作生成元数据库备份（24 小时内已有备份则跳过；失败只告警绝不阻断启动）
+    fn create_scheduled_metadata_backup(&self) {
+        const KEY: &str = "last_metadata_backup_at";
+        const INTERVAL_SECS: i64 = 24 * 60 * 60;
+        let now = chrono::Utc::now().timestamp();
+        if let Ok(Some(raw)) = self.db.get_setting(KEY) {
+            if raw.parse::<i64>().is_ok_and(|at| now.saturating_sub(at) < INTERVAL_SECS) {
+                return;
+            }
+        }
+        match self.backup_metadata_db() {
+            Ok(path) => {
+                tracing::info!("元数据库备份已生成：{}", path.display());
+                let _ = self.db.set_setting(KEY, &now.to_string());
+            }
+            Err(err) => tracing::warn!("元数据库自动备份失败（不影响使用）：{}", err.message),
+        }
+    }
+
+    pub fn backup_metadata_db(&self) -> CoreResult<PathBuf> {
+        let _guard = self.op_lock.lock().map_err(|_| CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。"))?;
+        let conn = self.db.connect()?;
+        crate::storage::backup_metadata_db(&self.storage, &conn)
     }
 
     /// 注入磁盘体积增量更新事件推送回调
@@ -270,21 +344,81 @@ impl CoreManager {
 
     /// 仅核验是否存在运行中/启动中/后台/状态未明的受管环境（绝不触发任何磁盘体积扫描，供重定位数据目录校验）
     pub fn has_any_active_runtime_profiles(&self) -> CoreResult<bool> {
-        let rows = self.db.list_live_profiles()?;
         let all_brave = enumerate_current_session_brave_processes()?;
-        for row in rows {
-            let snap = self.inspect_profile_runtime(&row, &all_brave);
-            if matches!(
-                snap.status,
-                ProfileStatus::Running
-                    | ProfileStatus::Starting
-                    | ProfileStatus::Background
-                    | ProfileStatus::Unknown
-            ) {
+        if all_brave.iter().any(|proc| proc.access_denied) {
+            return Ok(true);
+        }
+        for row in self.db.list_live_profiles()? {
+            let directory = self.storage.profile_user_data_dir(&row.id);
+            if self.has_any_process_using_profile(&all_brave, &directory).0 {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// 无已绑定核心时，从只读数据库识别仍使用已知 UUID 的 Brave 进程。
+    pub fn has_live_profile_processes_for_rebind(app_data_dir: &Path) -> CoreResult<bool> {
+        let (rows, _) = Database::read_offline_live_profiles(&app_data_dir.join("browsernest.sqlite3"))?;
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let known: std::collections::HashSet<_> = rows.iter().map(|row| row.id.as_str()).collect();
+        let processes = enumerate_current_session_brave_processes()?;
+        Ok(processes.iter().any(|proc| {
+            proc.access_denied || proc.user_data_dir.as_deref().is_some_and(|directory| {
+                let path = Path::new(directory);
+                let named = |path: &Path, name: &str| {
+                    path.file_name().and_then(|part| part.to_str()).is_some_and(|part| part.eq_ignore_ascii_case(name))
+                };
+                let Some(profile_dir) = path.parent() else { return false };
+                named(path, "user-data")
+                    && profile_dir.parent().is_some_and(|parent| named(parent, "profiles"))
+                    && profile_dir.file_name().and_then(|part| part.to_str())
+                        .and_then(|id| validate_uuid(id).ok()).is_some_and(|id| known.contains(id.as_str()))
+            })
+        }))
+    }
+
+    pub(crate) fn preflight_storage_rebind(
+        conn: &rusqlite::Connection,
+        candidate: &Path,
+        existing: Option<&crate::storage::StorageLocator>,
+    ) -> CoreResult<()> {
+        let current = Database::read_setting(conn, "active_task_leases_v2")?;
+        let legacy = Database::read_setting(conn, "active_task_lease_v1")?;
+        let legacy = legacy.as_deref().filter(|raw| !raw.trim().is_empty());
+        let leases: Vec<crate::lease::PersistedLease> = match (current.as_deref(), legacy) {
+            (Some(raw), None) => serde_json::from_str(raw)?,
+            (None, Some(raw)) => vec![serde_json::from_str(raw)?],
+            (None, None) => Vec::new(),
+            (Some(_), Some(_)) => return Err(CoreError::new(ErrorCode::StorageError, "同时发现新旧租约记录，无法核验租约。")),
+        };
+        if leases.iter().any(|lease| !lease.is_expired()) {
+            return Err(CoreError::new(ErrorCode::ProfileBusy, "仍有有效的环境租约，请释放或等待到期后再重新定位。"));
+        }
+        let mut stmt = conn.prepare("SELECT id FROM profiles")?;
+        let ids = stmt.query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<std::collections::HashSet<_>, _>>()?;
+        let mut roots = vec![normalize_path_for_compare(candidate)];
+        if let Some(locator) = existing {
+            roots.push(normalize_path_for_compare(Path::new(&locator.data_root)));
+        }
+        let busy = enumerate_current_session_brave_processes()?.iter().any(|proc| {
+            proc.access_denied || proc.user_data_dir.as_deref().is_some_and(|directory| {
+                let normalized = crate::storage::canonical_path_for_compare(Path::new(directory));
+                if roots.iter().any(|root| normalized.starts_with(&format!("{root}\\"))) {
+                    return true;
+                }
+                let path = Path::new(&normalized);
+                path.ancestors().filter_map(|part| part.file_name()?.to_str())
+                    .any(|part| ids.contains(part) || part.get(..36).is_some_and(|id| ids.contains(id)))
+            })
+        });
+        if busy {
+            return Err(CoreError::new(ErrorCode::ProfileBusy, "仍有已知环境在运行或进程归属无法核验，请完全退出后重试。"));
+        }
+        Ok(())
     }
 
     /// 读取磁盘体积服务运行指标（供监控与性能测试验证）
@@ -344,7 +478,9 @@ impl CoreManager {
                     let _ = self.db.delete_pending_operation(&op.operation_id);
                     return Ok(());
                 };
+                validate_uuid(&profile.id)?;
                 let profile_dir = self.storage.profile_dir(&profile.id);
+                check_no_reparse_points_in_ancestors(&profile_dir)?;
                 let ext_profile_dir = to_extended_path(&profile_dir);
 
                 match op.kind.as_str() {
@@ -365,21 +501,16 @@ impl CoreManager {
                         }
                     }
                     "delete" => {
-                        let trash_dir = op
-                            .target_path
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(PathBuf::from)
-                            .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
-                        let trash_name = trash_dir
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string());
+                        let trash_root = self.storage.trash_dir();
+                        let trash_name = relative_trash_target(op.target_path.as_deref(), &profile.id, &[&trash_root])?;
+                        let trash_dir = trash_root.join(&trash_name);
+                        check_no_reparse_points_in_ancestors(&trash_dir)?;
                         let ext_trash = to_extended_path(&trash_dir);
-                        if !ext_profile_dir.exists() && ext_trash.exists() {
+                        if !ext_profile_dir.exists() && crate::storage::directory_exists(&trash_dir)? {
                             self.db.commit_delete_profile(
                                 &profile.id,
                                 &op.operation_id,
-                                trash_name.as_deref(),
+                                Some(&trash_name),
                             )?;
                         } else if ext_profile_dir.exists() && !ext_trash.exists() {
                             let (matched, denied) = find_main_processes_for_profile(
@@ -405,19 +536,10 @@ impl CoreManager {
                     }
                     "restore_trash" => {
                         // Bug 02：回收站恢复崩溃自愈。冲突时绝不将 deleted 环境硬改回 error（防止与新同名活动环境撞唯一索引 uq_profiles_live_name）
-                        let trash_dir = op
-                            .target_path
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .map(|name| {
-                                let p = PathBuf::from(name);
-                                if p.is_absolute() {
-                                    p
-                                } else {
-                                    self.storage.trash_dir().join(name)
-                                }
-                            })
-                            .unwrap_or_else(|| self.storage.profile_trash_dir(&profile.id));
+                        let trash_root = self.storage.trash_dir();
+                        let trash_name = relative_trash_target(op.target_path.as_deref(), &profile.id, &[&trash_root])?;
+                        let trash_dir = trash_root.join(trash_name);
+                        check_no_reparse_points_in_ancestors(&trash_dir)?;
                         let ext_trash = to_extended_path(&trash_dir);
                         if ext_profile_dir.exists() && !ext_trash.exists() {
                             if profile.lifecycle == ProfileLifecycle::Deleted {
@@ -443,9 +565,39 @@ impl CoreManager {
                             )?;
                         }
                     }
+                    "purge_trash" | "purge_snapshot" => {
+                        let (running, unknown) = if op.kind == "purge_trash" {
+                            let (source, stage) = self.purge_paths(&op)?;
+                            let mut checked = self.has_any_process_using_profile(&all_brave, &source.join("user-data"));
+                            let staged = self.has_any_process_using_profile(&all_brave, &stage.join("user-data"));
+                            checked.0 |= staged.0;
+                            checked.1 |= staged.1;
+                            checked
+                        } else {
+                            self.has_any_process_using_profile(&all_brave, &self.storage.profile_user_data_dir(&profile.id))
+                        };
+                        if running || unknown {
+                            return Err(CoreError::new(ErrorCode::ProfileBusy, "浏览器仍在使用环境目录，暂缓清理。"));
+                        }
+                        self.leases.ensure_profile_mutable(&self.db, &profile.id, None)?;
+                        self.resume_purge(&op)?;
+                    }
+                    "restore_backup" | "swap_snapshot" if op.phase == "replacement_ready" => {
+                        let user_data = self.storage.profile_user_data_dir(&profile.id);
+                        let (running, unknown) = self.has_any_process_using_profile(&all_brave, &user_data);
+                        if running || unknown {
+                            return Err(CoreError::new(ErrorCode::ProfileBusy, "浏览器仍在使用环境目录，暂缓恢复。"));
+                        }
+                        self.leases.ensure_profile_mutable(&self.db, &profile.id, None)?;
+                        self.finish_data_replacement(&op)?;
+                    }
                     "swap_snapshot" => {
                         // 历史快照切换崩溃自愈（Bug 03）：若在两次 rename 之间断电导致 user-data 缺失，自动移回原目录
                         let user_data_dir = self.storage.profile_user_data_dir(&profile.id);
+                        let (running, unknown) = self.has_any_process_using_profile(&all_brave, &user_data_dir);
+                        if running || unknown {
+                            return Err(CoreError::new(ErrorCode::ProfileBusy, "浏览器仍在使用环境目录，暂缓恢复。"));
+                        }
                         let ext_user = to_extended_path(&user_data_dir);
                         if ext_user.is_dir() {
                             self.db.delete_pending_operation(&op.operation_id)?;
@@ -455,7 +607,7 @@ impl CoreManager {
                                 .get("backup_name")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
-                            if !backup_name.is_empty() && !backup_name.contains(['\\', '/', ':']) {
+                            if backup_name.strip_prefix(".user-data-rollback-").is_some_and(|id| validate_uuid(id).is_ok()) {
                                 let backup_dir = profile_dir.join(backup_name);
                                 let ext_backup = to_extended_path(&backup_dir);
                                 if ext_backup.is_dir() {
@@ -506,6 +658,9 @@ impl CoreManager {
             }
         };
         for row in rows {
+            if !matches!(self.pending_data_replacement(&row.id), Ok(None)) {
+                continue;
+            }
             let user_data_dir = self.storage.profile_user_data_dir(&row.id);
             let downloads_dir = self.storage.profile_downloads_dir(&row.id);
             if !user_data_dir.is_dir() {
@@ -520,7 +675,7 @@ impl CoreManager {
         }
     }
 
-    /// 申请 AI 任务独占租约（持久化 + 保护单开全局运行席位 + 绑定当前运行代次）
+    /// 申请 AI 任务独占租约（按环境持久化并绑定当前运行代次）
     pub fn acquire_lease(
         &self,
         id_or_name: (&str, bool),
@@ -548,11 +703,9 @@ impl CoreManager {
         // 实时核验进程状态，仅当目标确实仍在运行且主进程与 DB 会话一致时才绑定当前 generation_id
         let all_brave = enumerate_current_session_brave_processes()?;
         let snap = self.inspect_profile_runtime(&row, &all_brave);
-        let gen_id = if matches!(snap.status, ProfileStatus::Running | ProfileStatus::Background) {
-            self.verified_running_generation(&row.id, snap.main_proc.as_ref())?
-        } else {
-            None
-        };
+        let gen_id = snap.main_proc.as_ref()
+            .map(|proc| self.verified_running_generation(&row.id, proc))
+            .transpose()?;
 
         self.leases
             .acquire(&self.db, &row.id, &row.name, owner, gen_id, ttl_secs)
@@ -563,26 +716,17 @@ impl CoreManager {
     fn verified_running_generation(
         &self,
         uuid: &str,
-        main_proc: Option<&BraveProcessInfo>,
-    ) -> CoreResult<Option<String>> {
-        let Some(proc) = main_proc else {
-            return Ok(None);
-        };
-        if let Some(session) = self.db.get_session(uuid)? {
-            let pid_matches = session.pid == Some(proc.pid);
-            let ctime_matches = match (&session.process_created_at, proc.creation_filetime) {
-                (Some(s_ct), Some(p_ct)) => s_ct == &p_ct.to_string(),
-                _ => false,
-            };
-            if pid_matches && ctime_matches {
-                return Ok(Some(session.generation_id));
-            }
+        proc: &BraveProcessInfo,
+    ) -> CoreResult<String> {
+        if proc.creation_filetime.is_none() {
+            return Err(CoreError::new(
+                ErrorCode::StateUnknown,
+                "无法核验浏览器进程的启动时间。",
+            )
+            .with_id(uuid));
         }
-        Ok(Some(format!(
-            "external-pid-{}-{}",
-            proc.pid,
-            proc.creation_filetime.unwrap_or(0)
-        )))
+        let session = self.db.get_session(uuid)?;
+        Ok(runtime_monitor::resolve_verified_generation(session.as_ref(), proc))
     }
 
     /// 续期当前 AI 任务租约心跳
@@ -598,6 +742,11 @@ impl CoreManager {
     /// 查询当前活动租约的脱敏公开状态（绝不暴露 `lease_id`）
     pub fn get_lease_status(&self) -> CoreResult<Option<LeasePublicInfo>> {
         self.leases.public_status(&self.db)
+    }
+
+    /// 查询全部活动租约的脱敏状态。
+    pub fn get_lease_statuses(&self) -> CoreResult<Vec<LeasePublicInfo>> {
+        self.leases.public_statuses(&self.db)
     }
 
     /// 核验单个环境的实时运行状态与 CDP 可达性（专供打开/关闭/删除/切号等关键操作）
@@ -617,57 +766,32 @@ impl CoreManager {
         }
 
         let user_data_dir = self.storage.profile_user_data_dir(&profile.id);
-        let (matched, any_denied) = find_main_processes_for_profile(all_brave, &user_data_dir);
-
-        if matched.len() > 1 {
-            return LocalRuntimeCheck {
-                status: ProfileStatus::Unknown,
-                main_proc: None,
-                cdp_port: None,
-                cdp_url: None,
-                ws_endpoint: None,
-            };
-        }
-
-        if let Some(proc) = matched.into_iter().next() {
-            let windows = find_visible_top_level_windows(proc.pid);
-            let status = if windows.is_empty() {
-                ProfileStatus::Background
-            } else {
-                ProfileStatus::Running
-            };
-
-            let (cdp_url, ws_endpoint) = if let Some(port) = proc.cdp_port {
-                if let Some(ver) = probe_verified_cdp_version(port, proc.pid, Duration::from_millis(400)) {
-                    (Some(build_cdp_url(port)), ver.web_socket_debugger_url)
-                } else {
-                    (None, None)
+        let identity = self.process_identity();
+        let mut occupants = all_brave.iter().filter(|proc| process_uses_profile_dir(proc, &user_data_dir)).peekable();
+        let occupied = occupants.peek().is_some();
+        if let Some(proc) = unique_profile_main(occupants, &user_data_dir, &identity) {
+            if let Ok(handle) = BraveExitHandle::open(proc) {
+                let windows = find_visible_top_level_windows(proc.pid);
+                let ws_endpoint = proc.cdp_port.and_then(|port| {
+                    probe_verified_cdp_version(port, proc.pid, Duration::from_millis(400))?.web_socket_debugger_url
+                });
+                if handle.exited().ok() == Some(false) {
+                    return LocalRuntimeCheck {
+                        status: if windows.is_empty() { ProfileStatus::Background } else { ProfileStatus::Running },
+                        cdp_port: proc.cdp_port,
+                        cdp_url: ws_endpoint.as_ref().zip(proc.cdp_port).map(|(_, port)| build_cdp_url(port)),
+                        ws_endpoint,
+                        main_proc: Some(proc.clone()),
+                    };
                 }
-            } else {
-                (None, None)
-            };
-
-            return LocalRuntimeCheck {
-                status,
-                cdp_port: proc.cdp_port,
-                cdp_url,
-                ws_endpoint,
-                main_proc: Some(proc),
-            };
+            }
         }
-
-        if any_denied {
-            return LocalRuntimeCheck {
-                status: ProfileStatus::Unknown,
-                main_proc: None,
-                cdp_port: None,
-                cdp_url: None,
-                ws_endpoint: None,
-            };
-        }
-
         LocalRuntimeCheck {
-            status: ProfileStatus::Stopped,
+            status: if occupied || has_unidentified_brave(all_brave, &self.verified_mains(all_brave)) {
+                ProfileStatus::Unknown
+            } else {
+                ProfileStatus::Stopped
+            },
             main_proc: None,
             cdp_port: None,
             cdp_url: None,
@@ -681,19 +805,24 @@ impl CoreManager {
         all_brave: &[BraveProcessInfo],
         user_data_dir: &Path,
     ) -> (bool, bool) {
-        let mut any_denied = false;
-        for proc in all_brave {
-            if proc.access_denied {
-                any_denied = true;
-                continue;
-            }
-            if let Some(ref ud) = proc.user_data_dir {
-                if paths_refer_same_target(Path::new(ud), user_data_dir) {
-                    return (true, any_denied);
-                }
-            }
-        }
-        (false, any_denied)
+        (
+            all_brave.iter().any(|proc| process_uses_profile_dir(proc, user_data_dir)),
+            has_unidentified_brave(all_brave, &self.verified_mains(all_brave)),
+        )
+    }
+
+    /// 本机全部已验证的 Brave 主进程（用于把读不到命令行的子进程归属到其主进程）
+    fn verified_mains(&self, all_brave: &[BraveProcessInfo]) -> Vec<BraveProcessInfo> {
+        let identity = self.process_identity();
+        all_brave
+            .iter()
+            .filter(|proc| {
+                !proc.is_child_type
+                    && is_verified_brave_main(proc, &identity)
+                    && proc.user_data_dir.is_some()
+            })
+            .cloned()
+            .collect()
     }
 
     /// 列出全部未删除的环境详情（零同步扫盘、共享 RuntimeMonitor 快照）
@@ -1148,7 +1277,7 @@ impl CoreManager {
 
     /// 面向桌面端 GUI 的完整 SQL 搜索/筛选/分页查询：
     /// - 仅向 SQLite 拉取当前页记录与当前页账号标签，避免 1000+ 环境一次性渲染全量卡片；
-    /// - 同一次调用内附带全局统计（`total_all` / `error_count` / `locked_count` / `running_count`）与跨页全局活跃环境 `active_running`；
+    /// - 同一次调用内附带全局统计（`total_all` / `error_count` / `locked_count` / `running_count`）与跨页活动环境 `active_profiles`；
     /// - 若因删除末尾项导致当前页为空且总匹配数 > 0，自动校正回最后一页。
     pub fn list_profiles_gui_page(
         &self,
@@ -1171,7 +1300,7 @@ impl CoreManager {
             self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE)
         };
 
-        // 提取全局运行中/后台环境（单开模式下通常为 0 或 1 个）
+        // 保留运行中筛选的既有语义，活动概览另包含启动中的环境。
         let running_ids: Vec<String> = rt_table
             .active_profile_ids
             .iter()
@@ -1230,39 +1359,40 @@ impl CoreManager {
             refresh_sizes,
         )?;
 
-        // 遍历 running_ids 过滤掉在快照有效期内已删除/进入故障的陈旧条目，保证顶部活跃横幅与运行计数真实一致
-        let mut active_running: Option<ProfileDetail> = None;
-        let mut valid_running_count = 0usize;
-        for run_id in &running_ids {
-            if let Some(found) = items.iter().find(|p| &p.id == run_id) {
-                if found.lifecycle == ProfileLifecycle::Active
-                    && matches!(found.status, ProfileStatus::Running | ProfileStatus::Background)
-                {
-                    valid_running_count += 1;
-                    if active_running.is_none() {
-                        active_running = Some(found.clone());
-                    }
-                }
-            } else if let Some(row) = self.db.get_profile(run_id)? {
-                if row.lifecycle != ProfileLifecycle::Active {
-                    continue;
-                }
-                let mut acc_map = std::collections::HashMap::new();
-                acc_map.insert(row.id.clone(), self.db.list_accounts_for_profile(&row.id)?);
-                if let Some(detail) = self
-                    .assemble_gui_details(vec![row], acc_map, &rt_table, false)?
-                    .into_iter()
-                    .next()
-                {
-                    if matches!(detail.status, ProfileStatus::Running | ProfileStatus::Background) {
-                        valid_running_count += 1;
-                        if active_running.is_none() {
-                            active_running = Some(detail);
-                        }
-                    }
-                }
-            }
-        }
+        let page_ids: std::collections::HashSet<_> = items.iter().map(|p| p.id.as_str()).collect();
+        let outside_page: Vec<_> = rt_table.active_profile_ids.iter()
+            .filter(|id| !page_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        let outside = self.db.query_profiles_page(&ProfilePageQuery {
+            page: None,
+            limit: None,
+            cursor: None,
+            search: None,
+            lifecycle: Some(ProfileLifecycle::Active),
+            pinned: None,
+            locked: None,
+            ids_filter: Some(outside_page),
+            sort: ProfileSortOrder::UuidAsc,
+            include_total: false,
+        })?;
+        let mut active_profiles = self.assemble_gui_details(
+            outside.items,
+            outside.accounts_by_profile,
+            &rt_table,
+            false,
+        )?;
+        active_profiles.extend(items.iter().filter(|p| {
+            p.lifecycle == ProfileLifecycle::Active && matches!(p.status,
+                ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting)
+        }).cloned());
+        active_profiles.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        let mut running = active_profiles.iter().filter(|p| {
+            matches!(p.status, ProfileStatus::Running | ProfileStatus::Background)
+        });
+        let first_running = running.next();
+        let valid_running_count = usize::from(first_running.is_some()) + running.count();
+        let active_running = first_running.filter(|_| valid_running_count == 1).cloned();
 
         Ok(ProfileDetailPage {
             items,
@@ -1275,6 +1405,7 @@ impl CoreManager {
             locked_count,
             running_count: valid_running_count,
             active_running,
+            active_profiles,
         })
     }
 
@@ -1453,6 +1584,7 @@ impl CoreManager {
             locked_count,
             running_count: 0,
             active_running: None,
+            active_profiles: Vec::new(),
         })
     }
 
@@ -1735,6 +1867,7 @@ impl CoreManager {
         self.ensure_storage_online()?;
 
         let uuid = validate_uuid(raw_uuid)?;
+        self.ensure_no_data_replacement(&uuid)?;
         let (name, name_key) = validate_and_normalize_name(raw_name)?;
         let notes = validate_optional_notes(raw_notes)?;
         let theme_color = validate_optional_theme_color(raw_theme_color)?;
@@ -1805,14 +1938,9 @@ impl CoreManager {
 
         let account_labels = accounts.into_iter().map(|(l, _)| l).collect();
         let size_snap = self.disk_usage.get_snapshot(&uuid);
-        let generation_id = if matches!(
-            snap.status,
-            ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
-        ) {
-            self.verified_running_generation(&uuid, snap.main_proc.as_ref())?
-        } else {
-            None
-        };
+        let generation_id = snap.main_proc.as_ref()
+            .map(|proc| self.verified_running_generation(&uuid, proc))
+            .transpose()?;
         let last_error = if updated_row.lifecycle == ProfileLifecycle::Error {
             self.db.get_latest_error_for_profile(&uuid)?
         } else {
@@ -1880,6 +2008,10 @@ impl CoreManager {
         self.ensure_storage_online()?;
 
         let uuid = validate_uuid(raw_uuid)?;
+        self.ensure_no_data_replacement(&uuid)?;
+        if self.db.list_pending_operations_for_profile(&uuid)?.iter().any(|op| op.kind == "purge_snapshot") {
+            return Err(CoreError::new(ErrorCode::ProfileBusy, "请先完成历史快照清理。"));
+        }
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
         })?;
@@ -1954,7 +2086,7 @@ impl CoreManager {
 
         let op_id = Uuid::new_v4().hyphenated().to_string();
         let trash_str = trash_dir.to_string_lossy().to_string();
-        self.db.begin_delete_profile(&uuid, &op_id, &trash_str)?;
+        self.db.begin_delete_profile(&uuid, &op_id, &trash_dir_name)?;
         self.db
             .update_operation_phase(&op_id, "moving_to_trash", None)?;
 
@@ -2133,17 +2265,17 @@ impl CoreManager {
         let deleted_rows = self.db.list_deleted_profiles()?;
         let mut out = Vec::new();
         for row in deleted_rows {
-            let restore_conflict_err = self
-                .db
-                .list_pending_operations_for_profile(&row.id)?
-                .into_iter()
-                .find(|op| op.kind == "restore_trash" && op.last_error.is_some())
-                .and_then(|op| op.last_error);
+            let pending_ops = self.db.list_pending_operations_for_profile(&row.id)?;
+            let pending_error = pending_ops.into_iter().find_map(|op| match op.kind.as_str() {
+                "purge_trash" => Some(op.last_error.unwrap_or_else(|| "彻底清理尚未完成，可重试清理或重启 BrowserNest。".to_string())),
+                "restore_trash" => op.last_error,
+                _ => None,
+            });
 
             match self.resolve_exact_trash_dir_for_profile(&row) {
                 Ok(Some((dir_name, full_path))) => {
                     let size_bytes = compute_dir_size_bytes(&full_path);
-                    let healthy = restore_conflict_err.is_none();
+                    let healthy = pending_error.is_none();
                     out.push(TrashedProfile {
                         id: row.id,
                         name: row.name,
@@ -2153,11 +2285,11 @@ impl CoreManager {
                         trash_path: full_path.to_string_lossy().to_string(),
                         size_bytes,
                         healthy,
-                        error_message: restore_conflict_err,
+                        error_message: pending_error,
                     });
                 }
                 Ok(None) => {
-                    if let Some(err_msg) = restore_conflict_err {
+                    if let Some(err_msg) = pending_error {
                         out.push(TrashedProfile {
                             id: row.id,
                             name: row.name,
@@ -2197,6 +2329,11 @@ impl CoreManager {
         self.ensure_storage_online()?;
 
         let uuid = validate_uuid(raw_uuid)?;
+        if self.db.list_pending_operations_for_profile(&uuid)?.iter()
+            .any(|op| matches!(op.kind.as_str(), "purge_trash" | "restore_backup" | "swap_snapshot"))
+        {
+            return Err(CoreError::new(ErrorCode::ProfileBusy, "回收站条目有未完成的操作，请重启 BrowserNest 后重试。"));
+        }
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "回收站中未找到该环境记录。").with_id(&uuid)
         })?;
@@ -2284,67 +2421,36 @@ impl CoreManager {
         })
     }
 
-    /// 彻底清除回收站中的单个环境目录（释放磁盘空间；严格校验位于 `trash\` 内且无 reparse point）
-    pub fn purge_trashed_profile(
-        &self,
-        raw_uuid: &str,
-        gui_confirmed: bool,
-    ) -> CoreResult<PurgeResult> {
+    /// 彻底清除回收站目录；先分离目录，再删除暂存内容并提交终态。
+    pub fn purge_trashed_profile(&self, raw_uuid: &str, gui_confirmed: bool) -> CoreResult<PurgeResult> {
         if !gui_confirmed {
-            return Err(CoreError::new(
-                ErrorCode::InvalidArgument,
-                "彻底清除回收站数据需要明确的用户确认。",
-            ));
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "彻底清除回收站数据需要明确的用户确认。"));
         }
-        let _guard = self.op_lock.lock().map_err(|_| {
-            CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
-        })?;
+        let _guard = self.op_lock.lock().map_err(|_| CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。"))?;
         self.ensure_storage_online()?;
-
         let uuid = validate_uuid(raw_uuid)?;
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "未找到该回收站记录。").with_id(&uuid)
         })?;
+        if row.lifecycle == ProfileLifecycle::Purged {
+            return Ok(PurgeResult { ok: true, id: uuid, freed_bytes: 0 });
+        }
         if row.lifecycle != ProfileLifecycle::Deleted {
-            return Err(CoreError::new(
-                ErrorCode::InvalidArgument,
-                "只能彻底清除处于回收站中的已删除环境。",
-            )
-            .with_id(&uuid));
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "只能彻底清除处于回收站中的已删除环境。").with_id(&uuid));
         }
-
-        let (_, trash_path) = self
-            .resolve_exact_trash_dir_for_profile(&row)?
-            .ok_or_else(|| {
-                CoreError::new(
-                    ErrorCode::ProfileNotFound,
-                    "回收目录中该文件已被清理。",
-                )
-                .with_id(&uuid)
-            })?;
-
-        // 严格防越界校验：确认待删目录严格位于 `<data_root>\trash\` 之下且无符号链接
-        check_no_reparse_points_in_ancestors(&trash_path)?;
-        let norm_trash_root = normalize_path_for_compare(&self.storage.trash_dir());
-        let norm_target = normalize_path_for_compare(&trash_path);
-        if !norm_target.starts_with(&format!("{norm_trash_root}\\")) {
-            return Err(CoreError::new(
-                ErrorCode::UnsafePath,
-                "待清除路径不在受控回收目录内，已拒绝删除。",
-            )
-            .with_id(&uuid));
-        }
-
-        let freed_bytes = compute_dir_size_bytes(&trash_path);
-        fs::remove_dir_all(to_extended_path(&trash_path))?;
-        // 转为不可逆终态 purged，彻底防止旧副本重新出现在回收站列表（Bug 04）
-        self.db.mark_profile_purged(&uuid)?;
-
-        Ok(PurgeResult {
-            ok: true,
-            id: uuid,
-            freed_bytes,
-        })
+        let pending = self.db.list_pending_operations_for_profile(&uuid)?;
+        let op = if let Some(op) = pending.iter().find(|op| op.kind == "purge_trash") {
+            op.clone()
+        } else {
+            if !pending.is_empty() {
+                return Err(CoreError::new(ErrorCode::ProfileBusy, "回收站条目有未完成的恢复操作。"));
+            }
+            let (name, _) = self.resolve_exact_trash_dir_for_profile(&row)?
+                .ok_or_else(|| CoreError::new(ErrorCode::ProfileNotFound, "回收目录中该文件已被清理。").with_id(&uuid))?;
+            self.begin_purge(&uuid, "purge_trash", &name)?
+        };
+        let freed_bytes = self.resume_purge(&op)?;
+        Ok(PurgeResult { ok: true, id: uuid, freed_bytes })
     }
 
     /// 为指定环境在桌面生成独立 Brave 快捷方式（脱离 BrowserNest 也可直接双击使用）
@@ -2387,6 +2493,7 @@ impl CoreManager {
             self.ensure_storage_online()?;
 
             let uuid = validate_uuid(raw_uuid)?;
+            self.ensure_no_data_replacement(&uuid)?;
             let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
                 CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
             })?;
@@ -2596,6 +2703,7 @@ impl CoreManager {
         self.ensure_storage_online()?;
 
         let uuid = validate_uuid(raw_uuid)?;
+        self.ensure_no_data_replacement(&uuid)?;
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
         })?;
@@ -2677,7 +2785,6 @@ impl CoreManager {
             let user_data_dir = self.storage.profile_user_data_dir(&uuid);
             let profile_dir = self.storage.profile_dir(&uuid);
             check_no_reparse_points_in_ancestors(&profile_dir)?;
-
             let all_brave = enumerate_current_session_brave_processes()?;
             let (has_proc, denied) = self.has_any_process_using_profile(&all_brave, &user_data_dir);
             if has_proc || denied {
@@ -2705,18 +2812,28 @@ impl CoreManager {
                 ));
             }
             self.quiesce_size_scan_for_mutation(&uuid);
-            let restored_files = restore_user_data_from_zip_with_options(
-                zip_path,
-                &user_data_dir,
-                &uuid,
-                allow_legacy_without_manifest,
-            )?;
-            let downloads_dir = self.storage.profile_downloads_dir(&uuid);
-            fs::create_dir_all(to_extended_path(&downloads_dir))?;
-            sync_profile_downloads_directory(&user_data_dir, &downloads_dir)?;
-            if row.lifecycle == ProfileLifecycle::Error {
-                self.db.restore_profile_active(&uuid)?;
-            }
+            let request = crate::storage::canonical_path_for_compare(zip_path);
+            let restored_files = if let Some(op) = self.pending_data_replacement(&uuid)? {
+                self.retry_data_replacement(&op, "restore_backup", &request)?
+            } else {
+                let (operation_id, files) = stage_zip_for_restore(
+                    zip_path, &user_data_dir, &uuid, allow_legacy_without_manifest,
+                )?;
+                let replacement = DataReplacement {
+                    input_name: format!(".restore-staging-{operation_id}"),
+                    backup_name: format!(".user-data-rollback-{operation_id}"),
+                    had_current: crate::storage::directory_exists(&user_data_dir)?,
+                    request,
+                    restored_files: files,
+                };
+                let stage = profile_dir.join(&replacement.input_name);
+                if let Err(err) = self.record_data_replacement(&uuid, &operation_id.to_string(), "restore_backup", &replacement) {
+                    let _ = fs::remove_dir_all(to_extended_path(&stage));
+                    return Err(err);
+                }
+                self.resume_data_replacement(&uuid, &operation_id.to_string(), &replacement)?;
+                files
+            };
             self.invalidate_size_cache(&uuid);
             let _ = self.db.record_activity(
                 "gui",
@@ -2752,8 +2869,10 @@ impl CoreManager {
         })?;
         let profile_dir = self.storage.profile_dir(&uuid);
         let raw_list = list_rollback_snapshots(&profile_dir)?;
+        let pending = self.db.list_pending_operations_for_profile(&uuid)?;
         Ok(raw_list
             .into_iter()
+            .filter(|(name, _, _, _)| !pending.iter().any(|op| op.kind == "purge_snapshot" && op.target_path.as_deref() == Some(name)))
             .map(|(name, full, size, created_at)| RollbackSnapshot {
                 snapshot_name: name,
                 full_path: full.to_string_lossy().to_string(),
@@ -2799,36 +2918,26 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        let op_id = Uuid::new_v4().hyphenated().to_string();
-        let backup_name = format!(".user-data-rollback-{}", Uuid::new_v4());
-        let journal = json!({
-            "snapshot_name": snapshot_name,
-            "backup_name": backup_name,
-        })
-        .to_string();
-        self.db.begin_swap_snapshot(&uuid, &op_id, &journal)?;
-
+        let snapshot_name = snapshot_name.trim();
         self.quiesce_size_scan_for_mutation(&uuid);
-        let swap_res = swap_rollback_snapshot_with_journal(
-            &profile_dir,
-            &user_data_dir,
-            snapshot_name,
-            &backup_name,
-            |phase| self.db.update_operation_phase(&op_id, phase, None),
-        );
-        if let Err(e) = swap_res {
-            // 若原 user-data 仍然完好，清理未决记录；若目录确实已异常丢失则保留 pending_operation 供重启恢复
-            if to_extended_path(&user_data_dir).is_dir() {
-                let _ = self.db.delete_pending_operation(&op_id);
+        if let Some(op) = self.pending_data_replacement(&uuid)? {
+            self.retry_data_replacement(&op, "swap_snapshot", snapshot_name)?;
+        } else {
+            if self.db.list_pending_operations_for_profile(&uuid)?.iter().any(|op| op.kind == "purge_snapshot" && op.target_path.as_deref() == Some(snapshot_name)) {
+                return Err(CoreError::new(ErrorCode::ProfileBusy, "此快照正在清理。"));
             }
-            return Err(e);
+            resolve_validated_rollback_snapshot(&profile_dir, snapshot_name)?;
+            let operation_id = Uuid::new_v4().to_string();
+            let replacement = DataReplacement {
+                input_name: snapshot_name.to_owned(),
+                backup_name: format!(".user-data-rollback-{operation_id}"),
+                had_current: crate::storage::directory_exists(&user_data_dir)?,
+                request: snapshot_name.to_owned(),
+                restored_files: 0,
+            };
+            self.record_data_replacement(&uuid, &operation_id, "swap_snapshot", &replacement)?;
+            self.resume_data_replacement(&uuid, &operation_id, &replacement)?;
         }
-        self.db.delete_pending_operation(&op_id)?;
-
-        sync_profile_downloads_directory(
-            &user_data_dir,
-            &self.storage.profile_downloads_dir(&uuid),
-        )?;
         self.invalidate_size_cache(&uuid);
         let _ = self.db.record_activity(
             "gui",
@@ -2859,6 +2968,7 @@ impl CoreManager {
         })?;
         self.ensure_storage_online()?;
         let uuid = validate_uuid(raw_uuid)?;
+        self.ensure_no_data_replacement(&uuid)?;
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
         })?;
@@ -2890,7 +3000,15 @@ impl CoreManager {
             .with_id(&uuid));
         }
         self.quiesce_size_scan_for_mutation(&uuid);
-        let freed_bytes = purge_rollback_snapshot(&profile_dir, snapshot_name)?;
+        let snapshot_name = snapshot_name.trim();
+        let pending = self.db.list_pending_operations_for_profile(&uuid)?;
+        let op = if let Some(op) = pending.iter().find(|op| op.kind == "purge_snapshot" && op.target_path.as_deref() == Some(snapshot_name)) {
+            op.clone()
+        } else {
+            resolve_validated_rollback_snapshot(&profile_dir, snapshot_name)?;
+            self.begin_purge(&uuid, "purge_snapshot", snapshot_name)?
+        };
+        let freed_bytes = self.resume_purge(&op)?;
         self.invalidate_size_cache(&uuid);
         Ok(SnapshotPurgeResult {
             ok: true,
@@ -2915,7 +3033,7 @@ impl CoreManager {
         set_auto_start_enabled(enabled)
     }
 
-    /// 单开启动或复用指定环境（GUI 默认入口，不自动切号）
+    /// 启动或复用指定环境（GUI 默认入口）
     pub fn open_profile(&self, raw_uuid: &str) -> CoreResult<OpenResult> {
         self.open_profile_with_options(raw_uuid, false, "gui")
     }
@@ -2993,74 +3111,99 @@ impl CoreManager {
         }
     }
 
-    /// 内部无锁优雅关闭辅助（支持可见窗口 WM_CLOSE 与无窗口后台进程受控 CDP `Browser.close`，Bug 05）
+    /// 请求指定 Brave 主进程退出，并确认该环境已完全停止。
     fn graceful_close_unlocked(
         &self,
         uuid: &str,
         row_name: &str,
-        pid: u32,
-        cdp_port: Option<u16>,
+        proc: &BraveProcessInfo,
     ) -> CoreResult<()> {
-        let user_data_dir = self.storage.profile_user_data_dir(uuid);
-        let sent = send_graceful_close_to_pid(pid);
-        if sent == 0 {
-            let closed_via_cdp = cdp_port
-                .is_some_and(|port| send_cdp_browser_close(port, pid, Duration::from_secs(3)));
-            if !closed_via_cdp {
-                return Err(CoreError::new(
-                    ErrorCode::CloseTimeout,
-                    format!("无法向「{row_name}」发送优雅关闭信号（仅剩无窗口且无可用受控 CDP 的后台进程），请手动退出该 Brave 后重试。"),
-                )
-                .with_id(uuid));
-            }
+        let dir = self.storage.profile_user_data_dir(uuid);
+        let main = BraveExitHandle::open(proc).map_err(|e| e.with_id(uuid))?;
+        let deadline = Instant::now() + CLOSE_WAIT_TIMEOUT;
+        let (exited, sent) = request_brave_exit(
+            proc.cdp_port,
+            |port| {
+                let budget = deadline.saturating_duration_since(Instant::now()).min(CLOSE_METHOD_GRACE);
+                let result = send_cdp_browser_close(port, proc.pid, budget, || main.exited().ok() == Some(false));
+                tracing::debug!(profile_id = uuid, pid = proc.pid, delivered = result.is_ok(), reason = result.err(), "Brave CDP exit request");
+                result.is_ok()
+            },
+            || {
+                let sent = main.exited().ok() == Some(false) && send_graceful_close_to_pid(proc.pid) > 0;
+                tracing::debug!(profile_id = uuid, pid = proc.pid, delivered = sent, "Brave WM_CLOSE fallback");
+                sent
+            },
+            |wait| main.wait_for_exit(wait.min(deadline.saturating_duration_since(Instant::now()))),
+        )?;
+        if !exited {
+            let reason = if sent { "process_still_running" } else { "no_request_delivered" };
+            tracing::warn!(profile_id = uuid, pid = proc.pid, reason, "Brave exit verification failed");
+            return Err(CoreError::new(
+                ErrorCode::CloseTimeout,
+                if sent {
+                    format!("已发送退出请求，但「{row_name}」的 Brave 主进程仍在运行。请在 Brave 中确认退出。")
+                } else {
+                    format!("无法向「{row_name}」发送退出请求，请通过 Brave 菜单退出后重试。")
+                },
+            ).with_id(uuid).with_details(json!({"reason": reason})));
         }
 
-        let started_at = Instant::now();
-        let mut cdp_close_attempted = sent == 0;
-        let deadline = started_at + CLOSE_WAIT_TIMEOUT;
         loop {
-            let cur = enumerate_current_session_brave_processes()?;
-            let (still_running, unknown) = self.has_any_process_using_profile(&cur, &user_data_dir);
-            if !still_running && !unknown {
-                let now = chrono::Utc::now().to_rfc3339();
-                let _ = self.db.upsert_session(&SessionRow {
-                    profile_id: uuid.to_string(),
-                    generation_id: Uuid::new_v4().hyphenated().to_string(),
-                    pid: None,
-                    process_created_at: None,
-                    executable_path: None,
-                    windows_session_id: current_windows_session_id().ok(),
-                    cdp_port: None,
-                    last_known_state: ProfileStatus::Stopped,
-                    updated_at: now,
-                });
-                // 浏览器优雅关闭后立即失效该环境 CDP 缓存并异步重算体积
-                self.runtime_monitor.invalidate_cdp_cache(uuid);
-                self.invalidate_size_cache(uuid);
+            let processes = enumerate_current_session_brave_processes()?;
+            let foreign_occupant = processes.iter().any(|other| {
+                other.session_id != proc.session_id && process_uses_profile_dir(other, &dir)
+            });
+            if foreign_occupant {
+                tracing::warn!(profile_id = uuid, reason = "foreign_session_occupant", "无法确认 Brave 环境目录已释放");
+                return Err(CoreError::new(ErrorCode::StateUnknown, "Brave 主进程已退出，但其他 Windows 会话仍占用环境目录。")
+                    .with_id(uuid).with_details(json!({"reason": "foreign_session_occupant"})));
+            }
+            let (running, unknown) = self.has_any_process_using_profile(&processes, &dir);
+            if !running && !unknown {
+                    if let Ok(raw) = fs::read_to_string(to_extended_path(&dir.join("Default").join("Preferences"))) {
+                        if serde_json::from_str::<Value>(&raw).is_ok_and(|prefs| prefs["profile"]["exit_type"] == "Crashed") {
+                            tracing::warn!(profile_id = uuid, "Brave 已退出，但未记录正常退出状态");
+                        }
+                    }
+                self.record_profile_stopped(uuid, proc.cdp_port)?;
                 return Ok(());
             }
-            // Bug 10：WM_CLOSE 关闭可见窗口后若仍有后台扩展/托盘进程驻留，1.5 秒后自动补发一次受控 CDP Browser.close
-            if !cdp_close_attempted
-                && started_at.elapsed() >= Duration::from_millis(1500)
-                && find_visible_top_level_windows(pid).is_empty()
-            {
-                cdp_close_attempted = true;
-                if let Some(port) = cdp_port {
-                    let _ = send_cdp_browser_close(port, pid, Duration::from_secs(3));
-                }
-            }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let reason = if running { "directory_still_occupied" } else { "directory_occupancy_unknown" };
+                tracing::warn!(profile_id = uuid, reason, "无法确认 Brave 环境目录已释放");
                 return Err(CoreError::new(
-                    ErrorCode::CloseTimeout,
-                    format!("切号时等待「{row_name}」优雅关闭超时（10 秒），请在窗口中确认关闭后重试。"),
-                )
-                .with_id(uuid));
+                    if running { ErrorCode::CloseTimeout } else { ErrorCode::StateUnknown },
+                    format!("Brave 主进程已退出，但无法确认「{row_name}」的环境目录已释放。"),
+                ).with_id(uuid).with_details(json!({"reason": reason})));
             }
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(remaining.min(Duration::from_millis(250)));
         }
     }
 
-    /// 单开启动或复用指定环境：支持 `switch_if_busy` 自动优雅关闭旧环境并切换，同时记录活动日志
+    /// 进程已确认退出后，回置会话记录并释放端口、失效 CDP 缓存、异步重算体积
+    fn record_profile_stopped(&self, uuid: &str, cdp_port: Option<u16>) -> CoreResult<()> {
+        let saved = self.db.upsert_session(&SessionRow {
+            profile_id: uuid.to_string(),
+            generation_id: Uuid::new_v4().hyphenated().to_string(),
+            pid: None,
+            process_created_at: None,
+            executable_path: None,
+            windows_session_id: current_windows_session_id().ok(),
+            cdp_port: None,
+            last_known_state: ProfileStatus::Stopped,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        });
+        if let Some(port) = cdp_port {
+            self.cdp_ports.record_closed(port);
+        }
+        self.runtime_monitor.invalidate_cdp_cache(uuid);
+        self.invalidate_size_cache(uuid);
+        saved
+    }
+
+    /// 启动或复用指定环境，支持显式替换其他环境，同时记录活动日志
     pub fn open_profile_with_options(
         &self,
         raw_uuid: &str,
@@ -3114,6 +3257,7 @@ impl CoreManager {
         source: &str,
     ) -> CoreResult<OpenResult> {
         let uuid = validate_uuid(raw_uuid)?;
+        self.ensure_no_data_replacement(&uuid)?;
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(
                 ErrorCode::ProfileNotFound,
@@ -3131,9 +3275,8 @@ impl CoreManager {
 
         // Bug 01：启动或切号前实时复核存储根在线
         self.ensure_storage_online()?;
-        // Bug 01：全局单开独占租约保护（只要有未过期租约，禁止其他任务抢占空席位或切号）
-        self.leases
-            .ensure_single_slot_access(&self.db, &uuid, lease_id)?;
+        let mut lease_guard = self.leases.guard_runtime(&self.db)?;
+        lease_guard.authorize(&uuid, lease_id)?;
 
         let user_data_dir = self.storage.profile_user_data_dir(&uuid);
         let downloads_dir = self.storage.profile_downloads_dir(&uuid);
@@ -3142,146 +3285,27 @@ impl CoreManager {
             return Err(CoreError::new(ErrorCode::StorageUnavailable, "环境数据缺失，请重新定位原数据目录或恢复备份。").with_id(&uuid));
         }
 
-        // 1. 单开互斥检查（先完成全快照核验与新环境启动前置检查，再执行切号关闭，Bug 20）
-        let all_brave = enumerate_current_session_brave_processes()?;
-        let active_profiles = self.db.list_active_profiles()?;
-        for profile in self.db.list_live_profiles()? {
-            let data = self.storage.profile_user_data_dir(&profile.id);
-            let (matched, unknown) = find_main_processes_for_profile(&all_brave, &data);
-            if unknown || matched.len() > 1 || (profile.lifecycle != ProfileLifecycle::Active && !matched.is_empty()) {
-                return Err(CoreError::new(ErrorCode::StateUnknown, "存在未能核验或非活动环境的 Brave 进程，已拒绝切号。").with_id(&profile.id));
-            }
-        }
+        let (all_brave, snap) = self.collect_open_runtime(&row)?;
+        self.cdp_ports.observe(all_brave.iter().filter(|proc| !proc.is_child_type).filter_map(|proc| {
+            Some((proc.cdp_port?, (proc.pid, proc.creation_filetime?)))
+        }));
 
-        let configured_cdp_port = self.db.get_cdp_port()?;
-        let mut target_snap: Option<LocalRuntimeCheck> = None;
-        let mut other_running: Vec<(&ProfileRow, LocalRuntimeCheck)> = Vec::new();
-        for p in &active_profiles {
-            let snap = self.inspect_profile_runtime(p, &all_brave);
-            if p.id == uuid {
-                target_snap = Some(snap);
-            } else if matches!(
-                snap.status,
-                ProfileStatus::Running | ProfileStatus::Background | ProfileStatus::Starting
-            ) {
-                other_running.push((p, snap));
-            } else if snap.status == ProfileStatus::Unknown {
-                return Err(CoreError::new(
-                    ErrorCode::StateUnknown,
-                    "存在无法核验权限的 Brave 进程，为防串号或端口冲突已拒绝启动。",
-                )
-                .with_id(&uuid));
-            }
-        }
+        // 显式切号（switch_if_busy）：无论目标是否已运行，都必须在 op_lock 内先核验并关闭来源，
+        // 绝不能因为目标已 Running/Background 而静默跳过来源（expected_running_id / generation 不得被忽略）。
+        let switch_source = if switch_if_busy {
+            self.find_switch_source(&uuid, &all_brave, expected_running_id, expected_running_generation_id, &lease_guard)?
+        } else {
+            None
+        };
 
-        // Bug 20：若需要切号关闭其他浏览器，先预检新目标启动所需前置条件（Brave 可执行文件与 CDP 端口段），
-        // 避免关掉旧浏览器后新目标却无法启动导致无浏览器可用。
-        if !other_running.is_empty() && switch_if_busy {
-            let _ = self.require_brave_exe()?;
-            let other_holds_port_in_range = other_running.iter().any(|(_, s)| {
-                s.cdp_port.is_some_and(|port| {
-                    port >= configured_cdp_port && port <= configured_cdp_port.saturating_add(20)
-                })
-            });
-            if !other_holds_port_in_range && find_available_cdp_port(configured_cdp_port, 20).is_none() {
-                return Err(CoreError::new(
-                    ErrorCode::CdpPortInUse,
-                    format!(
-                        "本地受控 CDP 端口 127.0.0.1:{configured_cdp_port} 及相邻 20 个端口均被外部占用，已拒绝切号以保留当前浏览器。"
-                    ),
-                )
-                .with_id(&uuid));
-            }
-        }
-
-        for (p, snap) in other_running {
-            let running_gen = self.verified_running_generation(&p.id, snap.main_proc.as_ref())?;
-            if switch_if_busy {
-                // Bug 11：GUI 切号二次确认同时核验 expected_running_id 与运行代次 expected_running_generation_id
-                let id_mismatch = expected_running_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|exp| exp != p.id);
-                let gen_mismatch = expected_running_generation_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some_and(|exp_gen| running_gen.as_deref() != Some(exp_gen));
-                if id_mismatch || gen_mismatch {
-                    return Err(CoreError::new(
-                        ErrorCode::AnotherProfileRunning,
-                        format!(
-                            "运行中的环境或会话代次已变更为「{}」（原确认对象已过时），请重新确认是否切换。",
-                            p.name
-                        ),
-                    )
-                    .with_id(&uuid)
-                    .with_details(json!({
-                        "running_id": p.id,
-                        "running_name": p.name,
-                        "running_status": snap.status,
-                        "running_generation_id": running_gen,
-                        "stale_confirmation": true,
-                    })));
-                }
-                let proc = snap.main_proc.as_ref().ok_or_else(|| {
-                    CoreError::new(
-                        ErrorCode::StateUnknown,
-                        format!("切号失败：无法定位正在运行的「{}」主进程。", p.name),
-                    )
-                    .with_id(&p.id)
-                })?;
-                if let Some(old_port) = proc.cdp_port {
-                    if let Ok(mut lp) = self.last_cdp_port.lock() {
-                        *lp = Some(old_port);
-                    }
-                }
-                self.graceful_close_unlocked(&p.id, &p.name, proc.pid, proc.cdp_port)?;
-                let _ = self.db.record_activity(
-                    source,
-                    "close",
-                    Some(&p.id),
-                    Some(&p.name),
-                    true,
-                    &format!("因切号至「{}」自动优雅关闭", row.name),
-                );
-            } else {
-                return Err(CoreError::new(
-                    ErrorCode::AnotherProfileRunning,
-                    format!(
-                        "当前处于单开模式，已有其他环境正在运行：「{}」（{}）。请先关闭该环境后再切换。",
-                        p.name,
-                        snap.status.as_str()
-                    ),
-                )
-                .with_id(&uuid)
-                .with_details(json!({
-                    "running_id": p.id,
-                    "running_name": p.name,
-                    "running_status": snap.status,
-                    "running_generation_id": running_gen,
-                })));
-            }
-        }
-
-        let snap = target_snap.unwrap_or(LocalRuntimeCheck {
-            status: ProfileStatus::Stopped,
-            main_proc: None,
-            cdp_port: None,
-            cdp_url: None,
-            ws_endpoint: None,
-        });
-
-        // 2. 目标环境已运行：先核验租约运行代次，再前置窗口并核验受控本地 CDP，不弹新标签页
+        // 目标环境已运行：先核验租约运行代次，再前置窗口并核验受控本地 CDP，不弹新标签页
         if snap.status == ProfileStatus::Running {
             let proc = snap.main_proc.as_ref().ok_or_else(|| {
                 CoreError::new(ErrorCode::StateUnknown, "无法定位目标主进程。").with_id(&uuid)
             })?;
-            let actual_gen = self.verified_running_generation(&uuid, Some(proc))?;
-            self.leases
-                .verify_generation_if_bound(&uuid, lease_id, actual_gen.as_deref())?;
-            let windows = find_visible_top_level_windows(proc.pid);
-            let foreground = windows.first().map(|&h| activate_window(h)).unwrap_or(false);
-
+            let actual_gen = self.verified_running_generation(&uuid, proc)?;
+            lease_guard.verify_generation(&uuid, lease_id, Some(&actual_gen))?;
+            let target = BraveExitHandle::open(proc).map_err(|e| e.with_id(&uuid))?;
             let port = proc.cdp_port.ok_or_else(|| {
                 CoreError::new(
                     ErrorCode::CdpNotReady,
@@ -3289,32 +3313,23 @@ impl CoreManager {
                 )
                 .with_id(&uuid)
             })?;
-            let ver = probe_verified_cdp_version(port, proc.pid, Duration::from_secs(2)).ok_or_else(|| {
-                CoreError::new(
-                    ErrorCode::CdpNotReady,
-                    format!("无法连接到该环境的本地 CDP 端点 127.0.0.1:{port}，请关闭浏览器后重试。"),
-                )
-                .with_id(&uuid)
-            })?;
-            let ws_endpoint = ver.web_socket_debugger_url.ok_or_else(|| {
-                CoreError::new(
-                    ErrorCode::CdpNotReady,
-                    "本地 CDP 端点未返回 webSocketDebuggerUrl。",
-                )
-                .with_id(&uuid)
-            })?;
-
+            self.ensure_brave_alive(&target, &uuid)?;
+            let mut ws_endpoint = self.probe_open_endpoint(proc, port, &uuid)?;
+            self.ensure_brave_alive(&target, &uuid)?;
+            let closed_source = self.close_switch_source(switch_source, &row.name, source)?;
+            return (|| {
+            self.ensure_brave_alive(&target, &uuid)?;
+            if closed_source.is_some() {
+                ws_endpoint = self.probe_open_endpoint(proc, port, &uuid)?;
+                self.ensure_brave_alive(&target, &uuid)?;
+            }
+            let windows = find_visible_top_level_windows(proc.pid);
+            let foreground = windows.first().map(|&h| activate_window(h)).unwrap_or(false);
             self.db.touch_last_opened(&uuid)?;
-            self.save_verified_session(&uuid, proc, port, ProfileStatus::Running)?;
-            let gen_id = self.db.get_session(&uuid)?.map(|s| s.generation_id);
-            if let Some(ref g) = gen_id {
-                let _ = self.leases.bind_generation(&self.db, &uuid, g);
-            }
-            if let Ok(mut lp) = self.last_cdp_port.lock() {
-                *lp = Some(port);
-            }
+            self.save_verified_session(&uuid, proc, port, ProfileStatus::Running, &actual_gen)?;
+            lease_guard.bind_generation(&uuid, &actual_gen)?;
 
-            return Ok(OpenResult {
+            Ok(OpenResult {
                 ok: true,
                 id: uuid,
                 name: row.name,
@@ -3326,8 +3341,9 @@ impl CoreManager {
                 cdp_port: port,
                 cdp_url: build_cdp_url(port),
                 ws_endpoint,
-                generation_id: gen_id,
-            });
+                generation_id: Some(actual_gen),
+            })
+            })().map_err(|error| Self::closed_source_error(error, closed_source));
         }
 
         // 3. 目标环境仅后台运行：先核验租约运行代次，再用同一目录唤起窗口
@@ -3335,9 +3351,8 @@ impl CoreManager {
             let existing_proc = snap.main_proc.as_ref().ok_or_else(|| {
                 CoreError::new(ErrorCode::StateUnknown, "无法核验后台主进程。").with_id(&uuid)
             })?;
-            let actual_gen = self.verified_running_generation(&uuid, Some(existing_proc))?;
-            self.leases
-                .verify_generation_if_bound(&uuid, lease_id, actual_gen.as_deref())?;
+            let actual_gen = self.verified_running_generation(&uuid, existing_proc)?;
+            lease_guard.verify_generation(&uuid, lease_id, Some(&actual_gen))?;
             let port = existing_proc.cdp_port.ok_or_else(|| {
                 CoreError::new(
                     ErrorCode::CdpNotReady,
@@ -3346,17 +3361,24 @@ impl CoreManager {
                 .with_id(&uuid)
             })?;
 
+            let target = BraveExitHandle::open(existing_proc).map_err(|e| e.with_id(&uuid))?;
             let brave = self.require_brave_exe()?;
+            self.ensure_brave_alive(&target, &uuid)?;
+            let closed_source = self.close_switch_source(switch_source, &row.name, source)?;
+            return (|| {
+            self.ensure_brave_alive(&target, &uuid)?;
             let ud_arg = format!("--user-data-dir={}", user_data_dir.to_string_lossy());
             spawn_detached_no_inherit(Path::new(&brave), &[ud_arg, "--new-window".to_string()])
                 .map_err(|e| e.with_id(&uuid))?;
 
             let deadline = Instant::now() + LAUNCH_WAIT_TIMEOUT;
             loop {
+                self.ensure_brave_alive(&target, &uuid)?;
                 let windows = find_visible_top_level_windows(existing_proc.pid);
                 if !windows.is_empty() {
                     if let Some(ver) = probe_verified_cdp_version(port, existing_proc.pid, Duration::from_millis(500)) {
                         if let Some(ws) = ver.web_socket_debugger_url {
+                            self.ensure_brave_alive(&target, &uuid)?;
                             let foreground = activate_window(windows[0]);
                             self.db.touch_last_opened(&uuid)?;
                             self.save_verified_session(
@@ -3364,14 +3386,9 @@ impl CoreManager {
                                 existing_proc,
                                 port,
                                 ProfileStatus::Running,
+                                &actual_gen,
                             )?;
-                            let gen_id = self.db.get_session(&uuid)?.map(|s| s.generation_id);
-                            if let Some(ref g) = gen_id {
-                                let _ = self.leases.bind_generation(&self.db, &uuid, g);
-                            }
-                            if let Ok(mut lp) = self.last_cdp_port.lock() {
-                                *lp = Some(port);
-                            }
+                            lease_guard.bind_generation(&uuid, &actual_gen)?;
                             return Ok(OpenResult {
                                 ok: true,
                                 id: uuid,
@@ -3384,7 +3401,7 @@ impl CoreManager {
                                 cdp_port: port,
                                 cdp_url: build_cdp_url(port),
                                 ws_endpoint: ws,
-                                generation_id: gen_id,
+                                generation_id: Some(actual_gen),
                             });
                         }
                     }
@@ -3398,6 +3415,7 @@ impl CoreManager {
                 }
                 thread::sleep(Duration::from_millis(250));
             }
+            })().map_err(|error| Self::closed_source_error(error, closed_source));
         }
 
         if snap.status == ProfileStatus::Unknown {
@@ -3408,22 +3426,30 @@ impl CoreManager {
             .with_id(&uuid));
         }
 
-        // 4. 冷启动：优先避开上一个刚关闭环境使用的 CDP 端口（Bug 03），防止旧 AI 自动重连到新账号
-        let avoid_port = self.last_cdp_port.lock().ok().and_then(|g| *g);
-        let active_cdp_port =
-            find_available_cdp_port_avoiding(configured_cdp_port, 20, avoid_port).ok_or_else(
-                || {
-                    CoreError::new(
-                        ErrorCode::CdpPortInUse,
-                        format!(
-                            "本地受控 CDP 端口 127.0.0.1:{configured_cdp_port} 及相邻 20 个端口均被占用，请在设置中更换端口。"
-                        ),
-                    )
-                    .with_id(&uuid)
-                },
-            )?;
+        let (in_use, _) = self.has_any_process_using_profile(&all_brave, &user_data_dir);
+        if in_use {
+            return Err(CoreError::new(ErrorCode::StateUnknown, "环境仍有 Brave 子进程，请等待其退出后再打开。")
+                .with_id(&uuid));
+        }
+        let gen_id = Uuid::new_v4().hyphenated().to_string();
+        lease_guard.verify_generation(&uuid, lease_id, Some(&gen_id))?;
+        let configured_port = self.db.get_cdp_port()?;
+        let occupied: Vec<u16> = all_brave.iter().filter_map(|proc| proc.cdp_port).collect();
+        let mut reservation = self
+            .cdp_ports
+            .reserve(configured_port, &occupied, is_local_port_in_use)
+            .ok_or_else(|| {
+                let end = configured_port.saturating_add(CDP_PORT_OFFSETS);
+                CoreError::new(
+                    ErrorCode::CdpPortInUse,
+                    format!("CDP 端口 {configured_port}–{end} 暂无可用端口。请等待端口释放或在设置中调整起始端口。"),
+                )
+                .with_id(&uuid)
+            })?;
 
         let brave_exe = self.require_brave_exe()?;
+        lease_guard.ensure_valid(&uuid, lease_id)?;
+        lease_guard.verify_generation(&uuid, lease_id, Some(&gen_id))?;
         // Active profiles must never silently become a fresh empty browser.
         fs::create_dir_all(to_extended_path(&downloads_dir))?;
         // 冷启动前同步下载路径以及运行期间曾修改的显示名/主题色到 Preferences（Bug 08 & 12）
@@ -3434,15 +3460,167 @@ impl CoreManager {
             row.theme_color.as_deref(),
         );
 
-        let gen_id = Uuid::new_v4().hyphenated().to_string();
+        let closed_source = self.close_switch_source(switch_source, &row.name, source)?;
+        self.launch_profile_and_wait(row, &user_data_dir, &brave_exe, &gen_id, &mut reservation, &mut lease_guard)
+            .map_err(|error| Self::closed_source_error(error, closed_source))
+    }
+
+    /// 受管进程的身份判定策略：官方 brave.exe 路径 + 当前 Windows 会话
+    fn process_identity(&self) -> ProcessIdentity {
+        let executable = self
+            .get_brave_installation()
+            .ok()
+            .and_then(|installation| installation.path)
+            .map(std::path::PathBuf::from);
+        ProcessIdentity::verified(executable).unwrap_or(ProcessIdentity::Unverified)
+    }
+
+    /// 在 op_lock 内关闭已核验的切号来源并记录活动日志；返回来源 ID 供后续失败归因。
+    fn close_switch_source(
+        &self,
+        candidate: Option<(ProfileRow, BraveProcessInfo)>,
+        target_name: &str,
+        source: &str,
+    ) -> CoreResult<Option<String>> {
+        let Some((source_row, proc)) = candidate else {
+            return Ok(None);
+        };
+        let result = self.graceful_close_unlocked(&source_row.id, &source_row.name, &proc);
+        let message = match &result {
+            Ok(()) => format!("切换到「{target_name}」时优雅关闭"),
+            Err(error) => error.message.clone(),
+        };
+        let _ = self.db.record_activity(
+            source,
+            "close",
+            Some(&source_row.id),
+            Some(&source_row.name),
+            result.is_ok(),
+            &message,
+        );
+        result?;
+        Ok(Some(source_row.id))
+    }
+
+    /// 来源已关闭后目标失败：调用方必须知道来源已不在运行，绝不能静默吞掉这一事实。
+    fn closed_source_error(mut error: CoreError, closed_source: Option<String>) -> CoreError {
+        if let Some(id) = closed_source {
+            error.message = format!("来源环境已关闭，目标环境操作失败。{}", error.message);
+            error.details = Some(json!({ "closed_source_id": id, "cause": error.details }));
+        }
+        error
+    }
+
+    /// 核验目标主进程在切号 / 复用期间仍然存活（句柄绑定 PID + 启动时间，不受 PID 复用影响）
+    fn ensure_brave_alive(&self, handle: &BraveExitHandle, uuid: &str) -> CoreResult<()> {
+        if handle.exited()? {
+            return Err(CoreError::new(ErrorCode::StateUnknown, "核验期间 Brave 主进程已退出，请重试。").with_id(uuid));
+        }
+        Ok(())
+    }
+
+    /// 重新探测已运行目标的本地 CDP 端点（关闭来源等耗时操作之后绝不复用旧地址）
+    fn probe_open_endpoint(&self, proc: &BraveProcessInfo, port: u16, uuid: &str) -> CoreResult<String> {
+        probe_verified_cdp_version(port, proc.pid, Duration::from_secs(2))
+            .and_then(|ver| ver.web_socket_debugger_url)
+            .ok_or_else(|| {
+                CoreError::new(
+                    ErrorCode::CdpNotReady,
+                    format!("无法连接到该环境的本地 CDP 端点 127.0.0.1:{port}，请关闭浏览器后重试。"),
+                )
+                .with_id(uuid)
+            })
+    }
+
+    fn collect_open_runtime(&self, row: &ProfileRow) -> CoreResult<(Vec<BraveProcessInfo>, LocalRuntimeCheck)> {
+        let deadline = Instant::now() + Duration::from_millis(800);
+        loop {
+            let processes = enumerate_current_session_brave_processes()?;
+            let check = self.inspect_profile_runtime(row, &processes);
+            // A short-lived sandbox process can be observed before its command line is readable.
+            if check.status != ProfileStatus::Unknown
+                || !has_unidentified_brave(&processes, &self.verified_mains(&processes))
+                || Instant::now() >= deadline
+            {
+                return Ok((processes, check));
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// 在操作锁内选择唯一切换来源并核验来源租约。
+    fn find_switch_source(
+        &self,
+        target_id: &str,
+        all_brave: &[BraveProcessInfo],
+        expected_id: Option<&str>,
+        expected_generation: Option<&str>,
+        lease_guard: &RuntimeLeaseGuard<'_>,
+    ) -> CoreResult<Option<(ProfileRow, BraveProcessInfo)>> {
+        let expected_id = expected_id.map(validate_uuid).transpose()?;
+        let identity = self.process_identity();
+        let mut candidates = Vec::new();
+        for profile in self.db.list_active_profiles()? {
+            if profile.id == target_id || expected_id.as_ref().is_some_and(|id| *id != profile.id) {
+                continue;
+            }
+            let data_dir = self.storage.profile_user_data_dir(&profile.id);
+            let mut occupants = all_brave.iter().filter(|proc| process_uses_profile_dir(proc, &data_dir)).peekable();
+            let may_be_running = occupants.peek().is_some();
+            if let Some(proc) = unique_profile_main(occupants, &data_dir, &identity) {
+                candidates.push((profile, proc.clone()));
+            } else if may_be_running {
+                // 该目录仍有占用者但无法核验唯一主进程：来源身份不明确。
+                return Err(CoreError::new(
+                    ErrorCode::AnotherProfileRunning,
+                    "切换来源的环境仍有无法核验身份的 Brave 进程，请先关闭该环境。",
+                )
+                .with_id(&profile.id)
+                .with_details(json!({"reason": "source_identity_unknown"})));
+            }
+        }
+        if candidates.len() > 1 {
+            let ids: Vec<_> = candidates.iter().map(|(row, _)| &row.id).take(100).collect();
+            return Err(CoreError::new(ErrorCode::AnotherProfileRunning, "存在多个运行环境，请使用 --from-id 指定切换来源。")
+                .with_id(target_id)
+                .with_details(json!({"candidate_ids": ids, "candidate_count": candidates.len()})));
+        }
+        let candidate = candidates.pop();
+        if let Some((ref profile, ref proc)) = candidate {
+            let generation = self.verified_running_generation(&profile.id, proc)?;
+            if expected_generation.is_some_and(|expected| generation != expected) {
+                return Err(CoreError::new(ErrorCode::AnotherProfileRunning, "切换来源的运行代次已改变，请重新确认。")
+                    .with_id(target_id)
+                    .with_details(json!({"stale_confirmation": true, "running_id": profile.id, "running_generation_id": generation})));
+            }
+            lease_guard.authorize(&profile.id, None)?;
+        } else if expected_id.is_some() || expected_generation.is_some() {
+            return Err(CoreError::new(ErrorCode::AnotherProfileRunning, "指定的切换来源已停止或不存在。")
+                .with_id(target_id)
+                .with_details(json!({"stale_confirmation": true})));
+        }
+        Ok(candidate)
+    }
+
+    fn launch_profile_and_wait(
+        &self,
+        row: ProfileRow,
+        user_data_dir: &Path,
+        brave_exe: &str,
+        gen_id: &str,
+        reservation: &mut CdpPortReservation<'_>,
+        lease_guard: &mut RuntimeLeaseGuard<'_>,
+    ) -> CoreResult<OpenResult> {
+        let uuid = row.id.clone();
+        let active_cdp_port = reservation.port();
         let now = chrono::Utc::now().to_rfc3339();
-        let win_sid = current_windows_session_id().ok();
+        let win_sid = Some(current_windows_session_id()?);
         self.db.upsert_session(&SessionRow {
             profile_id: uuid.clone(),
-            generation_id: gen_id.clone(),
+            generation_id: gen_id.to_string(),
             pid: None,
             process_created_at: None,
-            executable_path: Some(brave_exe.clone()),
+            executable_path: Some(brave_exe.to_string()),
             windows_session_id: win_sid,
             cdp_port: Some(active_cdp_port),
             last_known_state: ProfileStatus::Starting,
@@ -3451,8 +3629,8 @@ impl CoreManager {
 
         let ud_arg = format!("--user-data-dir={}", user_data_dir.to_string_lossy());
         // 以 bInheritHandles=FALSE + DETACHED_PROCESS 启动，彻底杜绝管道句柄继承与输出污染
-        if let Err(e) = spawn_detached_no_inherit(
-            Path::new(&brave_exe),
+        let launched_pid = match spawn_detached_no_inherit(
+            Path::new(brave_exe),
             &[
                 ud_arg,
                 format!("--remote-debugging-address={CDP_LOOPBACK_HOST}"),
@@ -3460,10 +3638,12 @@ impl CoreManager {
                 "--new-window".to_string(),
             ],
         ) {
-            // Bug 06：启动失败清理残留的 starting 会话记录，回置为 stopped
+            Ok(pid) => pid,
+            Err(e) => {
+                // Bug 06：启动失败清理残留的 starting 会话记录，回置为 stopped
             let _ = self.db.upsert_session(&SessionRow {
                 profile_id: uuid.clone(),
-                generation_id: gen_id,
+                generation_id: gen_id.to_string(),
                 pid: None,
                 process_created_at: None,
                 executable_path: None,
@@ -3472,15 +3652,17 @@ impl CoreManager {
                 last_known_state: ProfileStatus::Stopped,
                 updated_at: chrono::Utc::now().to_rfc3339(),
             });
-            return Err(e.with_id(&uuid));
-        }
+                return Err(e.with_id(&uuid));
+            }
+        };
+
+        reservation.mark_launched();
 
         // 5. 有界等待（20 秒）：同时核验主进程、顶层可见窗口与本地 CDP /json/version 就绪
         let deadline = Instant::now() + LAUNCH_WAIT_TIMEOUT;
         let mut last_seen_proc: Option<BraveProcessInfo> = None;
         let mut last_seen_window = false;
         let mut last_mismatched_proc: Option<BraveProcessInfo> = None;
-        let expected_brave_exe = Path::new(&brave_exe);
 
         let reset_starting_session = |gen: &str| {
             let _ = self.db.upsert_session(&SessionRow {
@@ -3500,18 +3682,22 @@ impl CoreManager {
             let cur_brave = match enumerate_current_session_brave_processes() {
                 Ok(v) => v,
                 Err(e) => {
-                    reset_starting_session(&gen_id);
+                    reset_starting_session(gen_id);
                     return Err(e);
                 }
             };
-            let (matched, _) = find_main_processes_for_profile(&cur_brave, &user_data_dir);
+            let (matched, _) = find_main_processes_for_profile(&cur_brave, user_data_dir);
             if matched.len() > 1 {
-                reset_starting_session(&gen_id);
+                reset_starting_session(gen_id);
                 return Err(CoreError::new(ErrorCode::StateUnknown, "多个 Brave 主进程匹配同一环境，拒绝返回 CDP。").with_id(&uuid));
             }
             if let Some(candidate) = matched.into_iter().next() {
-                if is_launched_brave_process_match(&candidate, active_cdp_port, expected_brave_exe) {
+                if candidate.pid == launched_pid
+                    && candidate.cdp_port == Some(active_cdp_port)
+                    && is_verified_brave_main(&candidate, &self.process_identity())
+                {
                     let proc = candidate;
+                    let handle = BraveExitHandle::open(&proc).map_err(|e| e.with_id(&uuid))?;
                     let windows = find_visible_top_level_windows(proc.pid);
                     last_seen_window = !windows.is_empty();
                     last_seen_proc = Some(proc.clone());
@@ -3521,6 +3707,9 @@ impl CoreManager {
                             probe_verified_cdp_version(active_cdp_port, proc.pid, Duration::from_millis(500))
                         {
                             if let Some(ws) = ver.web_socket_debugger_url {
+                                if handle.exited()? {
+                                    continue;
+                                }
                                 let foreground = activate_window(windows[0]);
                                 self.db.touch_last_opened(&uuid)?;
                                 self.save_verified_session(
@@ -3528,14 +3717,9 @@ impl CoreManager {
                                     &proc,
                                     active_cdp_port,
                                     ProfileStatus::Running,
+                                    gen_id,
                                 )?;
-                                let bound_gen = self.db.get_session(&uuid)?.map(|s| s.generation_id);
-                                if let Some(ref g) = bound_gen {
-                                    let _ = self.leases.bind_generation(&self.db, &uuid, g);
-                                }
-                                if let Ok(mut lp) = self.last_cdp_port.lock() {
-                                    *lp = Some(active_cdp_port);
-                                }
+                                lease_guard.bind_generation(&uuid, gen_id)?;
                                 return Ok(OpenResult {
                                     ok: true,
                                     id: uuid,
@@ -3548,7 +3732,7 @@ impl CoreManager {
                                     cdp_port: active_cdp_port,
                                     cdp_url: build_cdp_url(active_cdp_port),
                                     ws_endpoint: ws,
-                                    generation_id: bound_gen,
+                                    generation_id: Some(gen_id.to_string()),
                                 });
                             }
                         }
@@ -3559,16 +3743,16 @@ impl CoreManager {
             }
 
             if Instant::now() >= deadline {
-                if let Some(proc) = last_seen_proc {
-                    if let Ok(mut lp) = self.last_cdp_port.lock() {
-                        *lp = Some(active_cdp_port);
-                    }
+                if let Some(proc) = last_seen_proc.filter(|proc| {
+                    BraveExitHandle::open(proc).is_ok_and(|handle| handle.exited().ok() == Some(false))
+                }) {
                     if !last_seen_window {
                         let _ = self.save_verified_session(
                             &uuid,
                             &proc,
                             active_cdp_port,
                             ProfileStatus::Background,
+                            gen_id,
                         );
                         return Err(CoreError::new(
                             ErrorCode::WindowNotReady,
@@ -3581,6 +3765,7 @@ impl CoreManager {
                             &proc,
                             active_cdp_port,
                             ProfileStatus::Running,
+                            gen_id,
                         );
                         return Err(CoreError::new(
                             ErrorCode::CdpNotReady,
@@ -3592,15 +3777,13 @@ impl CoreManager {
                     }
                 }
                 // 未检测到主进程超时退出前，将残留的 starting 会话记录清理回置为 stopped
-                reset_starting_session(&gen_id);
+                reset_starting_session(gen_id);
                 if let Some(mismatched) = last_mismatched_proc {
                     tracing::warn!(
                         profile_id = %uuid,
                         pid = mismatched.pid,
                         actual_port = ?mismatched.cdp_port,
                         expected_port = active_cdp_port,
-                        actual_exe = ?mismatched.exe_path,
-                        expected_exe = %brave_exe,
                         "检测到归属该环境的 Brave 主进程，但可执行文件路径或 CDP 端口与本次启动请求不匹配"
                     );
                     return Err(CoreError::new(
@@ -3622,7 +3805,7 @@ impl CoreManager {
         }
     }
 
-    /// 向已核验的受管环境发送优雅关闭（`WM_CLOSE`），等待进程退出（不强杀）
+    /// 请求已核验的 Brave 环境正常退出并等待进程结束。
     pub fn close_profile(&self, raw_uuid: &str) -> CoreResult<CloseResult> {
         self.close_profile_with_source(raw_uuid, "gui")
     }
@@ -3659,15 +3842,11 @@ impl CoreManager {
         let row = self.db.get_profile(&uuid)?.ok_or_else(|| {
             CoreError::new(ErrorCode::ProfileNotFound, "指定环境不存在。").with_id(&uuid)
         })?;
-        self.leases
-            .ensure_single_slot_access(&self.db, &uuid, lease_id)?;
+        let lease_guard = self.leases.guard_runtime(&self.db)?;
+        lease_guard.authorize(&uuid, lease_id)?;
 
         let all_brave = enumerate_current_session_brave_processes()?;
         let snap = self.inspect_profile_runtime(&row, &all_brave);
-        let cur_gen = self.verified_running_generation(&uuid, snap.main_proc.as_ref())?;
-        self.leases
-            .verify_generation_if_bound(&uuid, lease_id, cur_gen.as_deref())?;
-
         if snap.status == ProfileStatus::Stopped {
             return Ok(CloseResult {
                 ok: true,
@@ -3690,12 +3869,11 @@ impl CoreManager {
                 .with_id(&uuid)
         })?;
 
-        if let Some(old_port) = proc.cdp_port {
-            if let Ok(mut lp) = self.last_cdp_port.lock() {
-                *lp = Some(old_port);
-            }
-        }
-        let res = self.graceful_close_unlocked(&uuid, &row.name, proc.pid, proc.cdp_port);
+        // A bound lease must match the live session generation before the browser is touched.
+        lease_guard.ensure_valid(&uuid, lease_id)?;
+        let generation = self.verified_running_generation(&uuid, &proc)?;
+        lease_guard.verify_generation(&uuid, lease_id, Some(&generation))?;
+        let res = self.graceful_close_unlocked(&uuid, &row.name, &proc);
         match res {
             Ok(()) => {
                 let _ = self.db.record_activity(
@@ -3704,7 +3882,7 @@ impl CoreManager {
                     Some(&uuid),
                     Some(&row.name),
                     true,
-                    "已发送 WM_CLOSE 并确认进程完全退出",
+                    "已确认 Brave 进程完全退出",
                 );
                 Ok(CloseResult {
                     ok: true,
@@ -3762,6 +3940,17 @@ impl CoreManager {
         lease_id: Option<&str>,
         source: &str,
     ) -> CoreResult<CloseResult> {
+        self.close_current_running_profile_pinned(lease_id, source, |_| Ok(()))
+    }
+
+    /// 同 [`Self::close_current_running_profile_guarded`]，但在 `op_lock` 内解析出唯一目标后立即调用 `on_target`，
+    /// 供 IPC 层把目标固定到请求日志——重放同一 `request_id` 时绝不重新选择（可能已变化的）目标。
+    fn close_current_running_profile_pinned(
+        &self,
+        lease_id: Option<&str>,
+        source: &str,
+        on_target: impl FnOnce(&str) -> CoreResult<()>,
+    ) -> CoreResult<CloseResult> {
         let _tr = self.runtime_monitor.enter_transition();
         let res = (|| -> CoreResult<CloseResult> {
             let _guard = self.op_lock.lock().map_err(|_| {
@@ -3780,9 +3969,14 @@ impl CoreManager {
                 }
             }
             if running.len() > 1 {
-                return Err(CoreError::new(ErrorCode::StateUnknown, "发现多个运行环境，请明确指定 UUID。"));
+                running.sort_unstable();
+                let count = running.len();
+                running.truncate(100);
+                return Err(CoreError::new(ErrorCode::AnotherProfileRunning, "发现多个运行环境，请使用 close --id 指定环境。")
+                    .with_details(json!({"candidate_ids": running, "candidate_count": count})));
             }
             if let Some(id) = running.pop() {
+                on_target(&id)?;
                 self.close_profile_unlocked(&id, lease_id, source)
             } else {
                 Ok(CloseResult {
@@ -3841,94 +4035,110 @@ impl CoreManager {
         })
     }
 
-    /// 查询单开模式下当前正在运行（或后台/启动中）的唯一受管环境：
-    /// 直接从 `RuntimeMonitor` 索引 O(1) 读取，不扫描全部环境列表；
-    /// 枚举失败、存在不可读权限进程、未知冲突或多开异常时一律优先报 `StateUnknown`，绝不短路绕过！
+    /// 保持旧命令的单结果结构。多候选时提示调用者选择目标。
     pub fn get_active_profile(&self) -> CoreResult<Value> {
-        let rt_table = self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE);
-        if let Some(ref err_msg) = rt_table.enumeration_failed {
+        let snapshot = self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE);
+        let (mut items, total) = self.active_profile_page(&snapshot, 1, 1)?;
+        if total > 1 {
+            return Err(CoreError::new(
+                ErrorCode::AnotherProfileRunning,
+                "存在多个活动环境，请使用 active --all 或 status --id 查询。",
+            ).with_details(json!({"active_count": total})));
+        }
+        Ok(json!({"ok": true, "active": items.pop()}))
+    }
+
+    pub fn get_active_profiles(&self, page: Option<usize>, limit: Option<usize>) -> CoreResult<Value> {
+        let page = page.unwrap_or(1);
+        let limit = limit.unwrap_or(50).min(500);
+        if page == 0 || limit == 0 {
+            return Err(CoreError::new(ErrorCode::InvalidArgument, "页码和每页数量必须大于 0。"));
+        }
+        let snapshot = self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE);
+        let (items, total) = self.active_profile_page(&snapshot, page, limit)?;
+        let result = json!({
+            "ok": true,
+            "items": items,
+            "total": total,
+            "page": page,
+            "limit": limit,
+            "has_more": page.saturating_mul(limit) < total,
+        });
+        check_json_byte_limit(&result, MAX_FRAME_SIZE - 32 * 1024)?;
+        Ok(result)
+    }
+
+    fn active_profile_page(
+        &self,
+        snapshot: &RuntimeSnapshotTable,
+        page: usize,
+        limit: usize,
+    ) -> CoreResult<(Vec<CliProfileSummary>, usize)> {
+        if let Some(ref err_msg) = snapshot.enumeration_failed {
             return Err(CoreError::new(ErrorCode::StateUnknown, err_msg.clone()));
         }
-        if rt_table.any_access_denied || !rt_table.unknown_profile_ids.is_empty() {
-            return Err(CoreError::new(
-                ErrorCode::StateUnknown,
-                "存在无法核验归属的未知权限或多进程冲突 Brave 进程，无法确认当前是否存在唯一活动受管环境。",
-            ));
+        if snapshot.any_access_denied || !snapshot.unknown_profile_ids.is_empty() {
+            return Err(CoreError::new(ErrorCode::StateUnknown, "存在无法核验归属或进程冲突的 Brave 环境。"));
         }
-
-        // 将 Running / Background / Starting 全部纳入单开冲突校验
-        if rt_table.active_profile_ids.len() > 1 {
-            return Err(CoreError::new(
-                ErrorCode::StateUnknown,
-                format!(
-                    "检测到 {} 个受管 Brave 环境同时运行或正在启动，违背单开模式约束，请手动检查并关闭多余窗口。",
-                    rt_table.active_profile_ids.len()
-                ),
-            ));
-        }
-
-        if let Some(active_id) = rt_table.active_profile_ids.first() {
-            let snap = rt_table.by_profile.get(active_id).cloned().ok_or_else(|| {
+        let mut result = self.db.query_profiles_page(&ProfilePageQuery {
+            page: Some(page),
+            limit: Some(limit),
+            cursor: None,
+            search: None,
+            lifecycle: Some(ProfileLifecycle::Active),
+            pinned: None,
+            locked: None,
+            ids_filter: Some(snapshot.active_profile_ids.clone()),
+            sort: ProfileSortOrder::UuidAsc,
+            include_total: true,
+        })?;
+        let mut items = Vec::with_capacity(result.items.len());
+        for row in result.items {
+            let snap = snapshot.by_profile.get(&row.id).ok_or_else(|| {
                 CoreError::new(ErrorCode::StateUnknown, "活动环境运行态快照缺失。")
             })?;
-            let row = self.db.get_profile(active_id)?.ok_or_else(|| {
-                CoreError::new(ErrorCode::ProfileNotFound, "活动环境数据库记录不存在。")
-            })?;
-            if row.lifecycle != ProfileLifecycle::Active {
-                return Err(CoreError::new(
-                    ErrorCode::StateUnknown,
-                    format!(
-                        "检测到非活动生命周期（{}）的环境「{}」仍有关联运行态，请人工检查后重试。",
-                        row.lifecycle.as_str(),
-                        row.name
-                    ),
-                )
-                .with_id(&row.id));
-            }
-            let accounts = self.db.list_accounts_for_profile(&row.id)?;
-            let summary = CliProfileSummary {
+            let accounts = result.accounts_by_profile.remove(&row.id).unwrap_or_default();
+            items.push(CliProfileSummary {
                 id: row.id,
                 name: row.name,
                 status: snap.status,
                 accounts,
                 matched_by: None,
                 notes: row.notes,
-                cdp_url: snap.cdp_url,
-                ws_endpoint: snap.ws_endpoint,
-                generation_id: snap.generation_id,
-            };
-            return Ok(json!({
-                "ok": true,
-                "active": summary,
-            }));
+                cdp_url: snap.cdp_url.clone(),
+                ws_endpoint: snap.ws_endpoint.clone(),
+                generation_id: snap.generation_id.clone(),
+            });
         }
-
-        Ok(json!({
-            "ok": true,
-            "active": Value::Null,
-        }))
+        Ok((items, result.total.unwrap_or(0)))
     }
 
-    /// 系统健康诊断（直接复用 `RuntimeMonitor` 索引，不受环境总数或分页限制影响）
+    /// 系统健康诊断。多环境同时运行属于正常状态。
     pub fn run_doctor(&self) -> CoreResult<Value> {
         let storage = self.get_storage_info()?;
         let brave = self.get_brave_installation()?;
-        let lease = self.get_lease_status()?;
-        let (active_profile, active_error) = match self.get_active_profile() {
-            Ok(val) => (val["active"].clone(), None),
-            Err(e) => (Value::Null, Some(e.message)),
+        let mut leases = self.leases.public_statuses(&self.db)?;
+        let active_lease_count = leases.len();
+        let lease = if active_lease_count == 1 { leases.pop() } else { None };
+        let snapshot = self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE);
+        let (active_profile, active_count, active_error) = match self.active_profile_page(&snapshot, 1, 1) {
+            Ok((mut items, total)) => (if total == 1 { items.pop() } else { None }, total, None),
+            Err(e) => (None, 0, Some(e.message)),
         };
-        let next_free_cdp_port = find_available_cdp_port(storage.cdp_port, 20);
-        let healthy =
-            storage.configured && storage.storage_online && brave.found && active_error.is_none();
+        let occupied: Vec<_> = snapshot.by_profile.values().filter_map(|snap| snap.cdp_port).collect();
+        let next_free_cdp_port = self.cdp_ports.find(storage.cdp_port, &occupied, is_local_port_in_use);
+        let healthy = storage.configured && storage.storage_online && brave.found && active_error.is_none();
         Ok(json!({
             "ok": true,
             "healthy": healthy,
             "storage": storage,
             "brave": brave,
             "active_profile": active_profile,
+            "active_count": active_count,
+            "active_query": "active --all",
             "active_error": active_error,
             "active_lease": lease,
+            "active_lease_count": active_lease_count,
             "next_free_cdp_port": next_free_cdp_port,
         }))
     }

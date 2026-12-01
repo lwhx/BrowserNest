@@ -148,7 +148,7 @@ pub fn instance_path_fingerprint(path: &Path) -> String {
 }
 
 /// 解析并初始化本体程序所在目录下的 `data` 目录（`<exe目录>\data`），同时验证可写性
-pub fn resolve_and_prepare_app_data_dir() -> CoreResult<PathBuf> {
+pub fn app_data_dir_path() -> CoreResult<PathBuf> {
     let exe = std::env::current_exe().map_err(|e| {
         CoreError::new(ErrorCode::InternalError, format!("无法获取当前程序路径：{e}"))
     })?;
@@ -156,7 +156,11 @@ pub fn resolve_and_prepare_app_data_dir() -> CoreResult<PathBuf> {
         CoreError::new(ErrorCode::InternalError, "无法解析程序所在目录。")
     })?;
 
-    let app_data_dir = exe_dir.join("data");
+    Ok(exe_dir.join("data"))
+}
+
+pub fn resolve_and_prepare_app_data_dir() -> CoreResult<PathBuf> {
+    let app_data_dir = app_data_dir_path()?;
     fs::create_dir_all(&app_data_dir).map_err(|e| {
         CoreError::new(
             ErrorCode::StorageUnavailable,
@@ -537,31 +541,7 @@ pub fn validate_candidate_data_root(
         ));
     }
 
-    if path.exists() {
-        if !path.is_dir() {
-            return Err(CoreError::new(
-                ErrorCode::UnsafePath,
-                "目标路径是一个文件而非目录。",
-            ));
-        }
-        let marker_path = path.join(ROOT_MARKER_FILE);
-        if marker_path.exists() {
-            if !allow_existing_marker {
-                return Err(CoreError::new(
-                    ErrorCode::UnsafePath,
-                    "目标目录已存在 BrowserNest 数据标识，请使用“关联已有目录”。",
-                ));
-            }
-        } else {
-            let mut entries = fs::read_dir(&path)?;
-            if entries.next().is_some() {
-                return Err(CoreError::new(
-                    ErrorCode::UnsafePath,
-                    "目标目录非空且不含 BrowserNest 标识文件，请选择空白目录或新建专用子目录。",
-                ));
-            }
-        }
-    }
+    ensure_candidate_marker_policy(&path, allow_existing_marker)?;
 
     Ok((path, vol))
 }
@@ -598,107 +578,328 @@ pub fn check_no_reparse_points_in_ancestors(path: &Path) -> CoreResult<()> {
     Ok(())
 }
 
-/// 两阶段配置阶段 1：校验并准备 Brave 用户数据根目录，但不立即覆盖 `storage-config.json`
-pub fn prepare_data_root_without_saving(
-    raw_input: &str,
-    allow_existing_marker: bool,
-) -> CoreResult<VerifiedStorage> {
-    let app_data_dir = resolve_and_prepare_app_data_dir()?;
-    let (root_path, vol) = validate_candidate_data_root(raw_input, allow_existing_marker)?;
+struct RebindPreflight {
+    marker: Option<RootMarker>,
+    source: Option<PathBuf>,
+    relative_targets: Vec<(String, String)>,
+}
 
-    // 防止已有环境被误绑定到无关目录；若 storage-config.json 内容损坏，允许回退依靠数据库中的
-    // storage_installation_id 与目标目录 .browsernest-root.json 合法重建配置，打破无法修复死循环（Bug 11）。
-    let existing = match read_storage_locator_from_file(&app_data_dir) {
-        Ok(loc) => loc,
-        Err(e) => {
-            tracing::warn!(
-                "检测到 storage-config.json 损坏（{}），将依据数据库与目标根标识重新校验并重建配置。",
-                e.message
-            );
-            None
-        }
-    };
+fn preflight_rebind_validated_candidate(
+    root: &Path,
+    allow_existing_marker: bool,
+    app_data_dir: &Path,
+) -> CoreResult<RebindPreflight> {
+    ensure_candidate_marker_policy(root, allow_existing_marker)?;
+    let existing = existing_locator_for_rebind(app_data_dir)?;
     let db_path = app_data_dir.join("browsernest.sqlite3");
-    let marker_path = root_path.join(ROOT_MARKER_FILE);
-    if let Some(ref old) = existing {
-        let marker: RootMarker = serde_json::from_str(&fs::read_to_string(&marker_path).map_err(|_| {
-            CoreError::new(ErrorCode::StorageIdMismatch, "已有环境只能重新定位到保留原身份标识的完整数据目录。")
-        })?)?;
-        if marker.installation_id != old.installation_id {
-            return Err(CoreError::new(ErrorCode::StorageIdMismatch, "目标数据根身份与原目录不同，已拒绝重新绑定。"));
-        }
-    }
-    if db_path.is_file() {
-        let db = crate::db::Database::open(&db_path)?;
-        let rows = db.list_live_profiles()?;
-        if !rows.is_empty() && !marker_path.is_file() {
-            return Err(CoreError::new(ErrorCode::StorageIdMismatch, "已有数据库不能绑定空白数据目录。"));
-        }
-        if let Some(bound) = db.get_setting("storage_installation_id")? {
-            let marker_raw = fs::read_to_string(&marker_path).map_err(|_| {
-                CoreError::new(
-                    ErrorCode::StorageIdMismatch,
-                    "目标目录缺少 .browsernest-root.json 标识，已有数据库不能绑定不匹配的空白目录。",
-                )
-            })?;
-            let marker: RootMarker = serde_json::from_str(&marker_raw).map_err(|_| {
-                CoreError::new(
-                    ErrorCode::StorageIdMismatch,
-                    "目标目录中的 .browsernest-root.json 标识文件损坏。",
-                )
-            })?;
-            if bound != marker.installation_id {
+    let marker = read_root_marker(&root.join(ROOT_MARKER_FILE))?;
+    let legacy_db = root.join("browsernest.sqlite3");
+    let source = if regular_file_exists(&db_path)? {
+        Some(db_path.clone())
+    } else if existing.is_none() && marker.as_ref().is_some_and(|m| m.schema_version < LOCATOR_SCHEMA_VERSION)
+        && regular_file_exists(&legacy_db)?
+    {
+        Some(legacy_db)
+    } else if existing.is_some() || marker.is_some() {
+        return Err(missing_metadata_db(&db_path));
+    } else {
+        ensure_missing_db_slot(&db_path)?;
+        None
+    };
+    let mut relative_targets = Vec::new();
+    if let Some(source) = &source {
+        let conn = crate::db::Database::open_read_only(source)?;
+        crate::db::Database::validate_metadata_schema(&conn)?;
+        crate::manager::CoreManager::preflight_storage_rebind(&conn, root, existing.as_ref())?;
+        let bound = crate::db::Database::read_setting(&conn, "storage_installation_id")?;
+        let expected = existing.as_ref().map(|old| old.installation_id.as_str()).or(bound.as_deref());
+        if let Some(expected) = expected {
+            if !marker.as_ref().is_some_and(|m| m.installation_id == expected)
+                || bound.as_deref().is_some_and(|id| id != expected)
+            {
                 return Err(CoreError::new(ErrorCode::StorageIdMismatch, "数据库与目标数据根身份不一致。"));
             }
         }
-        for row in rows {
-            if row.lifecycle == browsernest_protocol::ProfileLifecycle::Active {
-                let prefs = root_path.join("profiles").join(&row.id).join("user-data").join("Default").join("Preferences");
-                check_no_reparse_points_in_ancestors(&prefs)?;
-                if !prefs.is_file() {
-                    return Err(CoreError::new(ErrorCode::StorageIdMismatch, format!("目标数据目录缺少环境 {}，拒绝重新定位。", row.name)));
+        relative_targets = validate_rebind_layout(&conn, root, existing.as_ref(), marker.as_ref())?;
+    }
+    Ok(RebindPreflight { marker, source, relative_targets })
+}
+
+fn ensure_candidate_marker_policy(root_path: &Path, allow_existing_marker: bool) -> CoreResult<()> {
+    if !root_path.exists() {
+        return Ok(());
+    }
+    if !root_path.is_dir() {
+        return Err(CoreError::new(ErrorCode::UnsafePath, "目标路径是一个文件而非目录。"));
+    }
+    let marked = regular_file_exists(&root_path.join(ROOT_MARKER_FILE))?;
+    if marked && !allow_existing_marker {
+        return Err(CoreError::new(ErrorCode::UnsafePath, "目标目录已存在 BrowserNest 数据标识，请使用“关联已有目录”。"));
+    }
+    if !marked {
+        let mut entries = fs::read_dir(root_path)?;
+        if entries.next().is_some() {
+            return Err(CoreError::new(ErrorCode::UnsafePath, "目标目录非空且不含 BrowserNest 标识文件，请选择空白目录或新建专用子目录。"));
+        }
+    }
+    Ok(())
+}
+
+fn existing_locator_for_rebind(app_data_dir: &Path) -> CoreResult<Option<StorageLocator>> {
+    match read_storage_locator_from_file(app_data_dir) {
+        Ok(locator) => Ok(locator),
+        Err(err) => {
+            require_metadata_db(&app_data_dir.join("browsernest.sqlite3"))?;
+            tracing::warn!("将依据数据库与目标根标识重新核验定位配置：{}", err.message);
+            Ok(None)
+        }
+    }
+}
+
+fn read_root_marker(marker_path: &Path) -> CoreResult<Option<RootMarker>> {
+    if !regular_file_exists(marker_path)? {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(marker_path)?;
+    let marker: RootMarker = serde_json::from_str(&raw)
+        .map_err(|_| CoreError::new(ErrorCode::StorageIdMismatch, format!("{} 标识文件损坏。", marker_path.display())))?;
+    if marker.installation_id.trim().is_empty() {
+        return Err(CoreError::new(ErrorCode::StorageIdMismatch, format!("{} 缺少 installation_id。", marker_path.display())));
+    }
+    Ok(Some(marker))
+}
+
+/// 回收站条目名只能是一个目录名，且必须归属指定环境（`<uuid>` 或 `<uuid>-<时间>-<随机>`）
+pub(crate) fn validate_trash_entry_name(name: &str, profile_id: &str) -> CoreResult<String> {
+    crate::validation::validate_uuid(profile_id)?;
+    let clean = name;
+    let owned = clean == profile_id || clean.strip_prefix(profile_id).is_some_and(|rest| rest.starts_with('-'));
+    if clean.ends_with([' ', '.']) || !owned || clean.contains(['\\', '/', ':']) || clean == "." || clean == ".." {
+        return Err(CoreError::new(ErrorCode::UnsafePath, "回收站目录名格式非法或不属于该环境。").with_id(profile_id));
+    }
+    Ok(clean.to_string())
+}
+
+pub(crate) fn relative_trash_target(target: Option<&str>, profile_id: &str, trash_roots: &[&Path]) -> CoreResult<String> {
+    let raw = target.unwrap_or(profile_id);
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        let parent = path.parent().map(normalize_path_for_compare);
+        if !trash_roots.iter().any(|root| parent.as_deref() == Some(&normalize_path_for_compare(root))) {
+            return Err(CoreError::new(ErrorCode::UnsafePath, "旧版回收目标不属于已核验的回收站。").with_id(profile_id));
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        return validate_trash_entry_name(name, profile_id);
+    }
+    validate_trash_entry_name(raw, profile_id)
+}
+
+pub(crate) fn directory_exists(path: &Path) -> CoreResult<bool> {
+    check_no_reparse_points_in_ancestors(path)?;
+    match fs::symlink_metadata(to_extended_path(path)) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(CoreError::new(ErrorCode::UnsafePath, format!("路径不是目录：{}", path.display()))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn missing_rebind_path(path: &Path) -> CoreError {
+    CoreError::new(ErrorCode::StorageIdMismatch, format!("目标缺少完整数据：{}。请移动整个 Brave 数据根目录。", path.display()))
+}
+
+fn compare_relocated_tree(old: &Path, candidate: &Path) -> CoreResult<()> {
+    let mut pending = vec![(old.to_path_buf(), candidate.to_path_buf())];
+    while let Some((src, dst)) = pending.pop() {
+        if !directory_exists(&dst)? {
+            return Err(missing_rebind_path(&dst));
+        }
+        for entry in fs::read_dir(to_extended_path(&src))? {
+            let entry = entry?;
+            let old_path = src.join(entry.file_name());
+            let new_path = dst.join(entry.file_name());
+            check_no_reparse_points_in_ancestors(&old_path)?;
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                pending.push((old_path, new_path));
+            } else if !regular_file_exists(&new_path)? || fs::metadata(to_extended_path(&new_path))?.len() != metadata.len() {
+                return Err(missing_rebind_path(&new_path));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_rebind_layout(
+    conn: &rusqlite::Connection,
+    root: &Path,
+    old_locator: Option<&StorageLocator>,
+    marker: Option<&RootMarker>,
+) -> CoreResult<Vec<(String, String)>> {
+    let trash = root.join("trash");
+    let old_root = old_locator.map(|old| Path::new(&old.data_root));
+    let old_trash = old_root.map(|old| old.join("trash"));
+    let mut accepted_trash_roots = vec![trash.as_path()];
+    if let Some(old) = &old_trash { accepted_trash_roots.push(old); }
+    let relocated = old_root.is_none_or(|old| normalize_path_for_compare(old) != normalize_path_for_compare(root));
+    for name in ["profiles", "trash", "backups"] {
+        let target = root.join(name);
+        let present = directory_exists(&target)?;
+        if relocated && marker.is_some_and(|m| m.schema_version >= LOCATOR_SCHEMA_VERSION) && !present {
+            return Err(missing_rebind_path(&target));
+        }
+    }
+    if let Some(old) = old_locator.filter(|_| relocated) {
+        if let Ok(verified) = verify_locator(Path::new(""), old) {
+            for name in ["profiles", "trash", "backups"] {
+                let prior = verified.data_root.join(name);
+                if directory_exists(&prior)? {
+                    compare_relocated_tree(&prior, &root.join(name))?;
                 }
             }
         }
     }
-    fs::create_dir_all(&root_path)?;
+
+    let mut operations = std::collections::HashMap::<String, (String, Option<String>)>::new();
+    let mut relative_targets = Vec::new();
+    let mut stmt = conn.prepare("SELECT operation_id, profile_id, kind, target_path FROM pending_operations")?;
+    let ops = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)))?;
+    for op in ops {
+        let (operation_id, id, kind, target) = op?;
+        crate::validation::validate_uuid(&id)?;
+        if matches!(kind.as_str(), "delete" | "restore_trash") {
+            let name = relative_trash_target(target.as_deref(), &id, &accepted_trash_roots)?;
+            if target.as_deref() != Some(&name) {
+                relative_targets.push((operation_id, name.clone()));
+            }
+            operations.insert(id, (kind, Some(name)));
+        } else if matches!(kind.as_str(), "create" | "swap_snapshot" | "restore_backup" | "purge_trash" | "purge_snapshot") {
+            operations.insert(id, (kind, target));
+        } else {
+            return Err(CoreError::new(ErrorCode::StorageError, "无法识别数据库中的未完成操作。"));
+        }
+    }
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let trash_column = if version >= 5 { "trash_dir_name" } else { "NULL" };
+    let mut stmt = conn.prepare(&format!("SELECT id, lifecycle, {trash_column} FROM profiles WHERE lifecycle <> 'purged'"))?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))?;
+    for row in rows {
+        let (id, lifecycle, trash_name) = row?;
+        crate::validation::validate_uuid(&id)?;
+        let profile = root.join("profiles").join(&id);
+        let has_profile = directory_exists(&profile)?;
+        let pending = operations.get(&id);
+        let kind = pending.map(|(kind, _)| kind.as_str());
+        if matches!(kind, Some("delete" | "restore_trash")) || lifecycle == "deleted" {
+            if kind == Some("purge_trash") { continue; }
+            let name = pending.and_then(|(_, name)| name.as_deref()).or(trash_name.as_deref());
+            let has_trash = if let Some(name) = name {
+                let name = relative_trash_target(Some(name), &id, &accepted_trash_roots)?;
+                directory_exists(&trash.join(name))?
+            } else if directory_exists(&trash)? {
+                let mut found = false;
+                for entry in fs::read_dir(to_extended_path(&trash))? {
+                    let entry = entry?;
+                    if validate_trash_entry_name(&entry.file_name().to_string_lossy(), &id).is_ok() {
+                        found |= directory_exists(&entry.path())?;
+                    }
+                }
+                found
+            } else { false };
+            if !has_trash && !(kind.is_some() && has_profile) {
+                return Err(missing_rebind_path(&trash.join(&id)));
+            }
+        } else if lifecycle == "active" && !matches!(kind, Some("restore_backup" | "swap_snapshot")) {
+            let prefs = profile.join("user-data").join("Default").join("Preferences");
+            if !regular_file_exists(&prefs)? { return Err(missing_rebind_path(&prefs)); }
+        } else if !has_profile && kind != Some("create") {
+            return Err(missing_rebind_path(&profile));
+        }
+    }
+    Ok(relative_targets)
+}
+
+/// 两阶段配置阶段 1：先执行只读预检，通过后才准备目录、迁移旧库并写入根标识；不覆盖 `storage-config.json`
+pub fn prepare_data_root_without_saving(
+    raw_input: &str,
+    allow_existing_marker: bool,
+) -> CoreResult<VerifiedStorage> {
+    let (root_path, vol) = validate_candidate_data_root(raw_input, allow_existing_marker)?;
+    prepare_validated_data_root(&root_path, vol, &app_data_dir_path()?, allow_existing_marker)
+}
+
+/// 针对已校验候选根执行准备阶段：只读预检 → 创建目录/迁移旧库/换算回收目标 → 写入根标识（不覆盖定位记录）
+pub(crate) fn prepare_validated_data_root(
+    root_path: &Path,
+    vol: VolumeIdentity,
+    app_data_dir: &Path,
+    allow_existing_marker: bool,
+) -> CoreResult<VerifiedStorage> {
+    let RebindPreflight { marker, source, relative_targets } =
+        preflight_rebind_validated_candidate(root_path, allow_existing_marker, app_data_dir)?;
+    let db_path = app_data_dir.join("browsernest.sqlite3");
+    let marker_path = root_path.join(ROOT_MARKER_FILE);
+    let installation_id = marker.as_ref().map(|m| m.installation_id.clone())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    fs::create_dir_all(app_data_dir)?;
+    fs::create_dir_all(root_path)?;
+    let probe_file = root_path.join(format!(".write-probe-{}", Uuid::new_v4()));
+    fs::write(&probe_file, b"ok").map_err(|e| CoreError::new(ErrorCode::StorageUnavailable, format!("所选 Brave 用户数据目录不可写：{e}")))?;
+    let _ = fs::remove_file(&probe_file);
+
+    match source {
+        Some(path) if path != db_path => {
+            migrate_legacy_db_if_missing(app_data_dir, root_path)?;
+        }
+        Some(_) => {}
+        None => {
+            ensure_missing_db_slot(&db_path)?;
+            let staged = app_data_dir.join(format!(".db-setup-{}.sqlite3", Uuid::new_v4()));
+            let result = (|| -> CoreResult<()> {
+                let db = crate::db::Database::open(&staged)?;
+                drop(db);
+                publish_new_database(&staged, &db_path)
+            })();
+            let _ = fs::remove_file(&staged);
+            result?;
+        }
+    }
+    if !relative_targets.is_empty() {
+        let db = crate::db::Database::open_existing(&db_path)?;
+        let mut conn = db.connect()?;
+        let tx = conn.transaction()?;
+        for (operation_id, name) in relative_targets {
+            tx.execute("UPDATE pending_operations SET target_path = ?1 WHERE operation_id = ?2", rusqlite::params![name, operation_id])?;
+        }
+        tx.commit()?;
+    }
+    if marker.is_none() {
+        let marker = RootMarker {
+            schema_version: LOCATOR_SCHEMA_VERSION,
+            installation_id: installation_id.clone(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        let temp = root_path.join(format!(".root-marker-{}.tmp", Uuid::new_v4()));
+        let result = (|| -> CoreResult<()> {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&temp)?;
+            file.write_all(&serde_json::to_vec_pretty(&marker)?)?;
+            file.sync_all()?;
+            drop(file);
+            fs::hard_link(&temp, &marker_path)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&temp);
+        result?;
+    }
     for sub in ["profiles", "trash", "backups"] {
         fs::create_dir_all(root_path.join(sub))?;
     }
-
-    let probe_file = root_path.join(format!(".write-probe-{}", Uuid::new_v4()));
-    fs::write(&probe_file, b"ok").map_err(|e| {
-        CoreError::new(
-            ErrorCode::StorageUnavailable,
-            format!("所选 Brave 用户数据目录不可写：{e}"),
-        )
-    })?;
-    let _ = fs::remove_file(&probe_file);
-
-    // 仅在 `<exe目录>\data\browsernest.sqlite3` 完全不存在时，兼容迁入旧版 Brave 目录中的数据库；
-    // 先完成旧库迁移再落盘新的 .browsernest-root.json，防止迁移失败时在空白目录残留半成品标识文件。
-    let _ = migrate_legacy_db_if_missing(&app_data_dir, &root_path)?;
-
-    let marker_path = root_path.join(ROOT_MARKER_FILE);
-    let installation_id = if marker_path.exists() {
-        let content = fs::read_to_string(&marker_path)?;
-        let marker: RootMarker = serde_json::from_str(&content).map_err(|_| {
-            CoreError::new(
-                ErrorCode::StorageIdMismatch,
-                "已有目录中的 .browsernest-root.json 标识文件损坏。",
-            )
-        })?;
-        marker.installation_id
-    } else {
-        let id = Uuid::new_v4().hyphenated().to_string();
-        let marker = RootMarker {
-            schema_version: LOCATOR_SCHEMA_VERSION,
-            installation_id: id.clone(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-        };
-        fs::write(&marker_path, serde_json::to_string_pretty(&marker)?)?;
-        id
-    };
+    let db = crate::db::Database::open_existing(&db_path)?;
+    if db.get_setting("storage_installation_id")?.is_none() {
+        db.set_setting("storage_installation_id", &installation_id)?;
+    }
 
     let locator = StorageLocator {
         schema_version: LOCATOR_SCHEMA_VERSION,
@@ -707,12 +908,7 @@ pub fn prepare_data_root_without_saving(
         volume_guid: vol.volume_guid,
         volume_serial: vol.volume_serial,
     };
-
-    Ok(VerifiedStorage {
-        app_data_dir,
-        locator,
-        data_root: root_path,
-    })
+    Ok(VerifiedStorage { app_data_dir: app_data_dir.to_path_buf(), locator, data_root: root_path.to_path_buf() })
 }
 
 /// 两阶段配置阶段 2：将已核验通过的定位配置原子写入 `<exe目录>\data\storage-config.json`
@@ -730,6 +926,18 @@ pub fn initialize_or_attach_data_root(
     Ok(verified)
 }
 
+pub(crate) fn require_metadata_db(path: &Path) -> CoreResult<()> {
+    if regular_file_exists(path)? {
+        return Ok(());
+    }
+    Err(missing_metadata_db(path))
+}
+
+fn missing_metadata_db(path: &Path) -> CoreError {
+    CoreError::new(ErrorCode::StorageUnavailable,
+        format!("元数据库缺失（{}）。请在设置中使用本安装的元数据库备份恢复。", path.display()))
+}
+
 /// 若 `<exe目录>\data\browsernest.sqlite3` 不存在，但所关联的旧 Brave 根目录中存在旧版数据库，
 /// 则无损复制迁移至 `data\` 目录（保留原文件不删）；若 `data\browsernest.sqlite3` 已存在，绝不覆盖。
 pub fn migrate_legacy_db_if_missing(app_data_dir: &Path, legacy_root: &Path) -> CoreResult<bool> {
@@ -743,44 +951,106 @@ pub fn migrate_legacy_db_if_missing(app_data_dir: &Path, legacy_root: &Path) -> 
         return Ok(false);
     }
 
-    // 使用 SQLite VACUUM INTO 生成包含已提交 WAL 内容的完整一致快照，避免直接拷贝主库与 WAL 不一致
-    let tmp_db = app_data_dir.join(format!(".db-migration-{}.sqlite3", Uuid::new_v4()));
-    let result = (|| -> CoreResult<()> {
-        let conn = rusqlite::Connection::open_with_flags(
-            &legacy_db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute(
-            "VACUUM INTO ?1",
-            rusqlite::params![tmp_db.to_string_lossy().as_ref()],
-        )?;
-        let check = rusqlite::Connection::open_with_flags(
-            &tmp_db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let integrity: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if integrity != "ok" {
-            return Err(CoreError::new(
-                ErrorCode::StorageError,
-                "旧数据库迁移完整性检查失败。",
-            ));
-        }
-        drop(check);
-        // Windows 下 FlushFileBuffers(sync_all) 需要写权限句柄，不能使用只读 File::open
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&tmp_db)?
-            .sync_all()?;
-        fs::rename(&tmp_db, &target_db)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp_db);
-    }
-    result?;
+    let conn = crate::db::Database::open_read_only(&legacy_db)?;
+    write_sqlite_snapshot(&conn, &target_db, quick_check)?;
     Ok(true)
+}
+
+fn regular_file_exists(path: &Path) -> CoreResult<bool> {
+    check_no_reparse_points_in_ancestors(path)?;
+    match fs::symlink_metadata(to_extended_path(path)) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(CoreError::new(ErrorCode::UnsafePath, format!("路径不是普通文件：{}", path.display()))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn ensure_missing_db_slot(path: &Path) -> CoreResult<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    for target in [path.to_path_buf(), path.with_file_name(format!("{name}-wal")),
+        path.with_file_name(format!("{name}-shm")), path.with_file_name(format!("{name}-journal"))] {
+        if regular_file_exists(&target)? {
+            return Err(CoreError::new(ErrorCode::StorageError,
+                format!("目标已有数据库或 SQLite 日志，请先将其保存在其他位置：{}", target.display())));
+        }
+    }
+    Ok(())
+}
+
+fn publish_new_database(staged: &Path, target: &Path) -> CoreResult<()> {
+    fs::OpenOptions::new().write(true).open(staged)?.sync_all()?;
+    // NTFS hard link creation is atomic and fails if a destination already exists.
+    fs::hard_link(to_extended_path(staged), to_extended_path(target))?;
+    Ok(())
+}
+
+fn write_sqlite_snapshot(
+    source: &rusqlite::Connection,
+    target: &Path,
+    validate: impl FnOnce(&rusqlite::Connection) -> CoreResult<()>,
+) -> CoreResult<()> {
+    ensure_missing_db_slot(target)?;
+    let temp = target.with_file_name(format!(".db-copy-{}.sqlite3", Uuid::new_v4()));
+    let result = (|| -> CoreResult<()> {
+        source.execute("VACUUM INTO ?1", [temp.to_string_lossy().as_ref()])?;
+        let check = crate::db::Database::open_read_only(&temp)?;
+        validate(&check)?;
+        drop(check);
+        ensure_missing_db_slot(target)?;
+        publish_new_database(&temp, target)
+    })();
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+fn quick_check(conn: &rusqlite::Connection) -> CoreResult<()> {
+    let status: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+    if status == "ok" {
+        Ok(())
+    } else {
+        Err(CoreError::new(ErrorCode::StorageError, "元数据库未通过 SQLite quick_check。"))
+    }
+}
+
+fn validate_metadata_snapshot(conn: &rusqlite::Connection, id: &str) -> CoreResult<()> {
+    quick_check(conn)?;
+    crate::db::Database::validate_metadata_schema(conn)?;
+    let mut foreign_keys = conn.prepare("PRAGMA foreign_key_check")?;
+    if foreign_keys.query([])?.next()?.is_some() {
+        return Err(CoreError::new(ErrorCode::StorageError, "元数据库备份包含无效的外键引用。"));
+    }
+    if crate::db::Database::read_setting(conn, "storage_installation_id")?.as_deref() != Some(id) {
+        return Err(CoreError::new(ErrorCode::StorageIdMismatch, "元数据库备份与当前安装身份不一致。"));
+    }
+    Ok(())
+}
+
+pub const METADATA_DB_BACKUP_DIR: &str = "db-backups";
+pub(crate) fn backup_metadata_db(storage: &VerifiedStorage, conn: &rusqlite::Connection) -> CoreResult<PathBuf> {
+    let dir = storage.app_data_dir.join(METADATA_DB_BACKUP_DIR);
+    check_no_reparse_points_in_ancestors(&dir)?;
+    fs::create_dir_all(to_extended_path(&dir))?;
+    let path = dir.join(format!("browsernest-metadata-{}-{}.sqlite3", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), Uuid::new_v4()));
+    write_sqlite_snapshot(conn, &path, |snapshot| validate_metadata_snapshot(snapshot, &storage.locator.installation_id))?;
+    Ok(path)
+}
+
+/// Recover metadata while the GUI owns the installation mutex and has no active core.
+pub fn restore_missing_metadata_db(app_data_dir: &Path, backup: &Path) -> CoreResult<VerifiedStorage> {
+    let locator = read_storage_locator_from_file(app_data_dir)?.ok_or_else(|| {
+        CoreError::new(ErrorCode::SetupRequired, "找不到现有定位记录，无法核验备份的安装身份。")
+    })?;
+    let storage = verify_locator(app_data_dir, &locator)?;
+    let target = storage.db_path();
+    ensure_missing_db_slot(&target)?;
+    let source = crate::db::Database::open_read_only(backup)?;
+    validate_metadata_snapshot(&source, &locator.installation_id)?;
+    let marker = read_root_marker(&storage.data_root.join(ROOT_MARKER_FILE))?;
+    validate_rebind_layout(&source, &storage.data_root, Some(&locator), marker.as_ref())?;
+    crate::manager::CoreManager::preflight_storage_rebind(&source, &storage.data_root, Some(&locator))?;
+    write_sqlite_snapshot(&source, &target, |snapshot| validate_metadata_snapshot(snapshot, &locator.installation_id))?;
+    Ok(storage)
 }
 
 /// 读取并核验当前程序目录下的 `data` 与已配置的 Brave 用户数据目录（GUI 和 CLI 共用唯一入口）。
@@ -790,16 +1060,19 @@ pub fn migrate_legacy_db_if_missing(app_data_dir: &Path, legacy_root: &Path) -> 
 /// 2. Brave 用户数据目录从 `<exe目录>\data\storage-config.json` 读取并严格核验；
 /// 3. 若尚未配置 Brave 用户数据目录，返回 `SETUP_REQUIRED`，提示在桌面端选择非 C 盘目录。
 pub fn load_and_verify_storage() -> CoreResult<VerifiedStorage> {
-    let app_data_dir = resolve_and_prepare_app_data_dir()?;
+    load_configured_storage(&app_data_dir_path()?)
+}
 
-    let locator = read_storage_locator_from_file(&app_data_dir)?.ok_or_else(|| {
+fn load_configured_storage(app_data_dir: &Path) -> CoreResult<VerifiedStorage> {
+    let locator = read_storage_locator_from_file(app_data_dir)?.ok_or_else(|| {
         CoreError::new(
             ErrorCode::SetupRequired,
             "尚未完成首次 Brave 用户数据目录配置，请先打开 BrowserNest 桌面端选择非 C 盘 Brave 用户数据目录。",
         )
     })?;
 
-    verify_locator(&app_data_dir, &locator)
+    require_metadata_db(&app_data_dir.join("browsernest.sqlite3"))?;
+    verify_locator(app_data_dir, &locator)
 }
 
 /// 核验给定的定位记录与当前磁盘状态是否一致
@@ -840,19 +1113,8 @@ pub fn verify_locator(
         ));
     }
 
-    let marker_path = root_path.join(ROOT_MARKER_FILE);
-    if !marker_path.exists() {
-        return Err(CoreError::new(
-            ErrorCode::StorageIdMismatch,
-            format!("Brave 用户数据目录缺少身份标识文件：{ROOT_MARKER_FILE}"),
-        ));
-    }
-    let marker_raw = fs::read_to_string(&marker_path)?;
-    let marker: RootMarker = serde_json::from_str(&marker_raw).map_err(|_| {
-        CoreError::new(
-            ErrorCode::StorageIdMismatch,
-            "Brave 用户数据目录身份标识文件格式损坏。",
-        )
+    let marker = read_root_marker(&root_path.join(ROOT_MARKER_FILE))?.ok_or_else(|| {
+        CoreError::new(ErrorCode::StorageIdMismatch, format!("Brave 用户数据目录缺少身份标识文件：{ROOT_MARKER_FILE}"))
     })?;
     if marker.installation_id != locator.installation_id {
         return Err(CoreError::new(
@@ -861,13 +1123,12 @@ pub fn verify_locator(
         ));
     }
 
-    for sub in ["profiles", "trash", "backups"] {
-        let p = root_path.join(sub);
-        if !p.exists() {
-            fs::create_dir_all(&p)?;
+    for name in ["profiles", "trash", "backups"] {
+        let sub = root_path.join(name);
+        if !directory_exists(&sub)? {
+            fs::create_dir_all(to_extended_path(&sub))?;
         }
     }
-
     Ok(VerifiedStorage {
         app_data_dir: app_data_dir.to_path_buf(),
         locator: locator.clone(),
@@ -876,9 +1137,9 @@ pub fn verify_locator(
 }
 
 /// 从 `<exe目录>\data\storage-config.json` 读取定位配置
-fn read_storage_locator_from_file(app_data_dir: &Path) -> CoreResult<Option<StorageLocator>> {
+pub(crate) fn read_storage_locator_from_file(app_data_dir: &Path) -> CoreResult<Option<StorageLocator>> {
     let cfg_path = app_data_dir.join(STORAGE_CONFIG_FILE);
-    if !cfg_path.exists() {
+    if !regular_file_exists(&cfg_path)? {
         return Ok(None);
     }
     let raw = fs::read_to_string(&cfg_path)?;
@@ -940,6 +1201,10 @@ pub fn wide_buf_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
+
+#[cfg(test)]
+#[path = "storage_tests.rs"]
+mod storage_tests;
 
 #[cfg(test)]
 mod tests {

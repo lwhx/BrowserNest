@@ -5,8 +5,8 @@ use browsernest_core::ipc::start_pipe_server;
 use browsernest_core::logging::WorkerGuard;
 use browsernest_core::storage::{
     canonical_path_for_compare, check_no_reparse_points_in_ancestors, commit_storage_locator,
-    list_eligible_volumes, prepare_data_root_without_saving, resolve_and_prepare_app_data_dir,
-    EligibleVolume,
+    app_data_dir_path, list_eligible_volumes, prepare_data_root_without_saving,
+    resolve_and_prepare_app_data_dir, restore_missing_metadata_db, EligibleVolume, METADATA_DB_BACKUP_DIR,
 };
 use browsernest_core::system::{
     get_auto_start_enabled, get_cli_path_status, set_cli_in_user_path,
@@ -605,7 +605,13 @@ pub async fn configure_data_root(
                     "仍有 GUI 或 CLI 任务使用当前核心，请稍后重试。",
                 ));
             }
-            // Bug 11 & 任务一复审：仅校验真实运行态，绝不通过 list_profiles 触发额外磁盘扫描
+            if !core.get_lease_statuses().map_err(|e| e.to_payload())?.is_empty() {
+                return Err(ErrorPayload::new(
+                    ErrorCode::ProfileBusy,
+                    "仍有有效的环境租约，请释放后再重新定位数据目录。",
+                ));
+            }
+            // 实时核验所有环境的进程归属，避免切换时仍有浏览器写入旧目录。
             if core
                 .has_any_active_runtime_profiles()
                 .map_err(|e| e.to_payload())?
@@ -620,13 +626,16 @@ pub async fn configure_data_root(
             prepare_data_root_without_saving(&chosen_path, true).map_err(|e| e.to_payload())?;
         let verified_for_commit = verified.clone();
         let new_wv2 = verified.webview2_dir();
-        let new_core = Arc::new(CoreManager::new(verified).map_err(|e| e.to_payload())?);
+        let new_core = Arc::new(CoreManager::open_for_rebind(verified).map_err(|e| e.to_payload())?);
         let info = new_core.get_storage_info().map_err(|e| e.to_payload())?;
-        // 先校验并组装完 info 后再原子落盘 storage-config.json，落盘后无任何可失败步骤，杜绝磁盘与内存核心分裂
+        // 在文件恢复前提交 locator，防止 DB 中的日志状态领先于 locator 指向的数据。
         commit_storage_locator(&verified_for_commit).map_err(|e| e.to_payload())?;
         // 先停止旧核心的后台扫描与运行态监控服务，再为新核心绑定事件回调，杜绝旧核心尾帧事件倒灌新实例
         if let Some(old_core) = core_guard.take() {
             old_core.shutdown_background_services();
+        }
+        if let Err(err) = new_core.recover_storage_operations() {
+            tracing::warn!("定位配置已提交，未决文件操作将稍后重试：{}", err.message);
         }
         attach_core_event_sinks(&app_handle, &new_core);
         minimize_slot.store(info.minimize_to_tray, Ordering::SeqCst);
@@ -645,6 +654,52 @@ pub async fn configure_data_root(
         Ok(Some(info))
     })
     .await
+}
+
+#[tauri::command]
+pub async fn backup_metadata_database(state: State<'_, AppState>) -> CmdResult<String> {
+    let core = state.require_core()?;
+    run_blocking(move || core.backup_metadata_db()
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|err| err.to_payload())).await
+}
+
+#[tauri::command]
+pub async fn restore_missing_metadata_database(app: AppHandle, state: State<'_, AppState>) -> CmdResult<Option<StorageInfo>> {
+    let core_slot = Arc::clone(&state.core);
+    let webview2_slot = Arc::clone(&state.webview2_dir);
+    let init_error = Arc::clone(&state.init_error);
+    let minimize = Arc::clone(&state.minimize_to_tray);
+    let pipe_started = Arc::clone(&state.pipe_started);
+    run_blocking(move || {
+        let app_data = app_data_dir_path().map_err(|err| err.to_payload())?;
+        let mut picker = rfd::FileDialog::new().set_title("选择本安装的元数据库备份").add_filter("SQLite", &["sqlite3"]);
+        let backup_dir = app_data.join(METADATA_DB_BACKUP_DIR);
+        if backup_dir.is_dir() {
+            picker = picker.set_directory(backup_dir);
+        }
+        let Some(backup) = picker.pick_file() else { return Ok(None) };
+        let mut guard = core_slot.write()
+            .map_err(|_| ErrorPayload::new(ErrorCode::InternalError, "核心状态锁异常。"))?;
+        if guard.is_some() {
+            return Err(ErrorPayload::new(ErrorCode::ProfileBusy, "核心仍在运行，当前元数据库不能覆盖。"));
+        }
+        let storage = restore_missing_metadata_db(&app_data, &backup).map_err(|err| err.to_payload())?;
+        let core = Arc::new(CoreManager::new(storage).map_err(|err| {
+            ErrorPayload::new(err.code, format!("元数据库已恢复。核心启动失败，请重启 BrowserNest：{}", err.message))
+        })?);
+        let info = core.get_storage_info().map_err(|err| err.to_payload())?;
+        attach_core_event_sinks(&app, &core);
+        minimize.store(info.minimize_to_tray, Ordering::SeqCst);
+        *guard = Some(core);
+        drop(guard);
+        if let Ok(mut error) = init_error.write() {
+            *error = None;
+        }
+        ensure_pipe_server_started(&app, &core_slot, &pipe_started, &webview2_slot);
+        let _ = app.emit("profiles-changed", ());
+        Ok(Some(info))
+    }).await
 }
 
 /// 保证 Named Pipe 服务端只启动一次，并始终分发到当前最新的 CoreManager

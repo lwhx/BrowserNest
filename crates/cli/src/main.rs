@@ -5,15 +5,14 @@
 //! - 严格通过当前用户 Named Pipe 与单实例核心通信，不直接写数据库或自行启动 Brave；
 //! - 核心未运行时，在核验存储已配置后通过同安装目录 `browsernest.exe --background` 自动拉起核心。
 
-use browsernest_core::ipc::{send_pipe_request, CLI_IPC_TIMEOUT, CLI_SPAWN_READY_TIMEOUT};
+use browsernest_core::ipc::{sibling_core_exe, PipeConnection, CLI_IPC_TIMEOUT, CLI_SPAWN_READY_TIMEOUT};
 use browsernest_core::process::spawn_detached_no_inherit;
 use browsernest_core::storage::load_and_verify_storage;
 use browsernest_protocol::{ErrorCode, ErrorPayload, IpcRequest, PROTOCOL_VERSION};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Parser, Debug)]
@@ -66,7 +65,7 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         json: bool,
     },
-    /// 单开启动或复用指定浏览器（支持 --id 或 --name 精确指定，支持 --switch 自动切号与租约校验）
+    /// 启动或复用指定浏览器（通过 --id 或 --name 精确指定，使用 --switch 切号）
     Open {
         /// 完整 UUID v4（与 --name 二选一）
         #[arg(long, conflicts_with = "name")]
@@ -74,9 +73,12 @@ enum Commands {
         /// 环境主名称或绑定的账号标签，如 "抖音-01"（与 --id 二选一，严格精确匹配）
         #[arg(long, conflicts_with = "id")]
         name: Option<String>,
-        /// 若有其他受管浏览器正在运行，自动优雅关闭旧浏览器再打开目标浏览器
+        /// 优雅关闭切号来源，再打开目标环境
         #[arg(long, default_value_t = false)]
         switch: bool,
+        /// 与 --switch 配合，指定要关闭的运行中环境 UUID
+        #[arg(long, requires = "switch", conflicts_with = "expected_running_id")]
+        from_id: Option<Uuid>,
         /// 可选：切号时校验预期要关闭的运行中环境 UUID，避免误关新切换的环境
         #[arg(long)]
         expected_running_id: Option<String>,
@@ -117,15 +119,24 @@ enum Commands {
         #[command(subcommand)]
         action: LeaseCommands,
     },
-    /// 按 request_id 查询核心缓存的最近执行结果（用于通信中断后核实是否已执行）
+    /// 按 request_id 查询核心持久化的执行结果（用于通信中断后核实是否已执行）
     RequestStatus {
         #[arg(long)]
         request_id: String,
         #[arg(long, default_value_t = true)]
         json: bool,
     },
-    /// 一键查询单开模式下当前正在运行的唯一受管环境及 CDP 地址
+    /// 查询唯一运行中的受管环境及 CDP 地址，使用 --all 分页列出运行中的受管环境
     Active {
+        /// 分页列出运行中的受管环境及各自的 CDP 地址
+        #[arg(long)]
+        all: bool,
+        /// 可选页码（从 1 开始，与 --all 配合）
+        #[arg(long, requires = "all")]
+        page: Option<usize>,
+        /// 可选每页条数上限（与 --all 配合）
+        #[arg(long, requires = "all")]
+        limit: Option<usize>,
         #[arg(long, default_value_t = true)]
         json: bool,
     },
@@ -150,7 +161,7 @@ enum LeaseCommands {
         /// 租约有效期（秒，默认 120，范围 5..600）
         #[arg(long)]
         ttl_secs: Option<u64>,
-        /// 可选：调用方自定义幂等 request_id（相同 ID 重试直接重放结果）
+        /// 可选：调用方自定义幂等 request_id（重复申请不会重新发放凭证）
         #[arg(long)]
         request_id: Option<String>,
         #[arg(long, default_value_t = true)]
@@ -178,8 +189,11 @@ enum LeaseCommands {
         #[arg(long, default_value_t = true)]
         json: bool,
     },
-    /// 查询当前活动租约状态
+    /// 查询当前活动租约状态，使用 --all 列出全部活动租约
     Status {
+        /// 列出全部活动租约的脱敏状态
+        #[arg(long)]
+        all: bool,
         #[arg(long, default_value_t = true)]
         json: bool,
     },
@@ -236,6 +250,7 @@ fn main() -> ExitCode {
             id,
             name,
             switch,
+            from_id,
             expected_running_id,
             expected_running_generation_id,
             lease_id,
@@ -243,7 +258,7 @@ fn main() -> ExitCode {
             ..
         } => {
             let mut p = json!({ "switch": switch });
-            if let Some(exp) = expected_running_id {
+            if let Some(exp) = from_id.map(|id| id.to_string()).or(expected_running_id) {
                 p["expected_running_id"] = json!(exp);
             }
             if let Some(exp_gen) = expected_running_generation_id {
@@ -342,12 +357,33 @@ fn main() -> ExitCode {
                 request_id,
                 ..
             } => ("lease.release", json!({ "lease_id": lease_id }), request_id),
-            LeaseCommands::Status { .. } => ("lease.status", json!({}), None),
+            LeaseCommands::Status { all, .. } => {
+                let params = if all {
+                    json!({ "all": true })
+                } else {
+                    json!({})
+                };
+                ("lease.status", params, None)
+            }
         },
         Commands::RequestStatus { request_id, .. } => {
             ("request.status", json!({ "request_id": request_id }), None)
         }
-        Commands::Active { .. } => ("profile.active", json!({}), None),
+        Commands::Active {
+            all, page, limit, ..
+        } => {
+            let mut p = json!({});
+            if all {
+                p["all"] = json!(true);
+            }
+            if let Some(page) = page {
+                p["page"] = json!(page);
+            }
+            if let Some(limit) = limit {
+                p["limit"] = json!(limit);
+            }
+            ("profile.active", p, None)
+        }
         Commands::Doctor { .. } => ("system.doctor", json!({}), None),
     };
 
@@ -379,51 +415,42 @@ fn main() -> ExitCode {
     }
 }
 
-/// 发送 IPC 请求；若核心未运行且存储已合法配置，则从同安装目录静默拉起 `browsernest.exe --background` 后重试
-fn call_core_with_auto_start(req: &IpcRequest) -> Result<Value, ErrorPayload> {
-    match send_pipe_request(req, CLI_IPC_TIMEOUT) {
-        Ok(resp) => extract_response(resp),
-        Err(first_err) if first_err.code == ErrorCode::CoreUnavailable => {
-            if let Err(storage_err) = load_and_verify_storage() {
-                return Err(storage_err.to_payload());
-            }
+/// 核心传输：把一次请求交给已核验的管道连接。
+trait CoreTransport {
+    fn send(&self, request: &IpcRequest) -> Result<browsernest_protocol::IpcResponse, ErrorPayload>;
+}
 
-            spawn_background_core()?;
-
-            let deadline = Instant::now() + CLI_SPAWN_READY_TIMEOUT;
-            loop {
-                match send_pipe_request(req, CLI_IPC_TIMEOUT) {
-                    Ok(resp) => return extract_response(resp),
-                    Err(e) if e.code == ErrorCode::CoreUnavailable => {
-                        if Instant::now() >= deadline {
-                            return Err(ErrorPayload::new(
-                                ErrorCode::CoreUnavailable,
-                                "已尝试启动后台核心，但等待管道就绪超时（8 秒）。",
-                            ));
-                        }
-                        thread::sleep(Duration::from_millis(200));
-                    }
-                    Err(e) => return Err(e.to_payload()),
-                }
-            }
-        }
-        Err(e) => Err(e.to_payload()),
+impl CoreTransport for PipeConnection {
+    fn send(&self, request: &IpcRequest) -> Result<browsernest_protocol::IpcResponse, ErrorPayload> {
+        browsernest_core::ipc::send_on(self, request, CLI_IPC_TIMEOUT).map_err(|e| e.to_payload())
     }
+}
+
+/// 就绪等待与业务执行分离：先在独立预算内等到管道就绪，再用同一条已核验连接发送**一次**业务请求。
+/// 请求一旦送出绝不重发，避免重复副作用。
+fn deliver_once<T: CoreTransport>(transport: &T, request: &IpcRequest) -> Result<Value, ErrorPayload> {
+    let response = transport.send(request)?;
+    extract_response(request, response)
+}
+
+/// 连接就绪与业务传输使用独立超时，且只在已核验的连接上发送一次请求。
+fn call_core_with_auto_start(req: &IpcRequest) -> Result<Value, ErrorPayload> {
+    let connection = match PipeConnection::connect(Instant::now() + CLI_SPAWN_READY_TIMEOUT, false) {
+        Ok(connection) => connection,
+        Err(e) if e.code == ErrorCode::CoreUnavailable => {
+            load_and_verify_storage().map_err(|e| e.to_payload())?;
+            let deadline = Instant::now() + CLI_SPAWN_READY_TIMEOUT;
+            spawn_background_core()?;
+            PipeConnection::connect(deadline, true).map_err(|e| e.to_payload())?
+        }
+        Err(e) => return Err(e.to_payload()),
+    };
+    deliver_once(&connection, req)
 }
 
 /// 从 CLI 所在同一安装目录静默启动 `browsernest.exe --background`（全标准流置 null）
 fn spawn_background_core() -> Result<(), ErrorPayload> {
-    let cli_exe = std::env::current_exe().map_err(|e| {
-        ErrorPayload::new(
-            ErrorCode::InternalError,
-            format!("无法获取 CLI 自身路径：{e}"),
-        )
-    })?;
-    let exe_dir = cli_exe.parent().ok_or_else(|| {
-        ErrorPayload::new(ErrorCode::InternalError, "无法解析 CLI 所在目录。")
-    })?;
-
-    let core_exe = exe_dir.join("browsernest.exe");
+    let core_exe = sibling_core_exe().map_err(|e| e.to_payload())?;
     if !core_exe.exists() || !core_exe.is_file() {
         return Err(ErrorPayload::new(
             ErrorCode::CoreUnavailable,
@@ -443,13 +470,22 @@ fn spawn_background_core() -> Result<(), ErrorPayload> {
     Ok(())
 }
 
-fn extract_response(resp: browsernest_protocol::IpcResponse) -> Result<Value, ErrorPayload> {
+fn extract_response(req: &IpcRequest, resp: browsernest_protocol::IpcResponse) -> Result<Value, ErrorPayload> {
     if let Some(err) = resp.error {
         return Err(err);
     }
-    resp.result.ok_or_else(|| {
+    let result = resp.result.ok_or_else(|| {
         ErrorPayload::new(ErrorCode::IncompatibleProtocol, "核心响应缺少 result 字段。")
-    })
+    })?;
+    if req.params["all"] == true && matches!(req.method.as_str(), "profile.active" | "lease.status")
+        && (!result["items"].is_array() || !result["total"].is_u64())
+    {
+        return Err(ErrorPayload::new(
+            ErrorCode::IncompatibleProtocol,
+            "当前运行的 BrowserNest 核心不支持 --all，请同步升级主程序和 CLI。",
+        ));
+    }
+    Ok(result)
 }
 
 /// 校验调用方传入的 `--request-id`：禁止空串、首尾空白或控制字符（Bug 07 & 08）
@@ -484,6 +520,30 @@ fn print_json<T: serde::Serialize>(val: &T) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 业务请求在一次 CLI 调用中只发送一次：核心已接收后绝不重发，避免重复副作用。
+    #[test]
+    fn test_business_request_is_sent_exactly_once() {
+        struct CountingTransport {
+            sends: std::cell::Cell<usize>,
+        }
+        impl CoreTransport for CountingTransport {
+            fn send(&self, request: &IpcRequest) -> Result<browsernest_protocol::IpcResponse, ErrorPayload> {
+                self.sends.set(self.sends.get() + 1);
+                Ok(browsernest_protocol::IpcResponse::ok(request.request_id.clone(), json!({"ok": true})))
+            }
+        }
+        let transport = CountingTransport { sends: std::cell::Cell::new(0) };
+        let request = IpcRequest {
+            version: PROTOCOL_VERSION,
+            request_id: "cli-once".into(),
+            method: "profile.list".into(),
+            params: json!({}),
+        };
+        let result = deliver_once(&transport, &request).unwrap();
+        assert_eq!(result["ok"], json!(true));
+        assert_eq!(transport.sends.get(), 1, "the business request must be sent exactly once");
+    }
 
     #[test]
     fn test_cli_parse_list_pagination_and_search() {
@@ -644,6 +704,17 @@ mod tests {
     }
 
     #[test]
+    fn test_cli_lease_status_all_accepts_no_pagination() {
+        assert!(Cli::try_parse_from(["browsernest-cli", "lease", "status", "--all"]).is_ok());
+        assert_eq!(
+            Cli::try_parse_from(["browsernest-cli", "lease", "status", "--all", "--page", "2"])
+                .unwrap_err()
+                .kind(),
+            clap::error::ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
     fn test_cli_open_id_and_name_conflict() {
         let res = Cli::try_parse_from([
             "browsernest-cli",
@@ -654,6 +725,66 @@ mod tests {
             "抖音-01",
         ]);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_cli_open_from_id_requires_switch() {
+        let target = "00000000-0000-4000-8000-000000000001";
+        let source = "00000000-0000-4000-8000-000000000002";
+        let args = [
+            "browsernest-cli",
+            "open",
+            "--id",
+            target,
+            "--from-id",
+            source,
+        ];
+        assert_eq!(
+            Cli::try_parse_from(args).unwrap_err().kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let cli = Cli::try_parse_from(args.into_iter().chain(["--switch"])).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Open {
+                switch: true,
+                from_id: Some(id),
+                ..
+            } if id.to_string() == source
+        ));
+        assert_eq!(
+            Cli::try_parse_from([
+                "browsernest-cli",
+                "open",
+                "--id",
+                target,
+                "--switch",
+                "--from-id",
+                "",
+            ])
+            .unwrap_err()
+            .kind(),
+            clap::error::ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            Cli::try_parse_from(args.into_iter().chain([
+                "--switch",
+                "--expected-running-id",
+                source,
+            ]))
+            .unwrap_err()
+            .kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        assert!(Cli::try_parse_from([
+            "browsernest-cli",
+            "open",
+            "--id",
+            target,
+            "--expected-running-id",
+            source,
+        ])
+        .is_ok());
     }
 
     #[test]
@@ -680,6 +811,38 @@ mod tests {
         );
         let generated = resolve_request_id(None).unwrap();
         assert!(Uuid::parse_str(&generated).is_ok());
+    }
+
+    #[test]
+    fn test_cli_active_pagination_requires_all() {
+        assert!(Cli::try_parse_from(["browsernest-cli", "active", "--all"]).is_ok());
+        for flag in ["--page", "--limit"] {
+            assert_eq!(
+                Cli::try_parse_from(["browsernest-cli", "active", flag, "2"])
+                    .unwrap_err()
+                    .kind(),
+                clap::error::ErrorKind::MissingRequiredArgument
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "browsernest-cli",
+            "active",
+            "--all",
+            "--page",
+            "2",
+            "--limit",
+            "50",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Active {
+                all: true,
+                page: Some(2),
+                limit: Some(50),
+                ..
+            }
+        ));
     }
 
     #[test]
