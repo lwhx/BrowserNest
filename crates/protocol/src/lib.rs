@@ -216,6 +216,17 @@ pub struct ProfileDetail {
     pub last_error: Option<String>,
 }
 
+/// 平台标签分类用于 GUI 分页筛选和账号标签的识别色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountPlatform {
+    Xiaohongshu,
+    Douyin,
+    WechatChannels,
+    Kuaishou,
+    Bilibili,
+}
+
 /// GUI 分页环境列表响应（后端 SQLite 统一执行搜索/筛选/分页，附带全局统计与单开活跃环境）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileDetailPage {
@@ -240,6 +251,22 @@ pub struct ProfileDetailPage {
     /// 跨页的运行中、后台及启动中环境。
     #[serde(default)]
     pub active_profiles: Vec<ProfileDetail>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub recent_opens: std::collections::HashMap<String, ProfileOpenSummary>,
+    /// This page was read from metadata without a live runtime monitor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runtime_offline: bool,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub account_platforms: std::collections::HashMap<String, AccountPlatform>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileOpenSummary {
+    pub source: String,
+    pub detail: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
 }
 
 /// 回收站中的已删除环境项（含独立健康状态，单条异常不再拖垮整个回收站列表，Bug 04）

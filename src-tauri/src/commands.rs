@@ -11,6 +11,8 @@ use browsernest_core::storage::{
 use browsernest_core::system::{
     get_auto_start_enabled, get_cli_path_status, set_cli_in_user_path,
 };
+use browsernest_core::manager::GuiProfileFilters;
+use browsernest_core::validation::AccountPlatform;
 use browsernest_core::CoreManager;
 use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
@@ -94,12 +96,14 @@ pub async fn list_profiles(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Preserve the existing flat Tauri command arguments.
 pub async fn list_profiles_page(
     state: State<'_, AppState>,
     page: Option<usize>,
     page_size: Option<usize>,
     search: Option<String>,
     filter: Option<String>,
+    platform: Option<AccountPlatform>,
     refresh_sizes: Option<bool>,
     force_runtime_refresh: Option<bool>,
 ) -> CmdResult<ProfileDetailPage> {
@@ -113,12 +117,11 @@ pub async fn list_profiles_page(
     let Some(core) = maybe_core else {
         return run_blocking(move || {
             let app_data_dir = resolve_and_prepare_app_data_dir().map_err(|e| e.to_payload())?;
-            CoreManager::read_offline_profiles_page_from_app_data(
+            CoreManager::read_offline_profiles_page_filtered(
                 &app_data_dir,
                 pg,
                 sz,
-                search.as_deref(),
-                filter.as_deref(),
+                GuiProfileFilters { search: search.as_deref(), status: filter.as_deref(), platform },
             )
             .map_err(|e| e.to_payload())
         })
@@ -127,11 +130,10 @@ pub async fn list_profiles_page(
     let force_sizes = refresh_sizes.unwrap_or(false);
     let force_rt = force_runtime_refresh.unwrap_or(false);
     run_blocking(move || {
-        core.list_profiles_gui_page(
+        core.list_profiles_gui_page_filtered(
             pg,
             sz,
-            search.as_deref(),
-            filter.as_deref(),
+            GuiProfileFilters { search: search.as_deref(), status: filter.as_deref(), platform },
             force_rt,
             force_sizes,
         )

@@ -72,6 +72,15 @@ export interface ProfileDetail {
   last_error: string | null;
 }
 
+export type AccountPlatform = "xiaohongshu" | "douyin" | "wechat_channels" | "kuaishou" | "bilibili";
+
+export interface ProfileOpenSummary {
+  source: string;
+  detail: string;
+  created_at: string;
+  profile_name?: string | null;
+}
+
 export interface ProfileDetailPage {
   items: ProfileDetail[];
   total: number;
@@ -84,6 +93,9 @@ export interface ProfileDetailPage {
   running_count: number;
   active_profiles?: ProfileDetail[];
   active_running?: ProfileDetail | null;
+  recent_opens?: Record<string, ProfileOpenSummary>;
+  runtime_offline?: boolean;
+  account_platforms?: Record<string, AccountPlatform>;
 }
 
 export interface OpenResult {
@@ -273,6 +285,7 @@ export const api = {
     pageSize?: number;
     search?: string | null;
     filter?: "all" | "running" | "error" | "locked";
+    platform?: AccountPlatform | null;
     refreshSizes?: boolean;
     forceRuntimeRefresh?: boolean;
   }) =>
@@ -281,6 +294,7 @@ export const api = {
       pageSize: params.pageSize ?? 24,
       search: params.search?.trim() ? params.search.trim() : null,
       filter: params.filter ?? "all",
+      platform: params.platform ?? null,
       refreshSizes: params.refreshSizes ?? false,
       forceRuntimeRefresh: params.forceRuntimeRefresh ?? false,
     }),

@@ -277,6 +277,13 @@ struct MonitorControl {
     offline_backoff_level: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RefreshMode {
+    Background,
+    FreshProcesses,
+    FreshCdp,
+}
+
 struct SingleFlightGate {
     in_flight: bool,
     /// 当前正在执行或已启动的最高采集轮次号
@@ -284,7 +291,7 @@ struct SingleFlightGate {
     /// 已完全提交的最高采集轮次号
     completed_flight_id: u64,
     /// 是否有显式 `refresh_now()` 要求在当前航班结束后紧接着执行新一轮新鲜采集（保证因果一致性）
-    rerun_requested: bool,
+    next_refresh: Option<RefreshMode>,
 }
 
 struct MonitorShared {
@@ -418,7 +425,7 @@ impl RuntimeMonitor {
                 in_flight: false,
                 active_flight_id: 0,
                 completed_flight_id: 0,
-                rerun_requested: false,
+                next_refresh: None,
             }),
             flight_cv: Condvar::new(),
             revision_seq: AtomicU64::new(0),
@@ -541,7 +548,7 @@ impl RuntimeMonitor {
         if cur.initialized && cur.captured_at.elapsed() < max_age {
             return cur;
         }
-        collect_coalesced(&self.shared, false)
+        collect_coalesced(&self.shared, RefreshMode::Background)
     }
 
     /// 立即执行一次因果一致的 Single-Flight 合并刷新：
@@ -549,7 +556,12 @@ impl RuntimeMonitor {
     /// - 若已有旧航班正在进行，会安排在其结束后紧接着执行新一轮新鲜采集（并发到达的多次刷新共享同一轮续跑），
     ///   保证返回快照必反映本次调用之后的真实进程状态。
     pub fn refresh_now(&self) -> Arc<RuntimeSnapshotTable> {
-        collect_coalesced(&self.shared, true)
+        collect_coalesced(&self.shared, RefreshMode::FreshProcesses)
+    }
+
+    /// 显式刷新时，重新核验当前 Brave 监听者和 CDP 端点。
+    pub(crate) fn refresh_now_with_cdp(&self) -> Arc<RuntimeSnapshotTable> {
+        collect_coalesced(&self.shared, RefreshMode::FreshCdp)
     }
 
     /// 读取运行监控统计指标
@@ -629,7 +641,7 @@ impl Drop for FlightGuard<'_> {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         gate.in_flight = false;
-        gate.rerun_requested = false;
+        gate.next_refresh = None;
         gate.completed_flight_id = gate.active_flight_id;
         self.shared.flight_cv.notify_all();
     }
@@ -640,7 +652,7 @@ fn monitor_loop(shared: Arc<MonitorShared>) {
         return;
     }
     // 启动后先快速执行一次初始采集，保证首次列表查询即命中最新快照
-    let _ = collect_coalesced(&shared, false);
+    let _ = collect_coalesced(&shared, RefreshMode::Background);
 
     loop {
         let wait_dur = compute_next_interval(&shared);
@@ -662,7 +674,7 @@ fn monitor_loop(shared: Arc<MonitorShared>) {
         ctrl.wake_requested = false;
         drop(ctrl);
 
-        let _ = collect_coalesced(&shared, false);
+        let _ = collect_coalesced(&shared, RefreshMode::Background);
     }
 }
 
@@ -703,19 +715,22 @@ fn compute_next_interval(shared: &MonitorShared) -> Duration {
 /// Single-Flight 合并采集：
 /// - `must_start_fresh = false`：若当前有航班正在采集，直接等待该航班完成并复用结果；
 /// - `must_start_fresh = true`：若当前有旧航班正在采集，登记续跑标志并等待后续新一轮新鲜采集完成，保证调用方绝不拿到操作前的过时快照。
-fn collect_coalesced(shared: &Arc<MonitorShared>, must_start_fresh: bool) -> Arc<RuntimeSnapshotTable> {
+fn collect_coalesced(
+    shared: &Arc<MonitorShared>,
+    mut mode: RefreshMode,
+) -> Arc<RuntimeSnapshotTable> {
     {
         let mut gate = shared.flight.lock().unwrap_or_else(|e| e.into_inner());
         if gate.in_flight {
             shared.coalesced_waits.fetch_add(1, Ordering::Relaxed);
-            let target_flight = if must_start_fresh {
-                gate.rerun_requested = true;
+            let target_flight = if mode != RefreshMode::Background {
+                gate.next_refresh = gate.next_refresh.max(Some(mode));
                 gate.active_flight_id.wrapping_add(1)
             } else {
                 gate.active_flight_id
             };
             while gate.completed_flight_id < target_flight
-                && (gate.in_flight || gate.rerun_requested)
+                && gate.in_flight
             {
                 gate = shared
                     .flight_cv
@@ -725,7 +740,7 @@ fn collect_coalesced(shared: &Arc<MonitorShared>, must_start_fresh: bool) -> Arc
             return current_snapshot(shared);
         }
         gate.in_flight = true;
-        gate.rerun_requested = false;
+        gate.next_refresh = None;
         gate.active_flight_id = gate.active_flight_id.wrapping_add(1);
     }
 
@@ -733,31 +748,29 @@ fn collect_coalesced(shared: &Arc<MonitorShared>, must_start_fresh: bool) -> Arc
 
     loop {
         // 在完全不持有任何控制锁、DB 锁或快照写锁的情况下执行进程枚举、窗口检测与 CDP 探活
-        let (new_table, diff_events) = execute_single_collection(shared);
+        let (new_table, diff_events) = execute_single_collection(shared, mode);
 
-        let should_rerun = {
+        let next_refresh = {
             let mut gate = shared.flight.lock().unwrap_or_else(|e| e.into_inner());
             gate.completed_flight_id = gate.active_flight_id;
-            if gate.rerun_requested && !shared.shutdown_fast.load(Ordering::SeqCst) {
-                gate.rerun_requested = false;
+            let next = gate.next_refresh.take().filter(|_| !shared.shutdown_fast.load(Ordering::SeqCst));
+            if next.is_some() {
                 gate.active_flight_id = gate.active_flight_id.wrapping_add(1);
-                shared.flight_cv.notify_all();
-                true
             } else {
                 gate.in_flight = false;
-                gate.rerun_requested = false;
                 flight_guard.disarm();
-                shared.flight_cv.notify_all();
-                false
             }
+            shared.flight_cv.notify_all();
+            next
         };
 
         // 在锁外逐条推送实质状态变化的增量事件
         emit_diff_events(shared, diff_events);
 
-        if !should_rerun {
+        let Some(next) = next_refresh else {
             return new_table;
-        }
+        };
+        mode = next;
     }
 }
 
@@ -818,6 +831,7 @@ fn commit_snapshot_and_diff(
 /// 执行单周期完整状态采集（核心算法：一次枚举 + 一次规范化索引 + 一次批量会话读取 + 身份绑定 CDP 缓存）
 fn execute_single_collection(
     shared: &MonitorShared,
+    mode: RefreshMode,
 ) -> (Arc<RuntimeSnapshotTable>, Vec<ProfileRuntimeChangedEvent>) {
     // 1. 监控存储在线状态以自适应离线退避（不阻断采集，离线仍可识别本地运行中的 Brave 进程）
     let storage_online = shared.storage.verify_online().is_ok();
@@ -1033,6 +1047,7 @@ fn execute_single_collection(
                                     generation_id: generation_id.clone(),
                                     cdp_port: port,
                                 },
+                                mode == RefreshMode::FreshCdp,
                             )
                         } else {
                             if let Ok(mut c) = shared.cdp_cache.lock() {
@@ -1205,21 +1220,19 @@ fn probe_cdp_direct(
 fn resolve_cached_or_probe_cdp(
     shared: &MonitorShared,
     key: CdpIdentityKey,
+    force_probe: bool,
 ) -> (Option<String>, Option<String>, bool) {
-    if let Ok(cache) = shared.cdp_cache.lock() {
-        if let Some(entry) = cache.get(&key.profile_id) {
-            if entry.cdp_ready && entry.key == key && entry.verified_at.elapsed() < CDP_CACHE_TTL {
-                shared.cdp_cache_hits.fetch_add(1, Ordering::Relaxed);
-                return (
-                    entry.cdp_url.clone(),
-                    entry.ws_endpoint.clone(),
-                    entry.cdp_ready,
-                );
-            }
+    if !force_probe {
+        let cache = shared.cdp_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key.profile_id).filter(|entry| {
+            entry.cdp_ready && entry.key == key && entry.verified_at.elapsed() < CDP_CACHE_TTL
+        }) {
+            shared.cdp_cache_hits.fetch_add(1, Ordering::Relaxed);
+            return (entry.cdp_url.clone(), entry.ws_endpoint.clone(), entry.cdp_ready);
         }
     }
 
-    // 身份不匹配或缓存过期：释放锁执行单次受控 CDP 探活
+    // 缓存过期、身份变化或显式刷新：执行单次受控 CDP 探活
     let (cdp_url, ws_endpoint, cdp_ready) = probe_cdp_direct(shared, key.cdp_port, key.pid);
 
     if let Ok(mut cache) = shared.cdp_cache.lock() {

@@ -2531,3 +2531,203 @@
         drop(mgr);
         fs::remove_dir_all(base).unwrap();
     }
+
+    #[test]
+    fn gui_page_includes_latest_successful_open_for_the_visible_environment() {
+        let base = std::env::temp_dir().join(format!("bn-recent-open-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "recent-open");
+        let manager = CoreManager::new(storage).unwrap();
+        let profile = manager.create_profile("测试矩阵", &["小红书-01".into()], None, None, false).unwrap();
+        let other = manager.create_profile("其他环境", &[], None, None, false).unwrap();
+        for (source, id, success, detail) in [
+            ("gui", &profile.id, true, "冷启动成功"),
+            ("cli", &profile.id, true, "通过「小红书-01」打开 · 复用前置窗口（CDP http://127.0.0.1:19222）"),
+            ("cli", &profile.id, false, "本次打开失败"),
+            ("gui", &other.id, true, "其他环境已打开"),
+        ] {
+            manager.db.record_activity(source, "open", Some(id), None, success, detail).unwrap();
+        }
+        let page = manager.list_profiles_gui_page(1, 1, Some("测试矩阵"), None, false, false).unwrap();
+        let json = serde_json::to_value(page).unwrap();
+        drop(manager);
+        fs::remove_dir_all(base).unwrap();
+
+        let recent = &json["recent_opens"][&profile.id];
+        assert_eq!(recent["source"], "cli");
+        assert_eq!(recent["detail"], "通过「小红书-01」打开 · 复用前置窗口");
+        assert!(chrono::DateTime::parse_from_rfc3339(recent["created_at"].as_str().unwrap()).is_ok());
+        assert!(json["recent_opens"].get(&other.id).is_none());
+    }
+
+    #[test]
+    fn gui_platform_filter_matches_account_labels_before_paging_online_and_offline() {
+        use std::collections::HashSet;
+
+        let base = std::env::temp_dir().join(format!("bn-platform-{}", Uuid::new_v4()));
+        let app_data = base.join("app");
+        let storage = make_real_test_storage(&app_data, &base.join("root"), "platform-filter");
+        let manager = CoreManager::new(storage).unwrap();
+        let matrix = manager.create_profile(
+            "矩阵一", &["小红书-01".into(), "抖音-01".into(), "视频号-01".into()], None, None, true,
+        ).unwrap();
+        let alias = manager.create_profile("别名环境", &["ＸＨＳ－０２".into()], None, None, false).unwrap();
+        manager.create_profile(
+            "小红书仅在标题", &["study-01".into()], Some("抖音仅在备注"), None, false,
+        ).unwrap();
+        for offline in [false, true] {
+            let query = |page, page_size, filters| {
+                if offline {
+                    CoreManager::read_offline_profiles_page_filtered(&app_data, page, page_size, filters)
+                } else {
+                    manager.list_profiles_gui_page_filtered(page, page_size, filters, false, false)
+                }.unwrap()
+            };
+            let xhs = GuiProfileFilters { platform: Some(AccountPlatform::Xiaohongshu), ..Default::default() };
+            let page1 = query(1, 1, xhs);
+            let page2 = query(2, 1, GuiProfileFilters {
+                platform: Some(AccountPlatform::Xiaohongshu), ..Default::default()
+            });
+            assert_eq!((page1.total, page2.total), (2, 2));
+            assert_eq!(page1.items.len(), 1);
+            assert_eq!(page2.items.len(), 1);
+            assert!(page1.has_more);
+            assert!(!page2.has_more);
+            assert_eq!(HashSet::from([&page1.items[0].id, &page2.items[0].id]), HashSet::from([&matrix.id, &alias.id]));
+            for platform in [AccountPlatform::Douyin, AccountPlatform::WechatChannels] {
+                let matched = query(1, 24, GuiProfileFilters { platform: Some(platform), ..Default::default() });
+                assert_eq!(matched.total, 1);
+                assert_eq!(matched.items[0].id, matrix.id);
+            }
+            let combined = query(1, 24, GuiProfileFilters {
+                platform: Some(AccountPlatform::Xiaohongshu), search: Some("矩阵"), status: Some("locked"),
+            });
+            assert_eq!(combined.total, 1);
+            assert_eq!(combined.items[0].id, matrix.id);
+            let excluded = query(1, 24, GuiProfileFilters {
+                platform: Some(AccountPlatform::Xiaohongshu), search: Some("别名"), status: Some("locked"),
+            });
+            assert!(excluded.items.is_empty());
+        }
+        drop(manager);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn gui_review_manual_refresh_rechecks_cdp_when_brave_pid_is_unchanged() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let base = std::env::temp_dir().join(format!("bn-gui-cdp-{}", Uuid::new_v4()));
+        let storage = make_real_test_storage(&base.join("app"), &base.join("root"), "gui-cdp");
+        let mut manager = CoreManager::new(storage.clone()).unwrap();
+        let profile = manager.create_profile("刷新探活", &[], None, None, false).unwrap();
+        let user_data = storage.profile_user_data_dir(&profile.id).to_string_lossy().to_string();
+        let listener_up = Arc::new(AtomicBool::new(true));
+        let probe_listener = Arc::clone(&listener_up);
+        let monitor = Arc::new(RuntimeMonitor::with_providers(
+            storage, Arc::clone(&manager.db), "gui-cdp".into(),
+            Arc::new(move || Ok(vec![BraveProcessInfo {
+                pid: 5101, parent_pid: 0, creation_filetime: Some(700),
+                exe_path: Some("C:\\brave.exe".into()), session_id: 1, command_line: None,
+                user_data_dir: Some(user_data.clone()), cdp_port: Some(19222), is_child_type: false, access_denied: false,
+            }])),
+            Arc::new(|_| true),
+            Arc::new(move |port, _| probe_listener.load(Ordering::SeqCst).then(|| format!("ws://127.0.0.1:{port}/devtools/browser/first"))),
+        ));
+        manager.replace_runtime_monitor_for_test(monitor);
+        let before = manager.list_profiles_gui_page(1, 1, None, None, true, false).unwrap();
+        listener_up.store(false, Ordering::SeqCst);
+        let after = manager.list_profiles_gui_page(1, 1, None, None, true, false).unwrap();
+        drop(manager);
+        fs::remove_dir_all(base).unwrap();
+        assert!(before.items[0].ws_endpoint.is_some());
+        assert_eq!(after.items[0].status, ProfileStatus::Running);
+        assert_eq!(before.items[0].generation_id, after.items[0].generation_id);
+        assert!(after.items[0].cdp_url.is_none() && after.items[0].ws_endpoint.is_none());
+    }
+
+    #[test]
+    fn gui_review_recent_open_survives_activity_eviction_and_clear() {
+        let base = std::env::temp_dir().join(format!("bn-gui-open-{}", Uuid::new_v4()));
+        let app_data = base.join("app");
+        let storage = make_real_test_storage(&app_data, &base.join("root"), "gui-open");
+        let manager = CoreManager::new(storage).unwrap();
+        let profile = manager.create_profile("原环境名", &[], None, None, false).unwrap();
+        manager.db.record_activity("cli", "open", Some(&profile.id), Some("原环境名"), true,
+            "冷启动成功（CDP http://127.0.0.1:19222）").unwrap();
+        manager.update_profile(&profile.id, "新环境名", &[], None, None, false).unwrap();
+        for _ in 0..201 {
+            manager.db.record_activity("gui", "other", None, None, true, "活动").unwrap();
+        }
+        let online = serde_json::to_value(manager.list_profiles_gui_page(1, 1, None, None, false, false).unwrap()).unwrap();
+        manager.clear_activity_logs().unwrap();
+        drop(manager);
+        let offline = serde_json::to_value(CoreManager::read_offline_profiles_page_from_app_data(&app_data, 1, 1, None, None).unwrap()).unwrap();
+        fs::remove_dir_all(base).unwrap();
+        assert_eq!(offline["runtime_offline"], true);
+        assert!(online.get("runtime_offline").is_none());
+        for page in [online, offline] {
+            let recent = &page["recent_opens"][&profile.id];
+            assert_eq!(recent["source"], "cli");
+            assert_eq!(recent["detail"], "冷启动成功");
+            assert_eq!(recent["profile_name"], "原环境名");
+        }
+    }
+
+    #[test]
+    fn gui_review_platform_aliases_are_equivalent_online_and_offline() {
+        let base = std::env::temp_dir().join(format!("bn-gui-alias-{}", Uuid::new_v4()));
+        let app_data = base.join("app");
+        let storage = make_real_test_storage(&app_data, &base.join("root"), "gui-alias");
+        let manager = CoreManager::new(storage).unwrap();
+        let platform_profile = manager.create_profile(
+            "平台别名", &["微信-01".into(), "Ｄｏｕｙｉｎ０１".into()], None, None, false,
+        ).unwrap();
+        manager.create_profile(
+            "其他", &["study-01".into(), "bookstore-01".into(), "dyson".into(), "小红书抖音".into()],
+            None, None, false,
+        ).unwrap();
+        let mut pages = Vec::new();
+        for platform in [AccountPlatform::Douyin, AccountPlatform::WechatChannels] {
+            let filters = || GuiProfileFilters { platform: Some(platform), ..Default::default() };
+            pages.push(manager.list_profiles_gui_page_filtered(1, 24, filters(), false, false).unwrap());
+            pages.push(CoreManager::read_offline_profiles_page_filtered(&app_data, 1, 24, filters()).unwrap());
+        }
+        drop(manager);
+        fs::remove_dir_all(base).unwrap();
+        for page in pages {
+            assert_eq!(page.total, 1);
+            assert_eq!(page.items[0].id, platform_profile.id);
+            assert_eq!(page.account_platforms.get("微信-01"), Some(&AccountPlatform::WechatChannels));
+            assert_eq!(page.account_platforms.get("Ｄｏｕｙｉｎ０１"), Some(&AccountPlatform::Douyin));
+        }
+    }
+
+    #[test]
+    fn gui_recent_open_backfills_legacy_activity_without_a_schema_change() {
+        let base = std::env::temp_dir().join(format!("bn-gui-open-legacy-{}", Uuid::new_v4()));
+        let app_data = base.join("app");
+        let storage = make_real_test_storage(&app_data, &base.join("root"), "gui-open-legacy");
+        let manager = CoreManager::new(storage.clone()).unwrap();
+        let profile = manager.create_profile("旧版环境", &[], None, None, false).unwrap();
+        let db_path = storage.db_path();
+        drop(manager);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO activity_logs (source, action, profile_id, profile_name, success, detail, created_at)
+             VALUES ('cli', 'open', ?1, '旧版环境', 1, '通过「旧标签」打开 · 冷启动成功', '2026-01-01T00:00:00+00:00')",
+            [&profile.id],
+        ).unwrap();
+        drop(conn);
+        let offline = CoreManager::read_offline_profiles_page_from_app_data(&app_data, 1, 1, None, None).unwrap();
+        let manager = CoreManager::new(storage).unwrap();
+        manager.clear_activity_logs().unwrap();
+        let online = manager.list_profiles_gui_page(1, 1, None, None, false, false).unwrap();
+        drop(manager);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        drop(conn);
+        fs::remove_dir_all(base).unwrap();
+        for page in [offline, online] {
+            assert_eq!(page.recent_opens[&profile.id].detail, "通过「旧标签」打开 · 冷启动成功");
+        }
+        assert_eq!(version, 9);
+    }

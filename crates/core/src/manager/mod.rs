@@ -30,19 +30,20 @@ use crate::system::{
     resolve_validated_rollback_snapshot, set_auto_start_enabled, stage_zip_for_restore,
 };
 use crate::validation::{
-    validate_and_normalize_name, validate_cdp_port, validate_ipc_request_id,
+    classify_account_platform, validate_and_normalize_name, validate_cdp_port, validate_ipc_request_id,
     validate_optional_notes, validate_optional_search_query, validate_optional_theme_color,
-    validate_uuid,
+    validate_uuid, AccountPlatform,
 };
 use browsernest_protocol::{
     ActivityLogEntry, BackupRestoreResult, BackupResult, BraveInstallation, CacheCleanResult,
     CliProfilePage, CliProfileSummary, CloseResult, DeleteResult, DiskSizeStatus, ErrorCode,
     ErrorProfileAction, IpcRequest, IpcResponse, LeaseInfo, LeasePublicInfo, OpenAction,
-    OpenResult, ProfileDetail, ProfileDetailPage, ProfileLifecycle, ProfileStatus, PurgeResult,
-    RestoreResult, RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile,
+    OpenResult, ProfileDetail, ProfileDetailPage, ProfileLifecycle, ProfileOpenSummary, ProfileStatus,
+    PurgeResult, RestoreResult, RollbackSnapshot, SnapshotPurgeResult, StorageInfo, TrashedProfile,
     CDP_LOOPBACK_HOST, MAX_FRAME_SIZE, MAX_LIST_PROFILES, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -59,6 +60,32 @@ pub use runtime_monitor::{
     RuntimeEventSink, RuntimeMonitor, RuntimeMonitorMetrics, RuntimeSnapshot, RuntimeSnapshotTable,
     DEFAULT_SNAPSHOT_MAX_AGE,
 };
+
+#[derive(Default)]
+pub struct GuiProfileFilters<'a> {
+    pub search: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub platform: Option<AccountPlatform>,
+}
+
+fn account_platforms_for_profiles(items: &[ProfileDetail]) -> HashMap<String, AccountPlatform> {
+    items
+        .iter()
+        .flat_map(|item| &item.accounts)
+        .filter_map(|label| classify_account_platform(label).map(|platform| (label.clone(), platform)))
+        .collect()
+}
+
+fn remove_historical_cdp_urls(summaries: &mut HashMap<String, ProfileOpenSummary>) {
+    for summary in summaries.values_mut() {
+        let port_suffix = summary.detail.rsplit_once("（CDP http://127.0.0.1:");
+        if let Some((detail, _)) = port_suffix.filter(|(_, tail)| {
+            tail.strip_suffix('）').is_some_and(|port| port.parse::<u16>().is_ok())
+        }) {
+            summary.detail.truncate(detail.len());
+        }
+    }
+}
 
 /// 浏览器启动及 CDP 就绪等待上限（20 秒）
 const LAUNCH_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -854,7 +881,7 @@ impl CoreManager {
         let mut latest_errors = self.db.list_latest_errors_for_profiles(&error_ids)?;
         let mut size_snaps = self.disk_usage.get_snapshots_batch(&row_ids);
         let rt_table = if force_runtime_refresh {
-            self.runtime_monitor.refresh_now()
+            self.runtime_monitor.refresh_now_with_cdp()
         } else {
             self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE)
         };
@@ -1288,14 +1315,31 @@ impl CoreManager {
         force_runtime_refresh: bool,
         refresh_sizes: bool,
     ) -> CoreResult<ProfileDetailPage> {
+        self.list_profiles_gui_page_filtered(
+            page,
+            page_size,
+            GuiProfileFilters { search, status: filter, platform: None },
+            force_runtime_refresh,
+            refresh_sizes,
+        )
+    }
+
+    pub fn list_profiles_gui_page_filtered(
+        &self,
+        page: usize,
+        page_size: usize,
+        filters: GuiProfileFilters<'_>,
+        force_runtime_refresh: bool,
+        refresh_sizes: bool,
+    ) -> CoreResult<ProfileDetailPage> {
         let eff_page = page.max(1);
         let eff_size = page_size.clamp(1, 200);
-        let validated_search = validate_optional_search_query(search)?;
-        let filter_key = filter.map(str::trim).unwrap_or("all");
+        let validated_search = validate_optional_search_query(filters.search)?;
+        let filter_key = filters.status.map(str::trim).unwrap_or("all");
 
         let (total_all, error_count, locked_count) = self.db.count_live_profile_stats()?;
         let rt_table = if force_runtime_refresh {
-            self.runtime_monitor.refresh_now()
+            self.runtime_monitor.refresh_now_with_cdp()
         } else {
             self.runtime_monitor.snapshot(DEFAULT_SNAPSHOT_MAX_AGE)
         };
@@ -1339,13 +1383,13 @@ impl CoreManager {
             include_total: true,
         };
 
-        let mut page_res = self.db.query_profiles_page(&query)?;
+        let mut page_res = self.db.query_profiles_page_by_platform(&query, filters.platform)?;
         let mut total = page_res.total.unwrap_or(page_res.items.len());
         let mut actual_page = if total == 0 { 1 } else { eff_page };
         if total > 0 && actual_page > 1 && page_res.items.is_empty() {
             actual_page = total.div_ceil(eff_size).max(1);
             query.page = Some(actual_page);
-            page_res = self.db.query_profiles_page(&query)?;
+            page_res = self.db.query_profiles_page_by_platform(&query, filters.platform)?;
             total = page_res.total.unwrap_or(page_res.items.len());
             if total == 0 {
                 actual_page = 1;
@@ -1393,8 +1437,12 @@ impl CoreManager {
         let first_running = running.next();
         let valid_running_count = usize::from(first_running.is_some()) + running.count();
         let active_running = first_running.filter(|_| valid_running_count == 1).cloned();
+        let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+        let mut recent_opens = self.db.list_profile_open_summaries(&ids)?;
+        remove_historical_cdp_urls(&mut recent_opens);
 
         Ok(ProfileDetailPage {
+            account_platforms: account_platforms_for_profiles(&items),
             items,
             total,
             page: actual_page,
@@ -1406,6 +1454,8 @@ impl CoreManager {
             running_count: valid_running_count,
             active_running,
             active_profiles,
+            recent_opens,
+            runtime_offline: false,
         })
     }
 
@@ -1518,6 +1568,20 @@ impl CoreManager {
         search: Option<&str>,
         filter: Option<&str>,
     ) -> CoreResult<ProfileDetailPage> {
+        Self::read_offline_profiles_page_filtered(
+            app_data_dir,
+            page,
+            page_size,
+            GuiProfileFilters { search, status: filter, platform: None },
+        )
+    }
+
+    pub fn read_offline_profiles_page_filtered(
+        app_data_dir: &Path,
+        page: usize,
+        page_size: usize,
+        filters: GuiProfileFilters<'_>,
+    ) -> CoreResult<ProfileDetailPage> {
         let all = Self::read_offline_profiles_from_app_data(app_data_dir)?;
         let total_all = all.len();
         let error_count = all
@@ -1526,9 +1590,9 @@ impl CoreManager {
             .count();
         let locked_count = all.iter().filter(|p| p.locked).count();
         let eff_size = page_size.clamp(1, 200);
-        let q = validate_optional_search_query(search)?
+        let q = validate_optional_search_query(filters.search)?
             .map(|s| crate::validation::normalize_search_text(&s));
-        let filter_key = filter.map(str::trim).unwrap_or("all");
+        let filter_key = filters.status.map(str::trim).unwrap_or("all");
         if !matches!(filter_key, "" | "all" | "error" | "locked" | "running") {
             return Err(CoreError::new(
                 ErrorCode::InvalidArgument,
@@ -1543,6 +1607,11 @@ impl CoreManager {
                 "locked" => p.locked,
                 "running" => false,
                 _ => true,
+            })
+            .filter(|p| {
+                filters.platform.is_none_or(|platform| {
+                    p.accounts.iter().any(|label| classify_account_platform(label) == Some(platform))
+                })
             })
             .filter(|p| {
                 let Some(ref kw) = q else {
@@ -1573,7 +1642,37 @@ impl CoreManager {
             Vec::new()
         };
 
+        let mut recent_opens = HashMap::new();
+        if !items.is_empty() {
+            let db_path = app_data_dir.join("browsernest.sqlite3");
+            let conn = Database::open_read_only(&db_path)?;
+            let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+            recent_opens = Database::read_profile_open_summaries(&conn, &ids)?;
+            // An old installation or restored database may be read before its first online startup.
+            let mut legacy = HashMap::new();
+            for log in Database::read_offline_activity_logs(&db_path, 200)? {
+                if log.action != "open" || !log.success {
+                    continue;
+                }
+                let Some(id) = log.profile_id.filter(|id| ids.contains(&id.as_str())) else {
+                    continue;
+                };
+                legacy.entry(id).or_insert(ProfileOpenSummary {
+                    source: log.source,
+                    detail: log.detail,
+                    created_at: log.created_at,
+                    profile_name: log.profile_name,
+                });
+            }
+            for (id, summary) in legacy {
+                if recent_opens.get(&id).is_none_or(|stored| stored.created_at < summary.created_at) {
+                    recent_opens.insert(id, summary);
+                }
+            }
+        }
+        remove_historical_cdp_urls(&mut recent_opens);
         Ok(ProfileDetailPage {
+            account_platforms: account_platforms_for_profiles(&items),
             items,
             total,
             page: actual_page,
@@ -1585,6 +1684,8 @@ impl CoreManager {
             running_count: 0,
             active_running: None,
             active_profiles: Vec::new(),
+            recent_opens,
+            runtime_offline: true,
         })
     }
 
@@ -3063,25 +3164,37 @@ impl CoreManager {
                 CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
             })?;
             let (row, _) = self.resolve_profile_row_by_name(exact_name)?;
-            self.open_profile_unlocked(
+            let result = self.open_profile_unlocked(
                 &row.id,
                 switch_if_busy,
                 expected_running_id,
                 expected_running_generation_id,
                 lease_id,
                 source,
-            )
+            );
+            if result.is_ok() {
+                self.record_open_activity(source, exact_name, true, &result);
+            }
+            result
         })();
         drop(_tr);
         if let Ok(ref opened) = res {
             self.runtime_monitor.invalidate_cdp_cache(&opened.id);
         }
         let _ = self.runtime_monitor.refresh_now();
-        self.record_open_activity(source, exact_name, &res);
+        if res.is_err() {
+            self.record_open_activity(source, exact_name, true, &res);
+        }
         res
     }
 
-    fn record_open_activity(&self, source: &str, fallback_target: &str, res: &CoreResult<OpenResult>) {
+    fn record_open_activity(
+        &self,
+        source: &str,
+        target: &str,
+        by_name: bool,
+        res: &CoreResult<OpenResult>,
+    ) {
         match res {
             Ok(ok) => {
                 let action_text = match ok.action {
@@ -3089,20 +3202,24 @@ impl CoreManager {
                     OpenAction::Reused => "复用前置窗口",
                     OpenAction::ReopenedWindow => "从后台重新唤起窗口",
                 };
+                let mut detail = format!("{action_text}（CDP {}）", ok.cdp_url);
+                if by_name {
+                    detail = format!("通过「{}」打开 · {detail}", target.trim());
+                }
                 let _ = self.db.record_activity(
                     source,
                     "open",
                     Some(&ok.id),
                     Some(&ok.name),
                     true,
-                    &format!("{action_text}（CDP {}）", ok.cdp_url),
+                    &detail,
                 );
             }
             Err(err) => {
                 let _ = self.db.record_activity(
                     source,
                     "open",
-                    err.id.as_deref().or(Some(fallback_target)),
+                    err.id.as_deref().or(Some(target)),
                     None,
                     false,
                     &err.message,
@@ -3228,14 +3345,18 @@ impl CoreManager {
             let _guard = self.op_lock.lock().map_err(|_| {
                 CoreError::new(ErrorCode::InternalError, "核心操作锁状态异常。")
             })?;
-            self.open_profile_unlocked(
+            let result = self.open_profile_unlocked(
                 raw_uuid,
                 switch_if_busy,
                 expected_running_id,
                 expected_running_generation_id,
                 lease_id,
                 source,
-            )
+            );
+            if result.is_ok() {
+                self.record_open_activity(source, raw_uuid, false, &result);
+            }
+            result
         })();
         drop(_tr);
         if let Ok(ref opened) = res {
@@ -3243,7 +3364,9 @@ impl CoreManager {
         }
         // 释放 op_lock 后主动同步刷新 RuntimeMonitor 快照，确保后续查询立即看到最新态
         let _ = self.runtime_monitor.refresh_now();
-        self.record_open_activity(source, raw_uuid, &res);
+        if res.is_err() {
+            self.record_open_activity(source, raw_uuid, false, &res);
+        }
         res
     }
 

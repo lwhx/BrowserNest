@@ -2,10 +2,11 @@
 
 use crate::error::{CoreError, CoreResult};
 use crate::validation::{
-    escape_sql_like, normalize_search_text, validate_optional_search_query, validate_uuid,
+    account_platform_glob_filters, escape_sql_like, normalize_search_text,
+    validate_optional_search_query, validate_uuid, AccountPlatform,
 };
 use browsernest_protocol::{
-    ActivityLogEntry, ErrorCode, ProfileLifecycle, ProfileStatus, DEFAULT_CDP_PORT,
+    ActivityLogEntry, ErrorCode, ProfileLifecycle, ProfileOpenSummary, ProfileStatus, DEFAULT_CDP_PORT,
 };
 use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use std::collections::HashMap;
@@ -14,6 +15,8 @@ use std::sync::{Mutex, MutexGuard};
 
 /// 初始化迁移脚本（编译期嵌入）
 const INIT_SQL: &str = include_str!("../../../migrations/0001_init.sql");
+// Keep one summary per environment in the existing metadata key/value table so v9 portable rollback can still open the database.
+const RECENT_OPEN_PREFIX: &str = "profile_last_open:";
 
 /// 存活环境统一查询语句常量（对齐 `idx_profiles_live_sort` 部分索引并共享 `prepare_cached` 槽位）
 const SELECT_LIVE_PROFILES_SQL: &str = "SELECT id, name, name_key, notes, default_url, theme_color, locked, pinned, lifecycle,
@@ -414,6 +417,23 @@ impl Database {
             }
             tx.commit()?;
         }
+        // Backfill summaries from pre-upgrade logs, including any newer entries made after a portable rollback.
+        conn.execute(
+            "INSERT INTO settings(key, value)
+             SELECT ?1 || a.profile_id,
+                    json_object('source', a.source, 'detail', a.detail,
+                                'created_at', a.created_at, 'profile_name', a.profile_name)
+             FROM activity_logs a JOIN profiles p ON p.id = a.profile_id
+             WHERE p.lifecycle <> 'purged' AND a.id IN (
+                 SELECT MAX(id) FROM activity_logs
+                 WHERE action = 'open' AND success = 1 GROUP BY profile_id
+             )
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE json_extract(excluded.value, '$.created_at') >
+                   COALESCE(CASE WHEN json_valid(settings.value)
+                                 THEN json_extract(settings.value, '$.created_at') END, '')",
+            [RECENT_OPEN_PREFIX],
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -703,6 +723,14 @@ impl Database {
     /// - 仅在 `UuidAsc` 排序模式下返回 `next_cursor`，杜绝 `PinnedRecentDesc` 游标死循环；
     /// - 在同一只读快照事务内完成主表筛选分页与当前页 250 分块批量标签加载，彻底消除全表拉取与 N+1。
     pub fn query_profiles_page(&self, query: &ProfilePageQuery) -> CoreResult<ProfilePageResult> {
+        self.query_profiles_page_by_platform(query, None)
+    }
+
+    pub(crate) fn query_profiles_page_by_platform(
+        &self,
+        query: &ProfilePageQuery,
+        platform: Option<AccountPlatform>,
+    ) -> CoreResult<ProfilePageResult> {
         if query.page == Some(0) {
             return Err(CoreError::new(
                 ErrorCode::InvalidArgument,
@@ -804,6 +832,19 @@ impl Database {
                 filter_params.push(SqlValue::Text(pat.clone()));
                 filter_params.push(SqlValue::Text(pat));
             }
+        }
+
+        if let Some(platform) = platform {
+            let (patterns, earlier_patterns) = account_platform_glob_filters(platform);
+            filter_clauses.push(
+                "EXISTS (SELECT 1 FROM profile_accounts pa, json_each(?) pattern
+                         WHERE pa.profile_id = profiles.id AND pa.label_key GLOB pattern.value
+                           AND NOT EXISTS (SELECT 1 FROM json_each(?) earlier
+                                           WHERE pa.label_key GLOB earlier.value))"
+                    .to_string(),
+            );
+            filter_params.push(SqlValue::Text(serde_json::to_string(&patterns)?));
+            filter_params.push(SqlValue::Text(serde_json::to_string(&earlier_patterns)?));
         }
 
         let base_where = filter_clauses.join(" AND ");
@@ -1540,6 +1581,7 @@ impl Database {
         )?;
         tx.execute("DELETE FROM pending_operations WHERE operation_id = ?1", params![operation_id])?;
         tx.execute("DELETE FROM profile_accounts WHERE profile_id = ?1", params![profile_id])?;
+        tx.execute("DELETE FROM settings WHERE key = ?1", [format!("{RECENT_OPEN_PREFIX}{profile_id}")])?;
         tx.commit()?;
         Ok(())
     }
@@ -1578,6 +1620,7 @@ impl Database {
                 "DELETE FROM profile_accounts WHERE profile_id = ?1",
                 params![profile_id],
             )?;
+            tx.execute("DELETE FROM settings WHERE key = ?1", [format!("{RECENT_OPEN_PREFIX}{profile_id}")])?;
         }
         tx.commit()?;
         Ok(())
@@ -1850,8 +1893,9 @@ impl Database {
         detail: &str,
     ) -> CoreResult<()> {
         let now = chrono::Utc::now().to_rfc3339();
-        let conn = self.connect()?;
-        conn.execute(
+        let mut conn = self.connect()?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO activity_logs (source, action, profile_id, profile_name, success, detail, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -1864,11 +1908,58 @@ impl Database {
                 now
             ],
         )?;
-        let _ = conn.execute(
+        if let Some(id) = profile_id.filter(|_| action == "open" && success) {
+            tx.execute(
+                "INSERT INTO settings(key, value)
+                 SELECT ?1 || id, json_object('source', ?3, 'detail', ?4,
+                                               'created_at', ?5, 'profile_name', ?6)
+                 FROM profiles WHERE id = ?2 AND lifecycle <> 'purged'
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![RECENT_OPEN_PREFIX, id, source, detail, now, profile_name],
+            )?;
+        }
+        tx.execute(
             "DELETE FROM activity_logs WHERE id NOT IN (SELECT id FROM activity_logs ORDER BY id DESC LIMIT 200)",
             [],
-        );
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn list_profile_open_summaries(
+        &self,
+        profile_ids: &[&str],
+    ) -> CoreResult<HashMap<String, ProfileOpenSummary>> {
+        let conn = self.connect()?;
+        Self::read_profile_open_summaries(&conn, profile_ids)
+    }
+
+    pub(crate) fn read_profile_open_summaries(
+        conn: &Connection,
+        profile_ids: &[&str],
+    ) -> CoreResult<HashMap<String, ProfileOpenSummary>> {
+        let mut summaries = HashMap::new();
+        if profile_ids.is_empty() {
+            return Ok(summaries);
+        }
+        let placeholders = vec!["?"; profile_ids.len()].join(", ");
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT key, value FROM settings WHERE key IN ({placeholders})"
+        ))?;
+        let rows = stmt.query_map(
+            params_from_iter(profile_ids.iter().map(|id| format!("{RECENT_OPEN_PREFIX}{id}"))),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        for row in rows {
+            let (key, value) = row?;
+            if let (Some(id), Ok(summary)) = (
+                key.strip_prefix(RECENT_OPEN_PREFIX),
+                serde_json::from_str::<ProfileOpenSummary>(&value),
+            ) {
+                summaries.insert(id.to_owned(), summary);
+            }
+        }
+        Ok(summaries)
     }
 
     /// 读取最近活动记录（按时间倒序）

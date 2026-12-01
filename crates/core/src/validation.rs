@@ -1,6 +1,7 @@
 //! 输入参数、名称归一化、UUID、URL 与端口校验。
 
 use crate::error::{CoreError, CoreResult};
+pub use browsernest_protocol::AccountPlatform;
 use browsernest_protocol::ErrorCode;
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
@@ -68,6 +69,55 @@ pub fn validate_and_normalize_name(raw: &str) -> CoreResult<(String, String)> {
 /// 统一搜索文本归一化（与 `name_key` / `label_key` 严格保持一致：去首尾空白 + Unicode NFKC + Unicode 小写折叠）
 pub fn normalize_search_text(raw: &str) -> String {
     raw.trim().nfkc().collect::<String>().to_lowercase()
+}
+
+const ACCOUNT_PLATFORMS: [AccountPlatform; 5] = [
+    AccountPlatform::Xiaohongshu,
+    AccountPlatform::Douyin,
+    AccountPlatform::WechatChannels,
+    AccountPlatform::Kuaishou,
+    AccountPlatform::Bilibili,
+];
+const PLATFORM_LABEL_SEPARATORS: &str = " _:/·–—.-";
+
+fn platform_label_terms(platform: AccountPlatform) -> (&'static str, &'static [&'static str]) {
+    match platform {
+        AccountPlatform::Xiaohongshu => ("小红书", &["xhs"]),
+        AccountPlatform::Douyin => ("抖音", &["douyin", "dy"]),
+        AccountPlatform::WechatChannels => ("视频号", &["微信", "sph"]),
+        AccountPlatform::Kuaishou => ("快手", &["kuaishou", "ks"]),
+        AccountPlatform::Bilibili => ("b站", &["bilibili"]),
+    }
+}
+
+pub(crate) fn classify_account_platform(label: &str) -> Option<AccountPlatform> {
+    let key = normalize_search_text(label);
+    ACCOUNT_PLATFORMS.into_iter().find(|&platform| {
+        let (name, aliases) = platform_label_terms(platform);
+        key.contains(name) || aliases.iter().any(|&alias| {
+            key.strip_prefix(alias).is_some_and(|suffix| {
+                suffix.chars().next().is_none_or(|ch| {
+                    ch.is_ascii_digit() || PLATFORM_LABEL_SEPARATORS.contains(ch)
+                })
+            })
+        })
+    })
+}
+
+fn platform_label_globs(platform: AccountPlatform) -> Vec<String> {
+    let (name, aliases) = platform_label_terms(platform);
+    let mut patterns = vec![format!("*{name}*")];
+    for alias in aliases {
+        patterns.push((*alias).to_string());
+        patterns.push(format!("{alias}[0-9{PLATFORM_LABEL_SEPARATORS}]*"));
+    }
+    patterns
+}
+
+/// SQL 使用与卡片识别色相同的标签规则和匹配顺序。
+pub(crate) fn account_platform_glob_filters(platform: AccountPlatform) -> (Vec<String>, Vec<String>) {
+    let earlier = ACCOUNT_PLATFORMS.into_iter().take_while(|&value| value != platform);
+    (platform_label_globs(platform), earlier.flat_map(platform_label_globs).collect())
 }
 
 /// 校验可选搜索关键词（去首尾空白后最多 300 个字符，禁止控制字符，防止超长模式触发 SQLite LIKE 复杂度报错）

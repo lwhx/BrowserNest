@@ -25,7 +25,9 @@ import {
   formatBytes,
   formatProfileSize,
   parseError,
+  type AccountPlatform,
   type ProfileDetail,
+  type ProfileOpenSummary,
   type ProfileRuntimeChangedEvent,
   type ProfileSizeUpdatedEvent,
   type ProfileStatus,
@@ -93,7 +95,37 @@ const displayedActiveProfiles = computed(() =>
   overviewExpanded.value ? activeProfiles.value : activeProfiles.value.slice(0, overviewPreviewCount)
 );
 const statusFilter = ref<"all" | "running" | "error" | "locked">("all");
-const filteredProfiles = computed(() => profiles.value);
+const platformOptions: { label: string; key: AccountPlatform | "all" }[] = [
+  { label: "全部平台", key: "all" },
+  { label: "小红书", key: "xiaohongshu" },
+  { label: "抖音", key: "douyin" },
+  { label: "视频号", key: "wechat_channels" },
+  { label: "快手", key: "kuaishou" },
+  { label: "B站", key: "bilibili" },
+];
+const platformFilter = ref<AccountPlatform | "all">("all");
+const platformLabel = computed(() => platformOptions.find(({ key }) => key === platformFilter.value)?.label);
+const recentOpens = ref<Record<string, ProfileOpenSummary>>({});
+const accountPlatforms = ref<Record<string, AccountPlatform>>({});
+const runtimeOffline = ref(false);
+const needsRuntimeRefresh = ref(false);
+const openTimeFormatter = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
+
+const selectedQuery = computed(() => ({
+  page: currentPage.value,
+  pageSize: pageSize.value,
+  search: searchQuery.value,
+  filter: statusFilter.value,
+  platform: platformFilter.value === "all" ? null : platformFilter.value,
+}));
+const selectedQueryKey = computed(() => JSON.stringify(selectedQuery.value));
+const displayedQueryKey = ref<string | null>(null);
+const lastQueryError = ref<{ key: string; message: string } | null>(null);
+const hasCurrentProfiles = computed(() => displayedQueryKey.value === selectedQueryKey.value);
+const queryError = computed(() => lastQueryError.value?.key === selectedQueryKey.value
+  ? lastQueryError.value.message
+  : null);
+const filteredProfiles = computed(() => hasCurrentProfiles.value ? profiles.value : []);
 
 let pollTimer: number | null = null;
 let searchDebounceTimer: number | null = null;
@@ -250,6 +282,10 @@ async function fetchProfiles(
     return;
   }
   const seq = ++fetchSeq;
+  const requestKey = selectedQueryKey.value;
+  if (forceRuntimeRefresh) needsRuntimeRefresh.value = true;
+  const verifyCdp = needsRuntimeRefresh.value;
+  lastQueryError.value = null;
   pollInFlight = true;
   if (!silent) {
     manualLoadingCount += 1;
@@ -257,24 +293,23 @@ async function fetchProfiles(
   }
   try {
     const locateId = locatingProfileId;
-    const query = {
-      page: currentPage.value,
-      pageSize: pageSize.value,
-      search: searchQuery.value,
-      filter: statusFilter.value,
-      refreshSizes: false,
-      forceRuntimeRefresh,
-    };
-    let pageData = await api.listProfilesPage(query);
+    const query = { ...selectedQuery.value };
+    const requestPage = (verifyRuntime: boolean) => api.listProfilesPage({
+      ...query, refreshSizes: false, forceRuntimeRefresh: verifyRuntime,
+    });
+    let pageData = await requestPage(verifyCdp);
     // UUID 搜索也会匹配备注等字段。必要时继续翻页，并按完整 UUID 找到卡片。
     while (
-      locateId && locateId === locatingProfileId && seq === fetchSeq && pageData.has_more &&
+      locateId && locateId === locatingProfileId && seq === fetchSeq &&
+      requestKey === selectedQueryKey.value && pageData.has_more &&
       pageData.page === query.page && !pageData.items.some((item) => item.id === locateId)
     ) {
       query.page += 1;
-      pageData = await api.listProfilesPage(query);
+      pageData = await requestPage(false);
     }
-    if (seq !== fetchSeq || isUnmounted) return;
+    if (seq !== fetchSeq || requestKey !== selectedQueryKey.value || isUnmounted) return;
+    if (verifyCdp) needsRuntimeRefresh.value = false;
+    runtimeOffline.value = pageData.runtime_offline ?? false;
 
     const overview = pageData.active_profiles ?? [...new Map(
       [...pageData.items, ...(pageData.active_running ? [pageData.active_running] : [])]
@@ -283,9 +318,10 @@ async function fetchProfiles(
     ).values()];
     const sample = pageData.items[0] ?? overview[0];
     const nextIdentity = sample?.runtime_storage_identity ?? null;
-    const identityChanged = sample !== undefined && runtimeIdentity !== undefined && runtimeIdentity !== nextIdentity;
+    const identityChanged = runtimeOffline.value
+      || (sample !== undefined && runtimeIdentity !== undefined && runtimeIdentity !== nextIdentity);
     if (identityChanged) runtimeEvents.clear();
-    if (sample) runtimeIdentity = nextIdentity;
+    if (sample || runtimeOffline.value) runtimeIdentity = nextIdentity;
 
     const existingById = new Map(profiles.value.map((item) => [item.id, item]));
     const previousActiveById = new Map(activeProfiles.value.map((item) => [item.id, item]));
@@ -299,8 +335,11 @@ async function fetchProfiles(
     profiles.value = pageData.items.map((item) =>
       mergeProfileRuntime({ ...item, ...mergeSizeFields(existingById.get(item.id), item) })
     );
-    activeProfiles.value = overview.map(mergeProfileRuntime).filter(isActiveProfile);
+    activeProfiles.value = runtimeOffline.value ? [] : overview.map(mergeProfileRuntime).filter(isActiveProfile);
+    recentOpens.value = pageData.recent_opens ?? {};
+    accountPlatforms.value = pageData.account_platforms ?? {};
     currentPage.value = pageData.page;
+    displayedQueryKey.value = JSON.stringify({ ...query, page: pageData.page });
     totalMatched.value = pageData.total;
     totalAll.value = pageData.total_all;
     errorCount.value = pageData.error_count;
@@ -316,9 +355,11 @@ async function fetchProfiles(
       }
     }
   } catch (err) {
-    if (seq === fetchSeq) locatingProfileId = null;
-    if (showError && seq === fetchSeq) {
-      message.error(parseError(err).message);
+    if (seq === fetchSeq && requestKey === selectedQueryKey.value && !isUnmounted) {
+      locatingProfileId = null;
+      const text = parseError(err).message;
+      lastQueryError.value = { key: requestKey, message: text };
+      if (showError) message.error(text);
     }
   } finally {
     if (seq === fetchSeq) {
@@ -344,9 +385,9 @@ watch(searchQuery, () => {
   if (locatingProfileId === searchQuery.value) return;
   locatingProfileId = null;
   clearPendingSearchDebounce();
+  currentPage.value = 1;
   searchDebounceTimer = window.setTimeout(() => {
     searchDebounceTimer = null;
-    currentPage.value = 1;
     fetchProfiles(true, true, false, true);
   }, 220);
 }, { flush: "sync" });
@@ -363,7 +404,7 @@ async function focusProfileCard(id: string) {
 }
 
 async function locateProfile(id: string) {
-  if (profiles.value.some((item) => item.id === id)) {
+  if (filteredProfiles.value.some((item) => item.id === id)) {
     await focusProfileCard(id);
     return;
   }
@@ -371,6 +412,7 @@ async function locateProfile(id: string) {
   locatingProfileId = id;
   searchQuery.value = id;
   statusFilter.value = "all";
+  platformFilter.value = "all";
   currentPage.value = 1;
   await fetchProfiles(true, true, false, true);
 }
@@ -380,6 +422,16 @@ function selectStatusFilter(next: "all" | "running" | "error" | "locked") {
   locatingProfileId = null;
   clearPendingSearchDebounce();
   statusFilter.value = next;
+  currentPage.value = 1;
+  fetchProfiles(true, true, false, true);
+}
+
+function selectPlatform(key: string | number) {
+  const option = platformOptions.find((platform) => platform.key === key);
+  if (!option || option.key === platformFilter.value) return;
+  locatingProfileId = null;
+  clearPendingSearchDebounce();
+  platformFilter.value = option.key;
   currentPage.value = 1;
   fetchProfiles(true, true, false, true);
 }
@@ -408,6 +460,34 @@ function handleVisibilityChange() {
 function isRunningStatus(status?: ProfileStatus): boolean {
   return status === "running" || status === "background";
 }
+
+function cdpIsReady(profile: ProfileDetail): boolean {
+  return !runtimeOffline.value && !needsRuntimeRefresh.value
+    && profile.lifecycle === "active" && isRunningStatus(profile.status)
+    && !!(profile.cdp_url && profile.ws_endpoint && profile.generation_id);
+}
+
+function cdpUnavailableHint(profile: ProfileDetail): string {
+  if (runtimeOffline.value) return "核心离线，暂时无法核验运行状态和 CDP";
+  if (profile.lifecycle === "error" || profile.status === "error") return "环境故障，修复后可重新检查 CDP";
+  if (profile.status === "stopped") return "环境已停止，打开后可获取 CDP 地址";
+  if (profile.status === "unknown") return "无法核验当前 Brave 进程，请刷新运行状态";
+  if (profile.status === "starting") return "正在等待 Brave 和调试端口就绪";
+  if (needsRuntimeRefresh.value) {
+    return queryError.value ? "运行状态刷新失败，请重试" : "正在重新核验 CDP";
+  }
+  return profile.cdp_port
+    ? "当前调试端口未通过校验，可刷新运行状态重试"
+    : "启动时未开启调试端口，请关闭后通过 BrowserNest 重新打开";
+}
+
+function formatOpenTime(value: string | null) {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : openTimeFormatter.format(date);
+}
+
+const openSourceLabels: Record<string, string> = { gui: "桌面", cli: "CLI" };
 
 function isActiveStatus(status?: ProfileStatus): boolean {
   return status === "starting" || isRunningStatus(status);
@@ -440,6 +520,9 @@ function statusMeta(status: ProfileStatus): {
   text: string;
   type: "success" | "warning" | "error" | "info" | "default";
 } {
+  if (runtimeOffline.value && status !== "error") {
+    return { text: "运行状态未核验", type: "warning" };
+  }
   switch (status) {
     case "running":
       return { text: "运行中", type: "success" };
@@ -456,25 +539,17 @@ function statusMeta(status: ProfileStatus): {
   }
 }
 
-/** 按平台关键词为绑定账号标签自动赋予识别色 */
-function platformTagColor(label: string): { color: string; textColor: string; borderColor: string } {
-  const s = label.toLowerCase();
-  if (s.includes("小红书") || s.includes("xhs")) {
-    return { color: "#FFF1F2", textColor: "#BE123C", borderColor: "#FECDD3" };
-  }
-  if (s.includes("视频号") || s.includes("微信") || s.includes("sph")) {
-    return { color: "#ECFDF5", textColor: "#047857", borderColor: "#A7F3D0" };
-  }
-  if (s.includes("抖音") || s.includes("douyin") || s.includes("dy")) {
-    return { color: "#F1F5F9", textColor: "#0F172A", borderColor: "#CBD5E1" };
-  }
-  if (s.includes("快手") || s.includes("kuaishou") || s.includes("ks")) {
-    return { color: "#FFF7ED", textColor: "#C2410C", borderColor: "#FED7AA" };
-  }
-  if (s.includes("b站") || s.includes("bilibili")) {
-    return { color: "#FDF2F8", textColor: "#BE185D", borderColor: "#FBCFE8" };
-  }
-  return { color: "#EFF6FF", textColor: "#1D4ED8", borderColor: "#BFDBFE" };
+const platformTagColors: Record<AccountPlatform, { color: string; textColor: string; borderColor: string }> = {
+  xiaohongshu: { color: "#FFF1F2", textColor: "#BE123C", borderColor: "#FECDD3" },
+  wechat_channels: { color: "#ECFDF5", textColor: "#047857", borderColor: "#A7F3D0" },
+  douyin: { color: "#F1F5F9", textColor: "#0F172A", borderColor: "#CBD5E1" },
+  kuaishou: { color: "#FFF7ED", textColor: "#C2410C", borderColor: "#FED7AA" },
+  bilibili: { color: "#FDF2F8", textColor: "#BE185D", borderColor: "#FBCFE8" },
+};
+
+function platformTagColor(label: string) {
+  return platformTagColors[accountPlatforms.value[label]]
+    ?? { color: "#EFF6FF", textColor: "#1D4ED8", borderColor: "#BFDBFE" };
 }
 
 /** 动态构造每个卡片的「··· 更多」下拉菜单 */
@@ -526,6 +601,42 @@ async function copyText(text: string, label: string) {
   } catch {
     message.warning("复制失败，请手动选中复制");
   }
+}
+
+const accountMenuOptions: DropdownOption[] = [
+  { label: "复制打开命令", key: "open-command" },
+  { label: "复制账号标签", key: "label" },
+];
+
+function quotePowerShellLiteral(text: string): string {
+  return `'${text.replace(/['‘’‚‛]/gu, (quote) => quote + quote)}'`;
+}
+
+function copyAccountAction(key: string | number, account: string) {
+  if (key === "label") return copyText(account, "账号标签");
+  if (key !== "open-command") return;
+
+  // Pass a Windows command line to .NET to keep both the literal label and the CLI's exit code in PowerShell 5.1 and 7.
+  if (/["\\]/u.test(account)) {
+    const nativeNameArgument = `--name=${account}`.replace(/(\\*)"/gu, '$1$1\\"').replace(/\\+$/u, "$&$&");
+    const argumentsLiteral = quotePowerShellLiteral(`open "${nativeNameArgument}" --json`);
+    const command = "(Get-Command browsernest-cli.exe -CommandType Application -ErrorAction Stop).Source";
+    const script = [
+      `& { $bnStart = [Diagnostics.ProcessStartInfo]::new(${command}, ${argumentsLiteral});`,
+      "$bnStart.UseShellExecute = $false; $bnStart.CreateNoWindow = $true;",
+      "$bnStart.RedirectStandardOutput = $true; $bnStart.StandardOutputEncoding = [Text.Encoding]::UTF8;",
+      "$bnProcess = [Diagnostics.Process]::Start($bnStart);",
+      "try { $bnResult = $bnProcess.StandardOutput.ReadToEnd(); $bnProcess.WaitForExit();",
+      "$global:LASTEXITCODE = $bnProcess.ExitCode; $bnResult.TrimEnd() } finally { $bnProcess.Dispose() } }",
+    ].join(" ");
+    return copyText(script, "打开命令");
+  }
+
+  const quoted = /^[\p{L}\p{M}\p{N}_-]+$/u.test(account)
+    ? `"${account}"`
+    : quotePowerShellLiteral(account);
+  const nameArg = account.startsWith("-") ? `--name=${quoted}` : `--name ${quoted}`;
+  return copyText(`browsernest-cli open ${nameArg} --json`, "打开命令");
 }
 
 function openCreateDialog() {
@@ -850,7 +961,10 @@ async function handleResolveError(p: ProfileDetail, action: "retry" | "remove") 
 const rescanningSizes = ref(false);
 
 async function handleRescanSizes() {
-  const hasFilter = searchQuery.value.trim().length > 0 || statusFilter.value !== "all";
+  if (!hasCurrentProfiles.value) return;
+  const hasFilter = searchQuery.value.trim().length > 0
+    || statusFilter.value !== "all"
+    || platformFilter.value !== "all";
   const visibleIds = filteredProfiles.value.map((p) => p.id);
   if (hasFilter && visibleIds.length === 0) {
     message.info("当前搜索或筛选条件下没有可统计的环境");
@@ -917,7 +1031,7 @@ onMounted(async () => {
 
   const u3 = await listen<ProfileRuntimeChangedEvent>("profile-runtime-changed", (event) => {
     const ev = event.payload;
-    if (ev.storage_identity && runtimeIdentity !== undefined && ev.storage_identity !== runtimeIdentity) return;
+    if (runtimeOffline.value || (ev.storage_identity && runtimeIdentity !== undefined && ev.storage_identity !== runtimeIdentity)) return;
 
     const pageIndex = profiles.value.findIndex((item) => item.id === ev.profile_id);
     const overviewIndex = activeProfiles.value.findIndex((item) => item.id === ev.profile_id);
@@ -1016,14 +1130,14 @@ onUnmounted(() => {
             <n-tag size="small" :type="statusMeta(profile.status).type" round>
               {{ statusMeta(profile.status).text }}
             </n-tag>
-            <code v-if="profile.cdp_url" class="cdp-text">{{ profile.cdp_url }}</code>
+            <code v-if="cdpIsReady(profile)" class="cdp-text">{{ profile.cdp_url }}</code>
           </div>
           <n-space size="small">
             <n-button size="tiny" secondary :aria-label="`定位环境 ${profile.name}`" @click="locateProfile(profile.id)">
               定位环境
             </n-button>
             <n-button
-              v-if="profile.cdp_url"
+              v-if="profile.cdp_url && cdpIsReady(profile)"
               size="tiny"
               secondary
               :aria-label="`复制 ${profile.name} 的 CDP 地址`"
@@ -1057,6 +1171,16 @@ onUnmounted(() => {
           clearable
           style="max-width: 340px"
         />
+        <n-dropdown
+          trigger="click"
+          :options="platformOptions"
+          :value="platformFilter"
+          @select="selectPlatform"
+        >
+          <n-button size="small" secondary aria-label="按平台筛选" aria-haspopup="menu">
+            {{ platformLabel }} <span aria-hidden="true">▾</span>
+          </n-button>
+        </n-dropdown>
         <n-space size="small">
           <n-button
             size="small"
@@ -1096,7 +1220,7 @@ onUnmounted(() => {
         <n-button secondary :loading="loading" @click="fetchProfiles(false, true, true)">
           刷新运行状态
         </n-button>
-        <n-button secondary :loading="rescanningSizes" @click="handleRescanSizes">
+        <n-button secondary :loading="rescanningSizes" :disabled="!hasCurrentProfiles" @click="handleRescanSizes">
           重新统计体积
         </n-button>
         <n-button type="primary" @click="openCreateDialog">
@@ -1106,7 +1230,10 @@ onUnmounted(() => {
     </div>
 
     <!-- 环境卡片列表 -->
-    <div v-if="filteredProfiles.length === 0" class="empty-wrap">
+    <div v-if="!hasCurrentProfiles" class="empty-wrap" role="status">
+      <n-empty :description="queryError ? `读取账号环境失败：${queryError}` : '正在读取账号环境…'" />
+    </div>
+    <div v-else-if="filteredProfiles.length === 0" class="empty-wrap">
       <n-empty
         :description="
           totalAll > 0
@@ -1154,8 +1281,8 @@ onUnmounted(() => {
             >
               {{ formatProfileSize(p) }}
             </span>
-            <n-tag :type="statusMeta(p.status).type" size="small" round>
-              {{ statusMeta(p.status).text }}
+            <n-tag :type="statusMeta(p.lifecycle === 'error' ? 'error' : p.status).type" size="small" round>
+              {{ statusMeta(p.lifecycle === 'error' ? 'error' : p.status).text }}
             </n-tag>
           </div>
         </div>
@@ -1171,25 +1298,62 @@ onUnmounted(() => {
           <div v-if="p.accounts && p.accounts.length > 0" class="meta-item notes-item">
             <span class="meta-label">绑定账号</span>
             <n-space size="small" style="flex-wrap: wrap">
-              <n-tag
+              <n-dropdown
                 v-for="acc in p.accounts"
                 :key="acc"
-                size="small"
-                :color="platformTagColor(acc)"
-                style="cursor: pointer; font-weight: 500"
-                @click="copyText(acc, '账号标签')"
+                trigger="click"
+                :options="accountMenuOptions"
+                @select="(key) => copyAccountAction(key, acc)"
               >
-                {{ acc }}
-              </n-tag>
+                <button
+                  class="account-button"
+                  type="button"
+                  :aria-label="`${acc} 账号操作`"
+                  aria-haspopup="menu"
+                  :title="acc"
+                >
+                  <n-tag size="small" :color="platformTagColor(acc)">
+                    <span class="account-label">{{ acc }}</span>
+                    <span aria-hidden="true"> ▾</span>
+                  </n-tag>
+                </button>
+              </n-dropdown>
             </n-space>
           </div>
           <div v-if="p.notes" class="meta-item notes-item">
             <span class="meta-label">备注</span>
             <span class="notes-text" :title="p.notes">{{ p.notes }}</span>
           </div>
-          <div v-if="p.cdp_url" class="meta-item">
+          <div class="meta-item connection-row">
             <span class="meta-label">本地 CDP</span>
-            <code class="cdp-text">{{ p.cdp_url }}</code>
+            <div class="connection-info">
+              <template v-if="p.cdp_url && cdpIsReady(p)">
+                <n-tag size="tiny" type="success" :bordered="false">CDP 已就绪</n-tag>
+                <code class="cdp-text">{{ p.cdp_url }}</code>
+                <n-button text size="tiny" type="primary" aria-label="复制 CDP 地址" @click="copyText(p.cdp_url, 'CDP 地址')">
+                  复制地址
+                </n-button>
+              </template>
+              <template v-else>
+                <n-tag size="tiny" type="warning" :bordered="false">CDP 未就绪</n-tag>
+                <span class="connection-hint">{{ cdpUnavailableHint(p) }}</span>
+              </template>
+            </div>
+          </div>
+          <div v-if="recentOpens[p.id] || p.last_opened_at" class="meta-item connection-row">
+            <span class="meta-label">最近打开</span>
+            <div class="connection-info recent-open">
+              <template v-if="recentOpens[p.id]">
+                <n-tag size="tiny" :bordered="false">{{ openSourceLabels[recentOpens[p.id].source] ?? recentOpens[p.id].source }}</n-tag>
+                <span>{{ recentOpens[p.id].detail }}</span>
+                <span v-if="recentOpens[p.id].profile_name && recentOpens[p.id].profile_name !== p.name">
+                  当时环境：{{ recentOpens[p.id].profile_name }}
+                </span>
+              </template>
+              <time :datetime="recentOpens[p.id]?.created_at || p.last_opened_at || undefined">
+                {{ formatOpenTime(recentOpens[p.id]?.created_at || p.last_opened_at) }}
+              </time>
+            </div>
           </div>
           <div v-if="p.last_error" class="error-hint">
             故障原因：{{ p.last_error }}
@@ -1275,7 +1439,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 分页条（后端 SQL 分页，千级环境按页按需渲染） -->
-    <div v-if="totalMatched > pageSize || currentPage > 1" class="pagination-bar">
+    <div v-if="hasCurrentProfiles && (totalMatched > pageSize || currentPage > 1)" class="pagination-bar">
       <span class="pagination-summary">
         共 {{ totalMatched }} 个匹配环境（第 {{ currentPage }} 页，每页 {{ pageSize }} 条）
       </span>
@@ -1590,6 +1754,46 @@ onUnmounted(() => {
 
 .notes-item {
   align-items: flex-start;
+}
+
+.connection-row {
+  align-items: baseline;
+}
+
+.account-button {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 4px;
+}
+
+.account-button:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.account-label {
+  display: inline-block;
+  max-width: min(240px, 60vw);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.connection-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.connection-hint,
+.recent-open time {
+  color: #64748b;
 }
 
 .meta-label {
